@@ -75,6 +75,8 @@ internal static class Program
                 ServiceInstallOptions.Parse(["--port", "2200", "--port", "2201"]).HostArgs)),
             ("negative-integer", () => Equal(["--persist", "--port", "-1"],
                 ServiceInstallOptions.Parse(["--port", "-1"]).HostArgs)),
+            ("dash-prefixed-value", () => Equal(["--persist", "--port", "2222", "--alias", "-host"],
+                ServiceInstallOptions.Parse(["--alias", "-host"]).HostArgs)),
             ("unknown-before-tunnel", () => Reject(["--typo", "--tunnel", TunnelId], "unknown option \"--typo\"")),
             ("unknown-inline", () => Reject(["--typo=value"], "unknown option \"--typo=value\"")),
             ("unknown-single-dash", () => Reject(["-typo"], "unknown option \"-typo\"")),
