@@ -3,6 +3,19 @@
 All notable changes to this project are documented here. This file is generated
 from [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org).
+## [0.2.4] ([compare](https://github.com/bmiddha/devtunnel-ssh/compare/v0.2.3...v0.2.4)) - 2026-12-03
+
+### 🐛 Bug Fixes
+
+- Skip the devtunnel CLI's welcome banner in JSON replies ([36a909b](https://github.com/bmiddha/devtunnel-ssh/commit/36a909b9befdd663371452200c5002bbf001450f))
+- Give the processes dtssh runs an empty stdin ([c03cf31](https://github.com/bmiddha/devtunnel-ssh/commit/c03cf31ad3974743dd748a376786d99b615c0e89))
+- *(host)* Reject unknown options ([bb6ffc5](https://github.com/bmiddha/devtunnel-ssh/commit/bb6ffc5792aeb64675e569be2f700dee3bdf819f))
+
+### 👷 CI & Build
+
+- Notify and label released PRs as the release bot ([472e103](https://github.com/bmiddha/devtunnel-ssh/commit/472e1034947b15576cd7d0e21463394d1a6d98f1))
+
+
 ## [0.2.3] ([compare](https://github.com/bmiddha/devtunnel-ssh/compare/v0.2.2...v0.2.3)) - 2026-10-31
 
 ### 🐛 Bug Fixes
