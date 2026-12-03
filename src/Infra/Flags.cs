@@ -30,6 +30,17 @@ internal sealed class Flags
     private static bool IsFlag(string a) =>
         a.Length >= 2 && a[0] == '-' && !char.IsDigit(a[1]);
 
+    // Whether a names one of this command's options, as "--persist" or "-tunnel=x" do. A value
+    // can begin with a dash, as "-host" can, so only these count as a missing value.
+    private bool IsOption(string a, HashSet<string> valueNames)
+    {
+        if (!IsFlag(a)) return false;
+        var name = a.TrimStart('-');
+        var eq = name.IndexOf('=');
+        if (eq >= 0) name = name[..eq];
+        return boolNames.Contains(name) || valueNames.Contains(name);
+    }
+
     private void ParseInto(string[] args, HashSet<string>? valueNames = null)
     {
         for (int i = 0; i < args.Length; i++)
@@ -50,7 +61,7 @@ internal sealed class Flags
                     }
                     if (valueNames.Contains(name) &&
                         (inlineVal == "" || (inlineVal is null &&
-                            (i + 1 == args.Length || args[i + 1] == "" || IsFlag(args[i + 1])))))
+                            (i + 1 == args.Length || args[i + 1] == "" || IsOption(args[i + 1], valueNames)))))
                     {
                         throw new ArgumentException($"--{name} requires a value");
                     }

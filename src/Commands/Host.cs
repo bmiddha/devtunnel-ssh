@@ -17,16 +17,9 @@ internal static class HostCommand
 {
     public static async Task<int> RunAsync(string[] args)
     {
-        var f = Flags.Parse(args, "system-sshd", "persist");
-        var port = f.Int("port", 2222);
-        var loginUser = f.Str("user");
-        var aliasFlag = f.Str("alias");
-        var tunnelFlag = f.Str("tunnel");
-        var expiration = f.Str("expiration");
-        var systemSshd = f.Bool("system-sshd", false);
-        var persist = f.Bool("persist", false);
-
+        // Help comes first: the strict parser rejects -h, --help and help.
         if (args.Any(a => a is "-h" or "--help" or "help")) { PrintUsage(); return 0; }
+        var (port, loginUser, aliasFlag, tunnelFlag, expiration, systemSshd, persist) = HostOptions.Parse(args);
 
         Paths.EnsureAll();
         var ct = CancellationToken.None;
