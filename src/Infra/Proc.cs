@@ -13,12 +13,14 @@ internal readonly record struct ProcResult(int ExitCode, string Stdout, string S
 
 internal static class Proc
 {
-    // Runs an executable, capturing stdout/stderr. Never throws on non-zero exit.
+    // Runs an executable with an empty stdin, capturing stdout/stderr. Never throws on
+    // non-zero exit.
     public static async Task<ProcResult> RunAsync(
         string file, IReadOnlyList<string> args, CancellationToken ct = default)
     {
         var psi = new ProcessStartInfo(file)
         {
+            RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
@@ -33,6 +35,10 @@ internal static class Proc
         p.OutputDataReceived += (_, e) => { if (e.Data is not null) sb.AppendLine(e.Data); };
         p.ErrorDataReceived += (_, e) => { if (e.Data is not null) eb.AppendLine(e.Data); };
         p.Start();
+        // Give the child an empty stdin rather than ours: under `dtssh proxy`, ours is ssh's
+        // connection, and a child that read it would take bytes meant for the SSH session.
+        // Nothing run through here needs input; RunInteractiveAsync is for commands that do.
+        p.StandardInput.Close();
         p.BeginOutputReadLine();
         p.BeginErrorReadLine();
         try
