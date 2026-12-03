@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using Dtssh.Infra;
 using Dtssh.Json;
@@ -182,28 +183,34 @@ internal static class DevtunnelCli
 
         try
         {
-            var parsed = JsonSerializer.Deserialize(r.Stdout, AppJsonContext.Default.DevtunnelTokenResult);
-            if (!string.IsNullOrEmpty(parsed?.Token)) return parsed!.Token!;
+            if (ParseToken(r.Stdout) is { } token) return token;
         }
-        catch (JsonException) { /* fall through to bare-token scrape */ }
+        catch (JsonException)
+        {
+            if (ParseSkippingText(r.Stdout, ParseToken) is { } token) return token;
+        }
 
         var bare = r.StdoutTrim;
         if (bare.Length > 0 && !bare.Any(char.IsWhiteSpace)) return bare;
         throw new DtsshException($"could not parse {scope} token for {tunnelId}");
     }
 
+    private static string? ParseToken(string json) =>
+        JsonSerializer.Deserialize(json, AppJsonContext.Default.DevtunnelTokenResult)?.Token is { Length: > 0 } token
+            ? token
+            : null;
+
     // `devtunnel show <id> -j` -> tunnel, or null if it doesn't exist / not owned.
     public static async Task<CliTunnel?> ShowAsync(string tunnelId, CancellationToken ct = default)
     {
         var r = await Proc.RunAsync(Binary(), new[] { "show", tunnelId, "-j" }, ct).ConfigureAwait(false);
         if (!r.Ok) return null;
-        try
-        {
-            var show = JsonSerializer.Deserialize(r.Stdout, AppJsonContext.Default.CliShowResult);
-            return show?.Tunnel;
-        }
-        catch (JsonException) { return null; }
+        try { return ParseShow(r.Stdout); }
+        catch (JsonException) { return ParseSkippingText(r.Stdout, ParseShow); }
     }
+
+    private static CliTunnel? ParseShow(string json) =>
+        JsonSerializer.Deserialize(json, AppJsonContext.Default.CliShowResult)?.Tunnel;
 
     public static async Task<bool> ExistsAsync(string tunnelId, CancellationToken ct = default)
         => tunnelId.Length > 0 && await ShowAsync(tunnelId, ct).ConfigureAwait(false) is not null;
@@ -224,18 +231,22 @@ internal static class DevtunnelCli
                 $"devtunnel list failed (are you logged in? run `dtssh login`): {r.StderrTrim}");
         var trimmed = r.StdoutTrim;
         if (trimmed.Length == 0) return Array.Empty<CliTunnel>();
-        try
-        {
-            if (trimmed.StartsWith('['))
-                return JsonSerializer.Deserialize(trimmed, AppJsonContext.Default.CliTunnelArray)
-                    ?? Array.Empty<CliTunnel>();
-            var obj = JsonSerializer.Deserialize(trimmed, AppJsonContext.Default.CliListResult);
-            return (IReadOnlyList<CliTunnel>?)obj?.Tunnels ?? obj?.Value ?? Array.Empty<CliTunnel>();
-        }
+        try { return ParseList(trimmed); }
         catch (JsonException e)
         {
-            throw new DtsshException($"parse devtunnel list output: {e.Message}");
+            return ParseSkippingText(r.Stdout, ParseList)
+                ?? throw new DtsshException($"parse devtunnel list output: {e.Message}");
         }
+    }
+
+    private static IReadOnlyList<CliTunnel> ParseList(string json)
+    {
+        var trimmed = json.Trim();
+        if (trimmed.StartsWith('['))
+            return JsonSerializer.Deserialize(trimmed, AppJsonContext.Default.CliTunnelArray)
+                ?? Array.Empty<CliTunnel>();
+        var obj = JsonSerializer.Deserialize(trimmed, AppJsonContext.Default.CliListResult);
+        return (IReadOnlyList<CliTunnel>?)obj?.Tunnels ?? obj?.Value ?? Array.Empty<CliTunnel>();
     }
 
     // Creates a new tunnel with the given port, labels and description, returning
@@ -252,7 +263,8 @@ internal static class DevtunnelCli
 
         var r = await Proc.RunAsync(Binary(), args, ct).ConfigureAwait(false);
         if (!r.Ok) throw new DtsshException($"devtunnel create: {r.StderrTrim}");
-        var t = ParseTunnel(r.Stdout) ?? throw new DtsshException("could not parse created tunnel id");
+        var t = ParseTunnel(r.Stdout) ?? ParseSkippingText(r.Stdout, ParseTunnel)
+            ?? throw new DtsshException("could not parse created tunnel id");
         var id = FullId(t);
         await PortCreateAsync(id, port, ct).ConfigureAwait(false);
         return id;
@@ -286,6 +298,47 @@ internal static class DevtunnelCli
         catch (JsonException) { }
         try { return JsonSerializer.Deserialize(json, AppJsonContext.Default.CliTunnel); }
         catch (JsonException) { return null; }
+    }
+
+    // The devtunnel CLI prints its first-run banner ("Welcome to dev tunnels!", its version
+    // and license links) on stdout before a -j reply whenever its settings file is missing or
+    // from another CLI version; deleting the tunnel the CLI last used deletes that file. So
+    // when a reply doesn't parse as a whole, read a single JSON value starting at each line
+    // that opens an object or array, until one parses, and warn about the lines skipped
+    // before and after it. The warning never quotes the JSON, which in a token reply is an
+    // access token.
+    private static T? ParseSkippingText<T>(string stdout, Func<string, T?> parse) where T : class
+    {
+        var lines = stdout.Split('\n');
+        for (var start = 0; start < lines.Length; start++)
+        {
+            var first = lines[start].TrimStart();
+            if (!first.StartsWith('{') && !first.StartsWith('[')) continue;
+            var text = Encoding.UTF8.GetBytes(string.Join('\n', lines[start..]));
+            T? parsed;
+            int end;
+            try
+            {
+                // Reads only the value that opens here, whatever follows it.
+                var reader = new Utf8JsonReader(text);
+                reader.Read();
+                reader.Skip();
+                end = (int)reader.BytesConsumed;
+                parsed = parse(Encoding.UTF8.GetString(text, 0, end));
+            }
+            catch (JsonException) { continue; }
+            if (parsed is null) continue;
+
+            var after = Encoding.UTF8.GetString(text, end, text.Length - end).Split('\n');
+            var skipped = lines[..start].Concat(after)
+                .Select(l => l.Trim()).Where(l => l.Length > 0).ToList();
+            if (skipped.Count > 0)
+                Console.Error.WriteLine(
+                    $"dtssh: warning: skipped {skipped.Count} {(skipped.Count == 1 ? "line" : "lines")} " +
+                    $"that devtunnel printed with its JSON reply, starting \"{skipped[0]}\"");
+            return parsed;
+        }
+        return null;
     }
 }
 
