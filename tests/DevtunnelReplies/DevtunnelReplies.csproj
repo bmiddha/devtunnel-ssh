@@ -12,5 +12,6 @@
     <Compile Include="..\..\src\Infra\Paths.cs" Link="Paths.cs" />
     <Compile Include="..\..\src\Infra\Proc.cs" Link="Proc.cs" />
     <Compile Include="..\..\src\Infra\Log.cs" Link="Log.cs" />
+    <Compile Include="..\..\src\Ssh\SshInput.cs" Link="SshInput.cs" />
   </ItemGroup>
 </Project>

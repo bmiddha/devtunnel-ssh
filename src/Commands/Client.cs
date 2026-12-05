@@ -7,8 +7,8 @@ using Dtssh.Ssh;
 namespace Dtssh.Commands;
 
 // Client-side commands: discover, list, remove, connect, config, doctor.
-// Pairing is fully automatic: `discover` enumerates dtssh-labelled tunnels on the
-// account and reconstructs everything needed to connect. The C# proxy connects
+// Discovery lists public metadata; only explicit fingerprint-verified pairing
+// installs client configuration. The C# proxy connects
 // the tunnel in-process per invocation (no persistent forwarder process), so the
 // Go `forward` status/stop concept and the "FORWARDER" column in `list` are dropped.
 
@@ -22,109 +22,50 @@ internal static class DiscoverCommand
         var prune = f.Bool("prune", false);
         var clean = f.Bool("clean", false);
         var ct = CancellationToken.None;
-
-        Paths.EnsureAll();
+        if (prune || clean)
+            throw new DtsshException("discovery no longer removes local trust or remote tunnels; remove a chosen alias explicitly");
         _ = await DevtunnelCli.EnsureBinaryAsync(ct).ConfigureAwait(false);
 
-        var hosts = await Discover.ListAsync(ct).ConfigureAwait(false);
+        var (hosts, skipped) = await Discover.ListAsync(ct).ConfigureAwait(false);
         if (hosts.Count == 0)
         {
             Console.WriteLine("dtssh: no discoverable hosts found on this devtunnel account.");
             Console.WriteLine("       On a host, run `dtssh host` to publish one.");
-            return 0;
-        }
-
-        if (clean)
-        {
-            var deleted = new HashSet<string>();
-            foreach (var s in Discover.Stale(hosts))
-            {
-                try { await DevtunnelCli.DeleteAsync(s.TunnelId, ct).ConfigureAwait(false); }
-                catch (Exception e)
-                {
-                    Console.Error.WriteLine($"dtssh: could not delete stale tunnel {s.TunnelId}: {e.Message}");
-                    continue;
-                }
-                deleted.Add(s.TunnelId);
-                if (!quiet)
-                    Console.WriteLine($"dtssh: deleted stale tunnel {s.TunnelId} (superseded alias \"{s.Meta.Alias}\")");
-            }
-            if (deleted.Count > 0)
-                hosts = hosts.Where(h => !deleted.Contains(h.TunnelId)).ToList();
+            return skipped == 0 ? 0 : 1;
         }
 
         var resolved = Discover.Resolve(hosts);
         if (resolved.Count == 0)
         {
             Console.WriteLine("dtssh: no discoverable hosts (matching tunnels had no dtssh metadata).");
-            return 0;
+            return skipped == 0 ? 0 : 1;
         }
 
-        var found = new HashSet<string>();
         foreach (var r in resolved)
         {
-            try { Materialize(r.Alias, r.Host); }
-            catch (Exception e) { Console.Error.WriteLine($"dtssh: skip \"{r.Alias}\": {e.Message}"); continue; }
-            found.Add(r.Alias);
             var note = "";
             if (r.Ambiguous) note = "  (alias collided; suffixed with tunnel id)";
             if (r.Unconfirmed) note += "  (host connection unconfirmed — connecting will fail if stale)";
             if (quiet) Console.WriteLine(r.Alias);
-            else Console.WriteLine($"dtssh: wired up {r.Alias,-24} ({r.Host.Meta.User}@ tunnel {r.Host.TunnelId}){note}");
-        }
-
-        if (prune)
-        {
-            foreach (var e in SshConfigFile.List())
-            {
-                if (found.Contains(e.Alias)) continue;
-                SshConfigFile.Remove(e.Alias);
-                TryDelete(Path.Combine(Paths.ClientDir(), e.Alias + ".key"));
-                if (!quiet) Console.WriteLine($"dtssh: pruned stale alias \"{e.Alias}\"");
-            }
+            else Console.WriteLine($"dtssh: available {r.Alias,-24} ({r.Host.Meta.User}@ tunnel {r.Host.TunnelId}){note}");
         }
 
         if (!quiet)
-        {
-            var hint = resolved[0].Alias;
-            foreach (var r in resolved)
-                if (!r.Unconfirmed && !r.Ambiguous && found.Contains(r.Alias)) { hint = r.Alias; break; }
-            Console.WriteLine($"\nConnect with:  ssh {hint}");
-        }
-        return 0;
+            Console.WriteLine("\nTo pair, get the host's fingerprint on the host itself (dtssh host-key), then run:\n    dtssh pair <tunnel-id> --host-key SHA256:...");
+        return skipped == 0 ? 0 : 1;
     }
-
-    // Installs the ssh_config alias, private key and host-key pin for a discovered
-    // host, reconstructing the SSH key from the metadata seed.
-    private static void Materialize(string alias, Discover.Host h)
-    {
-        var ident = h.Meta.Identity();
-        var keyPath = KeyStore.WritePrivateKey(alias + ".key", ident.PrivatePem);
-        var entry = new SshConfigFile.Entry
-        {
-            Alias = alias,
-            User = h.Meta.User,
-            Port = h.Meta.Port,
-            TunnelId = h.TunnelId,
-            IdentityFile = keyPath,
-            HostPublicKey = h.Meta.HostPub,
-            DtsshBin = Cli.SelfPath(),
-        };
-        entry.Install();
-    }
-
-    private static void TryDelete(string p) { try { if (File.Exists(p)) File.Delete(p); } catch { } }
 
     private static void Usage() => Console.Error.Write(
 """
-dtssh discover — auto-discover dtssh hosts and wire up `ssh <alias>`
+dtssh discover — list dtssh hosts on your devtunnel account
 
 USAGE:
-    dtssh discover [-q] [--prune] [--clean]
+    dtssh discover [-q]
 
-    -q        print only the aliases wired up
-    --prune   remove local managed aliases no longer discoverable
-    --clean   delete superseded stale tunnels (offline duplicates of a live host)
+    -q        print only the suggested aliases
+
+Discovery changes nothing: no keys, host-key pins or SSH configuration.
+To use a host, pair with it; see `dtssh pair --help`.
 
 """);
 }
@@ -143,7 +84,7 @@ internal static class ListCommand
         var entries = SshConfigFile.List();
         if (entries.Count == 0)
         {
-            if (!quiet) Console.WriteLine("dtssh: no managed hosts. Discover them with: dtssh discover");
+            if (!quiet) Console.WriteLine("dtssh: no managed hosts. List candidates with dtssh discover, then verify and pair explicitly.");
             return Task.FromResult(0);
         }
         if (quiet)
@@ -168,14 +109,11 @@ internal static class RemoveCommand
             return Task.FromResult(2);
         }
         var alias = args[0];
+        SshInput.Alias(alias);
         SshConfigFile.Remove(alias);
-        TryDelete(Path.Combine(Paths.ClientDir(), alias + ".key"));
-        TryDelete(Path.Combine(Paths.ClientDir(), alias + ".token"));
-        Console.WriteLine($"dtssh: removed host alias \"{alias}\"");
+        Console.WriteLine($"dtssh: removed host alias \"{alias}\"; the shared client identity was retained.");
         return Task.FromResult(0);
     }
-
-    private static void TryDelete(string p) { try { if (File.Exists(p)) File.Delete(p); } catch { } }
 }
 
 internal static class ConnectCommand
@@ -196,27 +134,37 @@ internal static class ConnectCommand
 
 internal static class ConfigCommand
 {
-    public static async Task<int> RunAsync(string[] args)
+    public static Task<int> RunAsync(string[] args)
     {
         var f = Flags.Parse(args);
         var tunnelId = f.Arg(0);
         if (string.IsNullOrEmpty(tunnelId) || args.Any(a => a is "-h" or "--help"))
         {
-            Console.Error.WriteLine("usage: dtssh config <tunnel-id> [--port N] [--user U] [--alias A]");
-            return string.IsNullOrEmpty(tunnelId) ? 2 : 0;
+            Console.Error.WriteLine("usage: dtssh config <tunnel-id> [--alias A]\nPrint an already verified pairing. Use dtssh pair to create or change one.");
+            return Task.FromResult(string.IsNullOrEmpty(tunnelId) ? 2 : 0);
         }
-        var client = await KeyStore.EnsureClientIdentityAsync().ConfigureAwait(false);
+        SshInput.TunnelId(tunnelId);
+        if (f.Has("port") || f.Has("user"))
+            throw new DtsshException("config cannot change a trusted binding; use dtssh pair");
+        var matches = SshConfigFile.List().Where(e => e.TunnelId == tunnelId &&
+            (!f.Has("alias") || e.Alias.Equals(f.Str("alias"), StringComparison.OrdinalIgnoreCase))).ToList();
+        if (matches.Count != 1 || matches[0].PairingVersion != 2 || !matches[0].Pinned)
+            throw new DtsshException("select an existing verified pairing, or create one with dtssh pair");
+        var match = matches[0];
+        var (hostKey, pinned) = SshConfigFile.PinnedKey(match.Alias);
+        if (!pinned) throw new DtsshException("paired host key is missing; verify and re-pair explicitly");
         var entry = new SshConfigFile.Entry
         {
-            Alias = f.Str("alias", "dt-host"),
-            User = f.Str("user", Cli.CurrentUser()),
-            Port = f.Int("port", 2222),
+            Alias = match.Alias,
+            User = match.User,
+            Port = match.Port,
             TunnelId = tunnelId,
-            IdentityFile = client.PrivatePath,
+            IdentityFile = match.IdentityFile,
+            HostPublicKey = hostKey,
             DtsshBin = Cli.SelfPath(),
         };
         Console.Write(entry.Block());
-        return 0;
+        return Task.FromResult(0);
     }
 }
 

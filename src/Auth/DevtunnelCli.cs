@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using Dtssh.Infra;
 using Dtssh.Json;
+using Dtssh.Ssh;
 
 namespace Dtssh.Auth;
 
@@ -142,7 +143,6 @@ internal static class DevtunnelCli
         yield return ManagedPath();
         yield return Path.Combine(home, "bin", "devtunnel");
         yield return "/usr/local/bin/devtunnel";
-        yield return "/tmp/devtunnel";
     }
 
     private static string? Which(string exe)
@@ -176,6 +176,7 @@ internal static class DevtunnelCli
     // Issues a tunnel access token with the given scope ("host" or "connect").
     public static async Task<string> IssueTokenAsync(string tunnelId, string scope, CancellationToken ct = default)
     {
+        SshInput.TunnelId(tunnelId);
         var r = await Proc.RunAsync(Binary(), new[] { "token", tunnelId, "--scopes", scope, "-j" }, ct)
             .ConfigureAwait(false);
         if (!r.Ok)
@@ -203,6 +204,7 @@ internal static class DevtunnelCli
     // `devtunnel show <id> -j` -> tunnel, or null if it doesn't exist / not owned.
     public static async Task<CliTunnel?> ShowAsync(string tunnelId, CancellationToken ct = default)
     {
+        SshInput.TunnelId(tunnelId);
         var r = await Proc.RunAsync(Binary(), new[] { "show", tunnelId, "-j" }, ct).ConfigureAwait(false);
         if (!r.Ok) return null;
         try { return ParseShow(r.Stdout); }
@@ -215,8 +217,19 @@ internal static class DevtunnelCli
     public static async Task<bool> ExistsAsync(string tunnelId, CancellationToken ct = default)
         => tunnelId.Length > 0 && await ShowAsync(tunnelId, ct).ConfigureAwait(false) is not null;
 
+    public static async Task<CliTunnel> ShowRequiredAsync(string tunnelId, CancellationToken ct = default)
+    {
+        SshInput.TunnelId(tunnelId);
+        var r = await Proc.RunAsync(Binary(), new[] { "show", tunnelId, "-j" }, ct).ConfigureAwait(false);
+        if (!r.Ok) throw new DtsshException($"devtunnel show failed: {r.StderrTrim}");
+        var tunnel = ParseTunnel(r.Stdout) ?? ParseSkippingText(r.Stdout, ParseTunnel)
+            ?? throw new DtsshException($"could not parse tunnel details for {tunnelId}");
+        SshInput.TunnelId(FullId(tunnel));
+        return tunnel;
+    }
     public static async Task DeleteAsync(string tunnelId, CancellationToken ct = default)
     {
+        SshInput.TunnelId(tunnelId);
         var r = await Proc.RunAsync(Binary(), new[] { "delete", tunnelId }, ct).ConfigureAwait(false);
         if (!r.Ok) throw new DtsshException($"devtunnel delete {tunnelId}: {r.StderrTrim}");
     }
@@ -256,6 +269,17 @@ internal static class DevtunnelCli
         int port, string? expiration, IReadOnlyList<string> labels,
         string? description, CancellationToken ct = default)
     {
+        SshInput.Port(port);
+        var id = await CreateRecordAsync(labels, description, expiration, ct).ConfigureAwait(false);
+        await PortCreateAsync(id, port, ct).ConfigureAwait(false);
+        return id;
+    }
+
+    // A request record has no ports, listener or private authentication material.
+    public static async Task<string> CreateRecordAsync(
+        IReadOnlyList<string> labels, string? description, string? expiration = null,
+        CancellationToken ct = default)
+    {
         var args = new List<string> { "create", "-j" };
         if (!string.IsNullOrEmpty(expiration)) { args.Add("--expiration"); args.Add(expiration!); }
         foreach (var l in labels) if (!string.IsNullOrEmpty(l)) { args.Add("--labels"); args.Add(l); }
@@ -266,13 +290,24 @@ internal static class DevtunnelCli
         var t = ParseTunnel(r.Stdout) ?? ParseSkippingText(r.Stdout, ParseTunnel)
             ?? throw new DtsshException("could not parse created tunnel id");
         var id = FullId(t);
-        await PortCreateAsync(id, port, ct).ConfigureAwait(false);
+        SshInput.TunnelId(id);
         return id;
+    }
+
+    public static async Task UpdateDescriptionAsync(
+        string tunnelId, string description, CancellationToken ct = default)
+    {
+        SshInput.TunnelId(tunnelId);
+        var result = await Proc.RunAsync(Binary(),
+            new[] { "update", tunnelId, "--description", description, "-j" }, ct).ConfigureAwait(false);
+        if (!result.Ok) throw new DtsshException($"devtunnel update failed: {result.StderrTrim}");
     }
 
     // Adds a TCP port to an existing tunnel.
     public static async Task PortCreateAsync(string tunnelId, int port, CancellationToken ct = default)
     {
+        SshInput.TunnelId(tunnelId);
+        SshInput.Port(port);
         var r = await Proc.RunAsync(Binary(),
             new[] { "port", "create", tunnelId, "-p", port.ToString(), "--protocol", "auto" }, ct)
             .ConfigureAwait(false);

@@ -42,6 +42,14 @@ internal static class Program
                 case "remove": return await RemoveCommand.RunAsync(rest);
                 case "connect": return await ConnectCommand.RunAsync(rest);
                 case "config": return await ConfigCommand.RunAsync(rest);
+                case "request": return await EnrollmentCommands.RequestAsync(rest);
+                case "requests": return await EnrollmentCommands.RequestsAsync(rest);
+                case "approve": return await EnrollmentCommands.ApproveAsync(rest);
+                case "approvals": return await EnrollmentCommands.ApprovalsAsync(rest);
+                case "revoke": return await EnrollmentCommands.RevokeAsync(rest);
+                case "identity": return await EnrollmentCommands.IdentityAsync(rest);
+                case "host-key": return await EnrollmentCommands.HostKeyAsync(rest);
+                case "pair": return await EnrollmentCommands.PairAsync(rest);
                 case "doctor": return await DoctorCommand.RunAsync(rest);
                 case "version" or "--version" or "-v":
                     Console.WriteLine($"dtssh {Version}");
@@ -71,25 +79,32 @@ USAGE:
     dtssh <command> [options]
 
 HOST COMMANDS (run on the machine you want to reach):
-    host        Expose this machine for SSH over a dev tunnel; publish
-                discovery metadata so logged-in clients find it automatically.
+    host        Expose this machine for SSH over a dev tunnel. Clients
+                still need your approval before they can log in.
     service     Run the host as an auto-restarting user service (install,
                 uninstall, start, stop, status, logs).
+    requests    List clients asking to log in.
+    approve     Let a client log in, after checking its fingerprint.
+    approvals   List clients approved on this host.
+    revoke      Stop a client logging in to this host.
+    host-key    Show this host's fingerprint, for clients to pair with.
 
 SETUP:
     login       Log into Microsoft Dev Tunnels (auto-downloads the devtunnel
                 CLI if missing); passes flags through to `devtunnel user login`.
 
 CLIENT COMMANDS (run on the machine you connect from):
-    discover    Auto-discover dtssh hosts on your devtunnel account and wire
-                up 'ssh <alias>' with no setup — the only pairing step.
+    identity    Show this client's public key and fingerprint.
+    request     Ask hosts to let this client log in (sends its public key).
+    discover    List hosts on your devtunnel account; changes nothing.
+    pair        Set up 'ssh <alias>' after checking the host's fingerprint.
     list        List the host aliases dtssh currently manages.
-    remove      Remove a managed host alias (config, key, known_hosts pin).
+    remove      Remove a managed alias and pin, retaining the client identity.
     connect     Thin ssh wrapper: dtssh connect <alias> [ssh args...]
-    proxy       OpenSSH ProxyCommand (wired up automatically by discover).
+    proxy       OpenSSH ProxyCommand (wired up by pair).
 
 UTILITIES:
-    config      Print an ssh_config block for a tunnel.
+    config      Print an already verified pairing's ssh_config block.
     doctor      Check that devtunnel/ssh/sshd are available.
     version     Print version.
 
@@ -97,14 +112,21 @@ EXAMPLES:
     # First-time setup (auto-downloads the devtunnel CLI, then logs you in):
     dtssh login
 
-    # On the host:
+    # On the host (prints its fingerprint and tunnel ID):
     dtssh host --port 2222
 
     # Keep the host up automatically (auto-start at login + auto-restart):
     dtssh service install --port 2222
 
-    # On a client logged into the same devtunnel account:
+    # 1. On a client, ask for access (prints the approve command to run):
+    dtssh request
+
+    # 2. On each host, approve it with the command the client printed:
+    dtssh approve <request-id> --fingerprint SHA256:...
+
+    # 3. On the client, pair using the fingerprint shown on the host:
     dtssh discover
+    dtssh pair <tunnel-id> --host-key SHA256:...
     ssh dt-myhost
 
 """);

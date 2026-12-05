@@ -20,8 +20,8 @@ internal sealed record ServiceInstallOptions(IReadOnlyList<string> HostArgs, boo
             throw new ArgumentException($"services always persist; omit --persist={f.Str("persist")}");
         }
 
-        // Reconstruct the `dtssh host` args. --persist reuses one tunnel + a stable
-        // identity across restarts.
+        // Reconstruct the `dtssh host` args. --persist reuses a tunnel, never a
+        // distributed client identity.
         var hostArgs = new List<string> { "--persist", "--port", f.Int("port", 2222).ToString() };
         foreach (var name in new[] { "user", "alias", "tunnel", "expiration" })
         {

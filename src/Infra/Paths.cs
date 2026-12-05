@@ -48,7 +48,11 @@ internal static class Paths
     public static string LogsDir() => Path.Combine(StateRoot(), "logs");
     public static string BinDir() => Path.Combine(CacheRoot(), "bin");
 
-    public static string SshConfigPath() => Path.Combine(Home(), ".ssh", "config");
+    public static string SshConfigPath()
+    {
+        var path = Environment.GetEnvironmentVariable("DTSSH_SSH_CONFIG");
+        return string.IsNullOrEmpty(path) ? Path.Combine(Home(), ".ssh", "config") : Path.GetFullPath(path);
+    }
 
     // Creates dir (and parents) with owner-only permissions where the OS supports it.
     public static void EnsureDir(string dir)

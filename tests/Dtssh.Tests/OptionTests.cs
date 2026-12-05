@@ -1,0 +1,84 @@
+using System.Text.Json;
+using Dtssh.Discovery;
+using Dtssh.Infra;
+using Dtssh.Json;
+using Dtssh.Keys;
+using FakeDevtunnel;
+
+namespace Dtssh.Tests;
+
+// Mistyped options fail by name, before anything runs, and skipped hosts are named.
+public sealed class OptionTests
+{
+    [Fact]
+    public async Task ApproveAndPairNameAMistypedOption()
+    {
+        using var scope = new TestScope();
+        var fingerprint = SshPublicKey.Parse(TestScope.Key(1)).Fingerprint;
+
+        var approve = await scope.Run("host", "approve", "some-request.usw2", "--finger-print", fingerprint);
+        approve.Failed();
+        Assert.Contains("unknown option \"--finger-print\"", approve.Error);
+        var missing = await scope.Run("host", "approve", "some-request.usw2");
+        missing.Failed();
+        Assert.Contains("approve requires --fingerprint SHA256:", missing.Error);
+
+        var pair = await scope.Run("client", "pair", "some-host.usw2", "--hostkey", fingerprint);
+        pair.Failed();
+        Assert.Contains("unknown option \"--hostkey\"", pair.Error);
+        var noKey = await scope.Run("client", "pair", "some-host.usw2");
+        noKey.Failed();
+        Assert.Contains("pair requires --host-key SHA256:", noKey.Error);
+        var extra = await scope.Run("client", "pair", "some-host.usw2", "other-host.usw2", "--host-key", fingerprint);
+        extra.Failed();
+        Assert.Contains("unexpected argument \"other-host.usw2\"", extra.Error);
+
+        Assert.False(File.Exists(scope.LogPath));
+        Assert.False(Directory.Exists(scope.Home("host")));
+        Assert.False(Directory.Exists(scope.Home("client")));
+    }
+
+    [Fact]
+    public void StrictParsingAcceptsOnlyTheExpectedPositionals()
+    {
+        var f = Flags.ParseStrict(["req-1.usw2", "--fingerprint", "SHA256:x"], 1, ["fingerprint"]);
+        Assert.Equal("req-1.usw2", f.Arg(0));
+        Assert.Equal("SHA256:x", f.Str("fingerprint"));
+        Assert.Equal("unexpected argument \"two\"",
+            Assert.Throws<ArgumentException>(() => Flags.ParseStrict(["one", "two"], 1, ["fingerprint"])).Message);
+        Assert.Equal("unexpected argument \"one\"",
+            Assert.Throws<ArgumentException>(() => Flags.ParseStrict(["one"], ["fingerprint"])).Message);
+    }
+
+    [Fact]
+    public async Task DiscoverNamesTheHostsItSkips()
+    {
+        using var scope = new TestScope();
+        scope.AddHost("host-one.usw2", TestScope.Key(1), "dt-new");
+        var state = SimulationState.Load(scope.StatePath);
+        void Add(string id, string description) => state.Tunnels.Add(new SimulatedTunnel
+        {
+            TunnelId = id, Description = description, Labels = new[] { Discover.Label }, HostConnections = 1,
+        });
+        // What upstream v0.2.3 publishes, seed included.
+        Add("old-host.usw2", "{\"v\":1,\"a\":\"dt-old\",\"p\":2222,\"u\":\"bob\",\"h\":\"" + TestScope.Key(2) +
+            "\",\"k\":\"c2VlZA\",\"c\":\"old-host\"}");
+        // An alias that would put text on the user's terminal is never echoed.
+        Add("tricky.usw2", "{\"v\":1,\"a\":\"dt-\\u001b[31mred\\nfake line\"}");
+        Add("garbage.usw2", "not json at all");
+        Add("bad_id!.usw2", "{\"v\":1,\"a\":\"dt-badid\"}");
+        state.Save(scope.StatePath);
+
+        var result = await scope.Run("client", "discover");
+        result.Failed();
+        Assert.Contains("skipped dt-old (tunnel old-host.usw2): it publishes seed-based version-1 metadata", result.Error);
+        Assert.Contains("skipped tunnel tricky.usw2: it publishes seed-based version-1 metadata", result.Error);
+        Assert.Contains("skipped tunnel garbage.usw2: its discovery metadata is invalid or unsupported", result.Error);
+        Assert.Contains("skipped dt-badid (a tunnel with an invalid ID)", result.Error);
+        Assert.DoesNotContain("\u001b", result.Error, StringComparison.Ordinal);
+        Assert.DoesNotContain("fake line", result.Error);
+        Assert.DoesNotContain("bad_id!", result.Error);
+        Assert.DoesNotContain("c2VlZA", result.Error);
+        Assert.Contains("available dt-new", result.Output);
+    }
+}

@@ -1,7 +1,9 @@
 # Copilot instructions for dtssh
 
-`dtssh` makes `ssh <alias>` work through a Microsoft Dev Tunnel with no manual SSH
-setup. It's a single **.NET 10 NativeAOT** CLI (single self-contained binary).
+This local-only variant makes `ssh <alias>` work through a Microsoft Dev Tunnel
+after explicit client approval and host-fingerprint verification. It's a single
+**.NET 10 NativeAOT** CLI (single self-contained binary). Do not push or publish
+these changes.
 
 ## Project layout
 - `Dtssh.csproj` — `<Version>` (line ~16) is the **single source of truth** for the
@@ -41,9 +43,15 @@ setup. It's a single **.NET 10 NativeAOT** CLI (single self-contained binary).
 - Validate workflow changes with `actionlint`.
 
 ## Design notes
-- Two auth layers: the tunnel (login/connect token) **and** SSH public-key auth.
-  "No extra SSH auth" = dtssh provisions the key for you, not that auth is disabled.
-- `sshd` binds to loopback; the tunnel is the only ingress. Host keys are **pinned**
-  on discovery (no trust-on-first-use) and self-heal from account-private metadata.
+- Client private keys stay on their client. Version-2 discovery and enrollment
+  metadata carry only public data. Reject older metadata; do not restore seed-based pairing.
+- Only explicit local approval adds keys to `host/approved_keys`. Do not import
+  legacy `authorized_keys`, auto-approve requests, or reset approvals on startup.
+- `sshd` binds to loopback; only its configured port may be forwarded. Only the
+  dedicated server is supported; `--system-sshd` is rejected.
+- `pair` requires a host fingerprint verified outside tunnel metadata. Pins never
+  self-heal from metadata; replacement needs explicit `pair --replace`.
+- Tests use a local fake devtunnel CLI and isolated `DTSSH_HOME` plus
+  `DTSSH_SSH_CONFIG`. Do not test against ordinary SSH state or live resources.
 - The `devtunnel` CLI is used only for login/tunnel-create/token issuance and is
   auto-downloaded; tunnel host+client connections run in-process via the SDK.
