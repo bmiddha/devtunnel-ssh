@@ -91,12 +91,16 @@ for each of those hosts.
 A request is a small record on your devtunnel account, holding only the client's
 name and public key. It has no ports and accepts no connections. Running
 `dtssh request` again updates the same record. Each record counts toward your
-account's tunnel limit and can expire; if it has, `dtssh request --new` publishes
-a fresh one for the same key. `--new` doesn't delete the old record if it still
-exists.
+account's tunnel limit and can expire. If the saved record has expired or been
+deleted, `dtssh request` publishes a new one for the same key, and hosts that
+approved this client still allow it. `--new` publishes a new record even when the
+saved one still exists, without deleting the old one.
 
 If a host's key or tunnel changes, `pair` refuses to update the alias until you
 check the new fingerprint on the host and run it again with `--replace`.
+`dtssh doctor` lists the tunnel IDs this machine has saved (its request, its
+pairings and any service tunnel), checks which are still on your account, and
+says how to fix each missing one.
 
 dtssh reads an SSH config through a symbolic link, such as one a dotfiles tool
 manages, but `pair` and `remove` won't write through one. Instead, set
@@ -143,7 +147,7 @@ Unknown options, unexpected arguments, and missing option values are rejected.
 | `dtssh list` | List configured host aliases. |
 | `dtssh remove <alias>` | Remove an alias and pin, keeping the shared client identity. |
 | `dtssh config <id>` | Print an already paired tunnel's configuration. |
-| `dtssh doctor` | Check your environment. |
+| `dtssh doctor` | Check tools, and whether this machine's saved tunnels still exist. |
 
 Run `dtssh <command> --help` for options. Set `DTSSH_DEBUG=1` for diagnostics.
 
@@ -196,8 +200,8 @@ no compatibility mode that trusts them automatically.
   accepts only a tunnel that already carries this host's current metadata. A
   service remembers its tunnel in `host/service-v2-<alias>.tunnel`, under the
   data folder that `dtssh doctor` shows. If that tunnel has been deleted or has
-  expired, the host stops with an error rather than quietly creating another;
-  delete that file to let it create a fresh one.
+  expired, the host stops with an error naming that file, rather than quietly
+  creating another; delete the file to let it create a fresh one.
 - Aliases set up by the old `dtssh discover` no longer connect. Pair again with
   `pair --replace`, checking the fingerprint on the host. dtssh doesn't delete
   old client key files or old tunnels for you.

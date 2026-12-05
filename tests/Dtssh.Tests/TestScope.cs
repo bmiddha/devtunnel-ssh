@@ -79,10 +79,26 @@ internal sealed class TestScope : IDisposable
             ["DTSSH_DEVTUNNEL"] = FakeCli(),
             ["DTSSH_FAKE_STATE"] = StatePath,
             ["DTSSH_FAKE_LOG"] = LogPath,
+            ["DTSSH_FAKE_FAIL"] = FailOperations,
             ["DTSSH_DEBUG"] = "1",
             ["DTSSH_DIRECT"] = "",
         });
     }
+
+    // Comma-separated fake CLI operations that should fail, such as "list".
+    public string FailOperations { get; set; } = "";
+
+    public void RemoveTunnel(string id)
+    {
+        var state = SimulationState.Load(StatePath);
+        Assert.Equal(1, state.Tunnels.RemoveAll(t => t.TunnelId == id));
+        state.Save(StatePath);
+    }
+
+    // The fake CLI's calls so far, by operation name.
+    public List<string> Calls() => File.Exists(LogPath)
+        ? File.ReadAllLines(LogPath).Select(l => System.Text.Json.JsonDocument.Parse(l).RootElement[0].GetString()!).ToList()
+        : new List<string>();
 
     private static string Configuration => new DirectoryInfo(AppContext.BaseDirectory).Parent!.Name;
     private static string Extension => OperatingSystem.IsWindows() ? ".exe" : "";

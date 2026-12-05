@@ -262,6 +262,17 @@ internal static class DevtunnelCli
         return (IReadOnlyList<CliTunnel>?)obj?.Tunnels ?? obj?.Value ?? Array.Empty<CliTunnel>();
     }
 
+    // True only when the account's list succeeds without the tunnel. A failed list (not
+    // signed in, offline) proves nothing, so it never counts as missing.
+    public static async Task<bool> IsConfirmedMissingAsync(
+        string tunnelId, string label, CancellationToken ct = default)
+    {
+        IReadOnlyList<CliTunnel> tunnels;
+        try { tunnels = await ListByLabelAsync(label, ct).ConfigureAwait(false); }
+        catch (DtsshException) { return false; }
+        return !tunnels.Any(t => FullId(t).Equals(tunnelId, StringComparison.OrdinalIgnoreCase));
+    }
+
     // Creates a new tunnel with the given port, labels and description, returning
     // its full id (name.cluster). Tunnel creation needs a user token, so it goes
     // through the CLI; hosting then runs in-process on the SDK.

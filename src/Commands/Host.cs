@@ -3,6 +3,7 @@ using Dtssh.Auth;
 using Dtssh.Connections;
 using Dtssh.Discovery;
 using Dtssh.Infra;
+using Dtssh.Json;
 using Dtssh.Keys;
 using Dtssh.Ssh;
 
@@ -70,6 +71,7 @@ internal static class HostCommand
     {
         var effTunnelId = tunnelFlag;
         var createdFresh = string.IsNullOrEmpty(effTunnelId);
+        string? savedPath = null;
         if (persist && string.IsNullOrEmpty(tunnelFlag))
         {
             var saved = LoadPersistentTunnel(meta.Alias);
@@ -77,6 +79,7 @@ internal static class HostCommand
             {
                 effTunnelId = saved;
                 createdFresh = false;
+                savedPath = PersistTunnelPath(meta.Alias);
                 Log.Debugf("host: reusing persistent service tunnel {0}", saved);
             }
         }
@@ -88,14 +91,7 @@ internal static class HostCommand
             createdFresh = true;
         }
         else
-        {
-            var existing = await DevtunnelCli.ShowRequiredAsync(effTunnelId, ct).ConfigureAwait(false);
-            if (existing.Labels?.Contains(Discover.Label) != true ||
-                !Discover.Meta.TryDecode(existing.Description, out var previous) ||
-                previous.Alias != meta.Alias || previous.Port != meta.Port ||
-                previous.User != meta.User || previous.HostPub != meta.HostPub)
-                throw new DtsshException("reused tunnel does not match this host's seed-free version-2 metadata; create a fresh tunnel and re-pair");
-        }
+            await RequireReusableTunnelAsync(effTunnelId, meta, savedPath, ct).ConfigureAwait(false);
 
         if (persist && createdFresh) SavePersistentTunnel(meta.Alias, effTunnelId);
 
@@ -133,6 +129,28 @@ internal static class HostCommand
             var cancel = Task.Delay(Timeout.Infinite, ct);
             await Task.WhenAny(stop, cancel).ConfigureAwait(false);
         }
+    }
+
+    // A tunnel being reused must still exist and carry this host's metadata. A service's
+    // saved tunnel is never replaced automatically, because every client would then need
+    // to pair again; the error names the file to delete to start over deliberately.
+    internal static async Task RequireReusableTunnelAsync(
+        string tunnelId, Discover.Meta meta, string? savedPath, CancellationToken ct)
+    {
+        var startOver = savedPath is null ? "" :
+            $"\nThis tunnel ID was saved in {savedPath}. To start over with a new tunnel, delete " +
+            "that file and start the host again; each client then needs to pair with the new tunnel " +
+            "(dtssh pair --replace).";
+        CliTunnel existing;
+        try { existing = await DevtunnelCli.ShowRequiredAsync(tunnelId, ct).ConfigureAwait(false); }
+        catch (DtsshException e) { throw new DtsshException(e.Message + startOver); }
+        if (existing.Labels?.Contains(Discover.Label) != true ||
+            !Discover.Meta.TryDecode(existing.Description, out var previous) ||
+            previous.Alias != meta.Alias || previous.Port != meta.Port ||
+            previous.User != meta.User || previous.HostPub != meta.HostPub)
+            throw new DtsshException(
+                "reused tunnel does not match this host's seed-free version-2 metadata; create a fresh tunnel and re-pair" +
+                startOver);
     }
 
     private static string PersistTunnelPath(string alias) =>

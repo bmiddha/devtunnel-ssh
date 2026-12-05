@@ -1,6 +1,7 @@
 using Dtssh.Auth;
 using Dtssh.Discovery;
 using Dtssh.Infra;
+using Dtssh.Json;
 using Dtssh.Keys;
 using Dtssh.Ssh;
 
@@ -8,7 +9,7 @@ namespace Dtssh.Commands;
 
 internal static class EnrollmentCommands
 {
-    private static string RequestPath => Path.Combine(Paths.ClientDir(), "enrollment-v2.tunnel");
+    internal static string RequestPath => Path.Combine(Paths.ClientDir(), "enrollment-v2.tunnel");
 
     public static async Task<int> RequestAsync(string[] args)
     {
@@ -23,13 +24,15 @@ internal static class EnrollmentCommands
             grants nothing by itself: each host decides, with `dtssh approve`.
 
             Running it again updates the same request, for example to rename it.
+            If that request has expired or been deleted, it publishes a new one
+            for the same key; hosts that approved this client still allow it.
 
             OPTIONS:
                 --name NAME   label that hosts see in `dtssh requests` (default:
                               this computer's host name). Hosts approve by
                               fingerprint, so the name is only a hint.
-                --new         publish a new request instead of updating the saved
-                              one, such as after it expired or was deleted
+                --new         publish a new request even if the saved one still
+                              exists
 
             Prints the request ID, this client's fingerprint and the exact
             `dtssh approve` command to run on each host.
@@ -44,23 +47,45 @@ internal static class EnrollmentCommands
         using var gate = PrivateFiles.Lock(RequestPath + ".lock");
 
         string id;
+        string? replaced = null;
         if (!flags.Bool("new", false) && File.Exists(RequestPath))
         {
             id = PrivateFiles.ReadAllText(RequestPath).Trim();
-            var previous = await ReadRequestAsync(id).ConfigureAwait(false);
-            if (previous.PublicKey != key.Line)
-                throw new DtsshException("saved request no longer matches this client's key; review it before creating a replacement with --new");
-            await DevtunnelCli.UpdateDescriptionAsync(id, description).ConfigureAwait(false);
+            CliTunnel? saved = null;
+            DtsshException? unreadable = null;
+            try { saved = await DevtunnelCli.ShowRequiredAsync(id).ConfigureAwait(false); }
+            catch (DtsshException e) { unreadable = e; }
+            if (saved is not null)
+            {
+                var previous = DecodeRequest(saved);
+                if (previous.PublicKey != key.Line)
+                    throw new DtsshException("saved request no longer matches this client's key; review it before creating a replacement with --new");
+                await DevtunnelCli.UpdateDescriptionAsync(id, description).ConfigureAwait(false);
+            }
+            // Replace it only when the account's own list confirms it's gone, not after
+            // any failure: the CLI may just be signed out or offline.
+            else if (await DevtunnelCli.IsConfirmedMissingAsync(id, EnrollmentRequest.Label).ConfigureAwait(false))
+                replaced = id;
+            else
+                throw new DtsshException(
+                    $"{unreadable!.Message}\nIf saved request {id} has expired or been deleted, publish a new one with `dtssh request --new`.");
         }
         else
+            id = "";
+
+        if (id.Length == 0 || replaced is not null)
         {
             id = await DevtunnelCli.CreateRecordAsync(new[] { EnrollmentRequest.Label }, description)
                 .ConfigureAwait(false);
             PrivateFiles.WriteAllText(RequestPath, id + "\n");
         }
+        if (replaced is not null)
+            Console.WriteLine($"dtssh: saved request {replaced} is no longer on your devtunnel account (it expired or was deleted).");
         Console.WriteLine($"dtssh: published request {id} for this client.");
         Console.WriteLine($"Client fingerprint: {key.Fingerprint}");
-        Console.WriteLine("On each host that should let this client log in, run:");
+        Console.WriteLine(replaced is null
+            ? "On each host that should let this client log in, run:"
+            : "Hosts that already approved this client still allow it. On any other host, run:");
         Console.WriteLine($"    dtssh approve {id} --fingerprint {key.Fingerprint}");
         return 0;
     }
@@ -270,9 +295,11 @@ internal static class EnrollmentCommands
         return 0;
     }
 
-    private static async Task<EnrollmentRequest> ReadRequestAsync(string id)
+    private static async Task<EnrollmentRequest> ReadRequestAsync(string id) =>
+        DecodeRequest(await DevtunnelCli.ShowRequiredAsync(id).ConfigureAwait(false));
+
+    private static EnrollmentRequest DecodeRequest(CliTunnel tunnel)
     {
-        var tunnel = await DevtunnelCli.ShowRequiredAsync(id).ConfigureAwait(false);
         if (tunnel.Labels?.Contains(EnrollmentRequest.Label) != true)
             throw new DtsshException("the tunnel is not a version-2 public-key request");
         return EnrollmentRequest.Decode(tunnel.Description);

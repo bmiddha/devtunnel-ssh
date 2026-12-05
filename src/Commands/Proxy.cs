@@ -13,6 +13,11 @@ namespace Dtssh.Commands;
 // The connect token is minted on the fly from the client's own devtunnel login.
 internal static class ProxyCommand
 {
+    internal const string StaleTunnelHint =
+        "If the host now uses a new tunnel, run `dtssh discover`, then " +
+        "`dtssh pair <new-tunnel-id> --host-key <fingerprint shown on the host> --replace`. " +
+        "`dtssh doctor` shows which saved tunnels still exist.";
+
     public static async Task<int> RunAsync(string[] args)
     {
         var f = Flags.Parse(args);
@@ -51,12 +56,19 @@ internal static class ProxyCommand
 
         try
         {
-            if (string.IsNullOrEmpty(token))
-                token = await DevtunnelCli.IssueTokenAsync(tunnelId, "connect", ct).ConfigureAwait(false);
-
             var trace = Relay.Trace();
             var mgmt = Relay.ManagementClient();
-            var tunnel = await Relay.FetchTunnelAsync(mgmt, tunnelId, token, "connect", ct).ConfigureAwait(false);
+            Microsoft.DevTunnels.Contracts.Tunnel tunnel;
+            try
+            {
+                if (string.IsNullOrEmpty(token))
+                    token = await DevtunnelCli.IssueTokenAsync(tunnelId, "connect", ct).ConfigureAwait(false);
+                tunnel = await Relay.FetchTunnelAsync(mgmt, tunnelId, token, "connect", ct).ConfigureAwait(false);
+            }
+            catch (DtsshException e)
+            {
+                throw new DtsshException(e.Message + "\n" + StaleTunnelHint);
+            }
 
             await using var client = new TunnelRelayTunnelClient(mgmt, trace)
             {
