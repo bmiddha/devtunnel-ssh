@@ -100,7 +100,10 @@ public sealed class EnrollmentTests
         var state = SimulationState.Load(scope.StatePath);
         state.Tunnels[0].Description = new Discover.Meta("dt-test", 2222, "testuser", TestScope.Key(2), "host").Encode();
         state.Save(scope.StatePath);
-        (await scope.Run("client", "discover")).Succeeded();
+        var discovered = await scope.Run("client", "discover");
+        discovered.Failed();
+        Assert.Contains("NOT changed dt-test", discovered.Error);
+        Assert.Contains("dtssh pair host-one.usw2 --host-key <fingerprint shown on the host> --replace", discovered.Error);
         Assert.Equal(config, File.ReadAllBytes(Paths.SshConfigPath()));
         Assert.Equal(pins, File.ReadAllBytes(SshConfigFile.KnownHostsPath()));
         Assert.Equal(identity, File.ReadAllBytes(KeyStore.ClientIdentityPath));

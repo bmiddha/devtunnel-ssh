@@ -56,6 +56,9 @@ internal static class ServiceCommand
         var cfg = new ServiceConfig(Cli.SelfPath(), options.HostArgs, ServiceManager.DefaultEnv());
         m.Install(cfg);
         Console.Error.WriteLine($"dtssh: service installed and started ({m.UnitPath()}).");
+        Console.Error.WriteLine(options.Approval == "auto"
+            ? "dtssh: it approves clients on your devtunnel account automatically (--approval auto)."
+            : "dtssh: clients need `dtssh approve` on this host before they can log in (--approval manual).");
         Console.Error.WriteLine("dtssh: it will auto-start at login and auto-restart on failure.");
         Console.Error.WriteLine("dtssh: check it with `dtssh service status` / `dtssh service logs`.");
         Console.Error.WriteLine("dtssh: NOTE: you must be logged into devtunnel (`dtssh login`) for the host to come up.");
@@ -108,7 +111,8 @@ USAGE:
 
 SUBCOMMANDS:
     install    Register and start the host service. Accepts similar flags
-               as `dtssh host`: --port, --user, --alias, --tunnel, --expiration.
+               as `dtssh host`: --approval, --port, --user, --alias, --tunnel,
+               --expiration.
                --persist is accepted but redundant; services always persist,
                setting --persist=false (or 0, no, or off) is rejected.
                Inside WSL it also registers a hidden Windows Startup launcher so
@@ -123,12 +127,15 @@ SUBCOMMANDS:
 
 The service starts at login and auto-restarts on failure (auto-recovery). It
 hosts in --persist mode, reusing one version-2 tunnel across restarts.
-Client approvals persist in the local allowlist. You must be logged into
-devtunnel (`dtssh login`).
+Client approvals persist in the local allowlist. It approves clients on your
+devtunnel account automatically unless installed with --approval manual;
+reinstall it to change that. You must be logged into devtunnel
+(`dtssh login`).
 
 EXAMPLES:
     dtssh service install --port 2222
     dtssh service install --persist --tunnel <tunnel-id>
+    dtssh service install --approval manual
     dtssh service status
     dtssh service uninstall
 

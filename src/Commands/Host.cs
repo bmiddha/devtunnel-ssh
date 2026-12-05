@@ -15,14 +15,29 @@ namespace Dtssh.Commands;
 // client public keys are authorized; discovery carries no private material.
 internal static class HostCommand
 {
+    internal enum Approval { Auto, Manual }
+
+    // Validated before anything touches the network, so a typo can't start a host in a
+    // mode nobody chose. Only a missing flag (null) means the default; `--approval` with no
+    // value is an error, not auto.
+    internal static Approval ParseApproval(string? value) => value switch
+    {
+        null or "auto" => Approval.Auto,
+        "manual" => Approval.Manual,
+        _ => throw new DtsshException("--approval must be auto or manual"),
+    };
+
+    internal static Approval ApprovalFlag(Flags f) => ParseApproval(f.Has("approval") ? f.Str("approval") : null);
+
     public static async Task<int> RunAsync(string[] args)
     {
         // Help comes first: the strict parser rejects -h, --help and help.
         if (args.Any(a => a is "-h" or "--help" or "help")) { PrintUsage(); return 0; }
-        var (port, loginUser, aliasFlag, tunnelFlag, expiration, systemSshd, persist) = HostOptions.Parse(args);
+        var (port, loginUser, aliasFlag, tunnelFlag, expiration, systemSshd, persist, approvalRaw) = HostOptions.Parse(args);
 
         if (systemSshd)
             throw new DtsshException("--system-sshd is not supported with mandatory host approval; use the dedicated server");
+        var approval = ParseApproval(approvalRaw);
         SshInput.Port(port);
         var ct = CancellationToken.None;
 
@@ -57,7 +72,7 @@ internal static class HostCommand
                 throw new DtsshException($"dedicated sshd did not open 127.0.0.1:{port}");
             Console.Error.WriteLine($"dtssh: dedicated sshd listening on 127.0.0.1:{port}");
             return await HostLoopAsync(
-                meta, description, expiration, persist, tunnelFlag, ct).ConfigureAwait(false);
+                meta, description, expiration, persist, tunnelFlag, approval, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -67,7 +82,7 @@ internal static class HostCommand
 
     private static async Task<int> HostLoopAsync(
         Discover.Meta meta, string description, string expiration,
-        bool persist, string tunnelFlag, CancellationToken ct)
+        bool persist, string tunnelFlag, Approval approval, CancellationToken ct)
     {
         var effTunnelId = tunnelFlag;
         var createdFresh = string.IsNullOrEmpty(effTunnelId);
@@ -105,17 +120,28 @@ internal static class HostCommand
         var relayHost = await Relay.HostAsync(mgmt, tunnel, effTunnelId, meta.Port, trace, cts.Token).ConfigureAwait(false);
         Log.Debugf("host: tunnel ready, id={0}", effTunnelId);
 
-        PrintBanner(effTunnelId, meta);
+        PrintBanner(effTunnelId, meta, approval);
+
+        // Automatic approval runs beside the relay and stops with it.
+        var approvals = StartApprovals(approval, AutoApproval.Interval, cts.Token);
 
         // 6. Block until interrupted; if the relay host stops on its own, exit
         // non-zero so a supervising service manager restarts us (auto-recovery).
         var stopping = await HostShutdown.WaitForShutdownAsync(
             relayHost.WaitForConnectionAndDisposeAsync, cts).ConfigureAwait(false);
+        cts.Cancel();
+        await approvals.ConfigureAwait(false);
 
         if (stopping) return 0;
         Console.Error.WriteLine("dtssh: tunnel host exited unexpectedly");
         return 1;
     }
+
+    // Manual mode starts nothing, so it behaves as it did before automatic approval existed.
+    internal static Task StartApprovals(Approval approval, TimeSpan interval, CancellationToken ct, TextWriter? log = null) =>
+        approval == Approval.Auto
+            ? Task.Run(() => new AutoApproval(log).RunAsync(interval, ct))
+            : Task.CompletedTask;
 
     // Waits until either the shutdown signal fires (clean stop) or the relay host
     // connection is lost (returns so the caller can exit non-zero for restart).
@@ -177,7 +203,7 @@ internal static class HostCommand
         try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
     }
 
-    private static void PrintBanner(string tunnelId, Discover.Meta meta)
+    private static void PrintBanner(string tunnelId, Discover.Meta meta, Approval approval)
     {
         var line = new string('=', 72);
         Console.Write($"\n{line}\n");
@@ -185,10 +211,21 @@ internal static class HostCommand
         Console.Write($"{line}\n\n");
         var fingerprint = SshPublicKey.Parse(meta.HostPub).Fingerprint;
         Console.WriteLine($" Host fingerprint: {fingerprint}");
-        Console.WriteLine(" To pair a client, run this on it, copied from this screen:");
-        Console.WriteLine($"     dtssh pair {tunnelId} --host-key {fingerprint}");
-        Console.WriteLine(" Each client also needs approval here: run the dtssh approve command");
-        Console.WriteLine(" that its dtssh request printed.");
+        if (approval == Approval.Auto)
+        {
+            Console.WriteLine(" To set up a client signed in to this devtunnel account, run on it:");
+            Console.WriteLine("     dtssh discover");
+            Console.WriteLine(" This host approves those clients automatically, within about a minute.");
+            Console.WriteLine(" Anyone who can sign in to the devtunnel account can log in here. To");
+            Console.WriteLine(" approve each client yourself, start the host with --approval manual.");
+        }
+        else
+        {
+            Console.WriteLine(" To pair a client, run this on it, copied from this screen:");
+            Console.WriteLine($"     dtssh pair {tunnelId} --host-key {fingerprint}");
+            Console.WriteLine(" Each client also needs approval here: run the dtssh approve command");
+            Console.WriteLine(" that its dtssh request printed.");
+        }
         Console.Write($"{line}\n\n");
         Console.Error.WriteLine("dtssh: press Ctrl-C to stop hosting.");
     }
@@ -201,20 +238,30 @@ USAGE:
     dtssh host [options]
 
 Publishes this host's alias, SSH user and public host key, so clients can
-find it with `dtssh discover`. No client can log in until you approve it
-here (`dtssh requests`, `dtssh approve`). Clients pair using the host
-fingerprint printed at startup, which `dtssh host-key` also shows.
+find it with `dtssh discover`.
+
+Clients log in only with keys in this host's approved list. By default
+(--approval auto) the host adds each client that `dtssh discover` or
+`dtssh request` published on your devtunnel account, checking once a
+minute. That trusts the account: anyone who can sign in to it can log in
+here, as with upstream dtssh. With --approval manual, no client can log in
+until you approve it here (`dtssh requests`, `dtssh approve`), and clients
+pair using the host fingerprint printed at startup, which `dtssh host-key`
+also shows. `dtssh revoke` works in both modes, and a revoked key is never
+approved automatically again.
 
 OPTIONS:
+    --approval MODE   auto (default) or manual; see above
     --port N          loopback port for the dedicated sshd (default 2222)
     --user U          SSH login user (default: current user)
-    --alias A         client-side host alias to suggest (default: dt-<hostname>)
+    --alias A         client-side host alias to suggest (default: dt-<hostname>);
+                      `dtssh discover` sets up only dt- names without dots
     --tunnel ID       reuse an existing tunnel id (default: create one)
     --expiration D    tunnel expiration, e.g. 8h or 2d
     --persist         reuse a version-2 tunnel across restarts (services)
 
 Only the dedicated server is supported. Approvals persist independently of
---persist; startup does not authorize any client automatically.
+--persist, and starting the host never removes one.
 
 """);
 }

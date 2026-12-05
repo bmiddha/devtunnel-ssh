@@ -54,8 +54,15 @@ internal static class Program
                 HostOptions.Parse(["--persist", "--port", "2222", "--alias", "-host"]))),
             // The command's own options still count as a missing value, in any form.
             ("option-as-value", () => Reject(["--alias", "-tunnel=x"], "--alias requires a value")),
+            ("approval-manual", () => Equal(new HostOptions(2222, "", "", "", "", false, false, "manual"),
+                HostOptions.Parse(["--approval", "manual"]))),
+            ("approval-inline", () => Equal(new HostOptions(2222, "", "", "", "", false, false, "manual"),
+                HostOptions.Parse(["--approval=manual"]))),
+            ("approval-invalid", () => Reject(["--approval", "sometimes"], "--approval must be auto or manual")),
+            ("approval-case", () => Reject(["--approval=Manual"], "--approval must be auto or manual")),
+            ("approval-empty", () => Reject(["--approval="], "--approval requires a value")),
         };
-        foreach (var name in new[] { "port", "user", "alias", "tunnel", "expiration" })
+        foreach (var name in new[] { "approval", "port", "user", "alias", "tunnel", "expiration" })
         {
             checks.Add(($"missing-{name}", () => Reject(["--" + name], $"--{name} requires a value")));
             checks.Add(($"flag-as-{name}", () => Reject(["--" + name, "--persist"], $"--{name} requires a value")));

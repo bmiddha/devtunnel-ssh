@@ -14,7 +14,8 @@ namespace Dtssh.Commands;
 internal static class ProxyCommand
 {
     internal const string StaleTunnelHint =
-        "If the host now uses a new tunnel, run `dtssh discover`, then " +
+        "If the host now uses a new tunnel, run `dtssh discover`: it moves this alias there when the " +
+        "host key is unchanged. If the key changed too, check it on the host (`dtssh host-key`), then run " +
         "`dtssh pair <new-tunnel-id> --host-key <fingerprint shown on the host> --replace`. " +
         "`dtssh doctor` shows which saved tunnels still exist.";
 

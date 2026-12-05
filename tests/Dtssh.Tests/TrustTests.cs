@@ -131,6 +131,29 @@ public sealed class TrustTests
     }
 
     [Fact]
+    public void AnUpdateExpectingAPinLeavesAPinThatChangedMeanwhile()
+    {
+        using var scope = new TestScope();
+        scope.Entry().Install();
+        // What discover compared, then a `pair --replace` that ran before discover wrote.
+        var expected = SshConfigFile.PinnedKey("dt-test").key;
+        scope.Entry(hostKey: TestScope.Key(2)).Install(replace: true);
+        var config = File.ReadAllText(Paths.SshConfigPath());
+        var pins = File.ReadAllText(SshConfigFile.KnownHostsPath());
+
+        var moved = scope.Entry() with { TunnelId = "moved-tunnel.usw2" };
+        Assert.Throws<DtsshException>(() => moved.Install(replace: true, expectedPin: expected));
+        Assert.Equal(config, File.ReadAllText(Paths.SshConfigPath()));
+        Assert.Equal(pins, File.ReadAllText(SshConfigFile.KnownHostsPath()));
+        Assert.Equal(TestScope.Key(2), SshConfigFile.PinnedKey("dt-test").key);
+
+        // With the pin it expects, the same update goes through.
+        (scope.Entry(hostKey: TestScope.Key(2)) with { TunnelId = "moved-tunnel.usw2" })
+            .Install(replace: true, expectedPin: TestScope.Key(2));
+        Assert.Equal("moved-tunnel.usw2", Assert.Single(SshConfigFile.List()).TunnelId);
+    }
+
+    [Fact]
     public void ReplacingTrustIsExplicitAndOrdinaryInstallIsIdempotent()
     {
         using var scope = new TestScope();

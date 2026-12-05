@@ -100,6 +100,31 @@ internal sealed class TestScope : IDisposable
         ? File.ReadAllLines(LogPath).Select(l => System.Text.Json.JsonDocument.Parse(l).RootElement[0].GetString()!).ToList()
         : new List<string>();
 
+    // Points in-process dtssh code at the fake CLI, as a child dtssh gets from Run, for code
+    // that only runs inside a long-lived process (such as the host's automatic approval).
+    // Restores the environment when disposed.
+    public IDisposable InProcess(string role)
+    {
+        var names = new[] { "DTSSH_DEVTUNNEL", "DTSSH_FAKE_STATE", "DTSSH_FAKE_LOG", "DTSSH_FAKE_FAIL" };
+        var old = names.ToDictionary(n => n, Environment.GetEnvironmentVariable);
+        UseRole(role);
+        Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", FakeCli());
+        Environment.SetEnvironmentVariable("DTSSH_FAKE_STATE", StatePath);
+        Environment.SetEnvironmentVariable("DTSSH_FAKE_LOG", LogPath);
+        Environment.SetEnvironmentVariable("DTSSH_FAKE_FAIL", "");
+        // Never let an in-process call reach a real devtunnel CLI.
+        Assert.Equal(FakeCli(), Auth.DevtunnelCli.Binary());
+        return new Restore(() =>
+        {
+            foreach (var (name, value) in old) Environment.SetEnvironmentVariable(name, value);
+        });
+    }
+
+    private sealed class Restore(Action action) : IDisposable
+    {
+        public void Dispose() => action();
+    }
+
     private static string Configuration => new DirectoryInfo(AppContext.BaseDirectory).Parent!.Name;
     private static string Extension => OperatingSystem.IsWindows() ? ".exe" : "";
 

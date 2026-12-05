@@ -39,6 +39,23 @@ public sealed class OptionTests
     }
 
     [Fact]
+    public async Task HostRejectsAMistypedApprovalOption()
+    {
+        using var scope = new TestScope();
+        // --system-sshd makes the host fail right after parsing even if the typo got through,
+        // so a broken check can't start a real host here.
+        var host = await scope.Run("host", "host", "--aproval", "manual", "--system-sshd");
+        host.Failed();
+        Assert.Contains("unknown option \"--aproval\"", host.Error);
+        Assert.False(File.Exists(scope.LogPath));
+        Assert.False(Directory.Exists(scope.Home("host")));
+
+        var help = await scope.Run("host", "host", "--help");
+        help.Succeeded();
+        Assert.Contains("--approval MODE", help.Error);
+    }
+
+    [Fact]
     public void StrictParsingAcceptsOnlyTheExpectedPositionals()
     {
         var f = Flags.ParseStrict(["req-1.usw2", "--fingerprint", "SHA256:x"], 1, ["fingerprint"]);
@@ -79,6 +96,6 @@ public sealed class OptionTests
         Assert.DoesNotContain("fake line", result.Error);
         Assert.DoesNotContain("bad_id!", result.Error);
         Assert.DoesNotContain("c2VlZA", result.Error);
-        Assert.Contains("available dt-new", result.Output);
+        Assert.Contains("paired   dt-new", result.Output);
     }
 }
