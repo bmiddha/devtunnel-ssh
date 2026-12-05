@@ -105,7 +105,7 @@ CLIENT COMMANDS (run on the machine you connect from):
 
 UTILITIES:
     config      Print an already verified pairing's ssh_config block.
-    doctor      Check that devtunnel/ssh/sshd are available.
+    doctor      Check tools, and whether this machine's saved tunnels still exist.
     version     Print version.
 
 EXAMPLES:

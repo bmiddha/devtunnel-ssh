@@ -25,6 +25,9 @@ internal static class Program
         if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(log) || args.Length == 0)
             return Fail("fake service is not configured");
         File.AppendAllText(log, JsonSerializer.Serialize(args, FakeJson.Default.StringArray) + "\n");
+        // Lets tests make chosen operations fail, as when signed out or offline.
+        if ((Environment.GetEnvironmentVariable("DTSSH_FAKE_FAIL") ?? "").Split(',').Contains(args[0]))
+            return Fail("simulated failure: " + args[0]);
         var state = SimulationState.Load(path);
         var id = args.Length > 1 ? args[1] : "";
         var tunnel = state.Tunnels.FirstOrDefault(t => t.TunnelId == id);
