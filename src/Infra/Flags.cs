@@ -19,11 +19,17 @@ internal sealed class Flags
         return f;
     }
 
-    public static Flags ParseStrict(string[] args, string[] valueFlags, params string[] boolFlags)
+    public static Flags ParseStrict(string[] args, string[] valueFlags, params string[] boolFlags) =>
+        ParseStrict(args, 0, valueFlags, boolFlags);
+
+    // Like the overload above, but accepts up to maxPositionals arguments that aren't options,
+    // such as `dtssh approve`'s request ID. Unknown options and extra arguments still fail, so a
+    // typo such as `--finger-print` is reported as itself rather than as a missing value.
+    public static Flags ParseStrict(string[] args, int maxPositionals, string[] valueFlags, params string[] boolFlags)
     {
         var f = new Flags();
         foreach (var b in boolFlags) f.boolNames.Add(b);
-        f.ParseInto(args, new HashSet<string>(valueFlags, StringComparer.Ordinal));
+        f.ParseInto(args, new HashSet<string>(valueFlags, StringComparer.Ordinal), maxPositionals);
         return f;
     }
 
@@ -41,7 +47,7 @@ internal sealed class Flags
         return boolNames.Contains(name) || valueNames.Contains(name);
     }
 
-    private void ParseInto(string[] args, HashSet<string>? valueNames = null)
+    private void ParseInto(string[] args, HashSet<string>? valueNames = null, int maxPositionals = 0)
     {
         for (int i = 0; i < args.Length; i++)
         {
@@ -86,7 +92,7 @@ internal sealed class Flags
             }
             else
             {
-                if (valueNames is not null)
+                if (valueNames is not null && positionals.Count >= maxPositionals)
                 {
                     throw new ArgumentException($"unexpected argument \"{a}\"");
                 }
@@ -100,8 +106,12 @@ internal sealed class Flags
 
     public string Str(string name, string fallback = "") => values.TryGetValue(name, out var v) ? v : fallback;
 
-    public int Int(string name, int fallback) =>
-        values.TryGetValue(name, out var v) && int.TryParse(v, out var n) ? n : fallback;
+    public int Int(string name, int fallback)
+    {
+        if (!values.TryGetValue(name, out var value)) return fallback;
+        if (int.TryParse(value, out var number)) return number;
+        throw new ArgumentException($"--{name} requires an integer");
+    }
 
     public bool Bool(string name, bool fallback = false) =>
         values.TryGetValue(name, out var v)

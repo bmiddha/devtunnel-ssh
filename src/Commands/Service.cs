@@ -1,13 +1,14 @@
 using Dtssh.Auth;
 using Dtssh.Infra;
 using Dtssh.Service;
+using Dtssh.Ssh;
 
 namespace Dtssh.Commands;
 
 // `dtssh service <install|uninstall|start|stop|restart|status|logs>` — register
 // `dtssh host` as a per-user, auto-restarting background service so the machine
 // stays reachable over its dev tunnel without a human keeping a terminal open.
-// The host runs in --persist mode (stable identity + one reused tunnel across
+// The host runs in --persist mode (one reused version-2 tunnel across
 // restarts). Ported from the Go internal/commands Service.
 internal static class ServiceCommand
 {
@@ -45,6 +46,7 @@ internal static class ServiceCommand
     {
         if (args.Any(a => a is "-h" or "--help" or "help")) { PrintUsage(); return 0; }
         var options = ServiceInstallOptions.Parse(args);
+        RequireSupported(options.HostArgs);
         var ct = CancellationToken.None;
 
         Paths.EnsureAll();
@@ -78,6 +80,25 @@ internal static class ServiceCommand
         return 0;
     }
 
+    // ServiceInstallOptions checks only the syntax. These are the checks `dtssh host` makes,
+    // run before anything is installed: only the dedicated sshd, and values that are safe to
+    // write into the service definition and SSH configuration.
+    private static void RequireSupported(IReadOnlyList<string> hostArgs)
+    {
+        if (hostArgs.Contains("--system-sshd"))
+            throw new DtsshException("--system-sshd is not supported with mandatory host approval");
+        for (var i = 0; i + 1 < hostArgs.Count; i++)
+        {
+            switch (hostArgs[i])
+            {
+                case "--port": SshInput.Port(int.Parse(hostArgs[i + 1])); break;
+                case "--user": SshInput.User(hostArgs[i + 1]); break;
+                case "--alias": SshInput.Alias(hostArgs[i + 1]); break;
+                case "--tunnel": SshInput.TunnelId(hostArgs[i + 1]); break;
+            }
+        }
+    }
+
     private static void PrintUsage() => Console.Error.Write(
 """
 dtssh service — run the host as an auto-restarting user service
@@ -87,8 +108,7 @@ USAGE:
 
 SUBCOMMANDS:
     install    Register and start the host service. Accepts similar flags
-               as `dtssh host`: --port, --user, --alias, --tunnel, --expiration,
-                                --system-sshd
+               as `dtssh host`: --port, --user, --alias, --tunnel, --expiration.
                --persist is accepted but redundant; services always persist,
                setting --persist=false (or 0, no, or off) is rejected.
                Inside WSL it also registers a hidden Windows Startup launcher so
@@ -102,8 +122,9 @@ SUBCOMMANDS:
     logs       Show recent service logs.
 
 The service starts at login and auto-restarts on failure (auto-recovery). It
-hosts in --persist mode, reusing one tunnel and a stable identity across
-restarts. You must be logged into devtunnel (`dtssh login`).
+hosts in --persist mode, reusing one version-2 tunnel across restarts.
+Client approvals persist in the local allowlist. You must be logged into
+devtunnel (`dtssh login`).
 
 EXAMPLES:
     dtssh service install --port 2222

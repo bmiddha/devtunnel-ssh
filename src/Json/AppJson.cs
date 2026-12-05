@@ -33,9 +33,11 @@ internal sealed class CliListResult
 {
     [JsonPropertyName("tunnels")] public CliTunnel[]? Tunnels { get; set; }
     [JsonPropertyName("value")] public CliTunnel[]? Value { get; set; }
+    [JsonPropertyName("warning")] public string? Warning { get; set; }
 }
 
-// dtssh pairing metadata carried in the tunnel description (compact keys).
+// Version 2 carries only public discovery data. Unknown fields are not accepted.
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 internal sealed class PairingMeta
 {
     [JsonPropertyName("v")] public int V { get; set; }
@@ -43,8 +45,15 @@ internal sealed class PairingMeta
     [JsonPropertyName("p")] public int Port { get; set; }
     [JsonPropertyName("u")] public string? User { get; set; }
     [JsonPropertyName("h")] public string? HostPub { get; set; }
-    [JsonPropertyName("k")] public string? Seed { get; set; }
     [JsonPropertyName("c")] public string? CreatedBy { get; set; }
+}
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+internal sealed class ClientRequestMeta
+{
+    [JsonPropertyName("v")] public int V { get; set; }
+    [JsonPropertyName("name")] public string? Name { get; set; }
+    [JsonPropertyName("publicKey")] public string? PublicKey { get; set; }
 }
 
 [JsonSourceGenerationOptions(
@@ -56,6 +65,6 @@ internal sealed class PairingMeta
 [JsonSerializable(typeof(CliShowResult))]
 [JsonSerializable(typeof(CliListResult))]
 [JsonSerializable(typeof(PairingMeta))]
-[JsonSerializable(typeof(Discovery.HostKeyStamp))]
+[JsonSerializable(typeof(ClientRequestMeta))]
 [JsonSerializable(typeof(JsonElement))]
 internal partial class AppJsonContext : JsonSerializerContext { }

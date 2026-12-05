@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Net.Http.Headers;
 using Dtssh.Auth;
 using Dtssh.Infra;
+using Dtssh.Ssh;
 
 namespace Dtssh.Connections;
 
@@ -69,13 +70,39 @@ internal static class Relay
     // devtunnel CLI when the current one nears expiry, so long sessions survive
     // token rotation without any user interaction — the headline SDK win.
     public static async Task<TunnelRelayTunnelHost> HostAsync(
-        TunnelManagementClient mgmt, Tunnel tunnel, string tunnelId, TraceSource trace, CancellationToken ct)
+        TunnelManagementClient mgmt, Tunnel tunnel, string tunnelId, int sshPort,
+        TraceSource trace, CancellationToken ct)
     {
+        ValidateHostedPorts(tunnel, sshPort);
         var host = new TunnelRelayTunnelHost(mgmt, trace);
         host.RefreshingTunnelAccessToken += (_, e) => OnRefreshToken(e, tunnelId);
+        host.ForwardedPortConnecting += (_, e) =>
+        {
+            // Service-side port changes must not expand this host's local ingress.
+            if (e.Port != sshPort)
+            {
+                Log.Debugf("relay: rejecting a connection to unconfigured port {0}", e.Port);
+                e.TransformTask = Task.FromResult<Stream?>(null);
+            }
+        };
         var options = new TunnelConnectionOptions { EnableReconnect = true };
-        await host.ConnectAsync(tunnel, options, ct).ConfigureAwait(false);
-        return host;
+        try
+        {
+            await host.ConnectAsync(tunnel, options, ct).ConfigureAwait(false);
+            return host;
+        }
+        catch
+        {
+            await host.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    internal static void ValidateHostedPorts(Tunnel tunnel, int sshPort)
+    {
+        SshInput.Port(sshPort);
+        if (tunnel.Ports is null || tunnel.Ports.Length != 1 || tunnel.Ports[0].PortNumber != sshPort)
+            throw new DtsshException("a dtssh host tunnel must contain only its configured SSH port");
     }
 
     // Shared token-refresh handler: asynchronously re-issues a scope-appropriate

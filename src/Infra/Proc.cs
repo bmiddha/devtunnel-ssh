@@ -28,7 +28,7 @@ internal static class Proc
         };
         foreach (var a in args) psi.ArgumentList.Add(a);
 
-        Log.Debugf("exec: {0} {1}", file, string.Join(' ', args));
+        Log.Debugf("exec: {0} ({1} arguments; values omitted)", file, args.Count);
         using var p = new Process { StartInfo = psi };
         var sb = new StringBuilder();
         var eb = new StringBuilder();
@@ -108,7 +108,7 @@ internal static class Proc
             foreach (var (key, value) in environment)
                 psi.Environment[key] = value;
 
-        Log.Debugf("spawn: {0} {1}", file, string.Join(' ', args));
+        Log.Debugf("spawn: {0} ({1} arguments; values omitted)", file, args.Count);
         var p = new Process { StartInfo = psi };
         p.ErrorDataReceived += (_, e) =>
         {

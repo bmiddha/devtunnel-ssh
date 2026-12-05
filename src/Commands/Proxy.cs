@@ -47,13 +47,7 @@ internal static class ProxyCommand
             timeoutCts.Token);
         var ct = setupCts.Token;
 
-        // Self-heal the pinned host key from the authoritative account metadata
-        // before connecting, so a host that rotated its key still connects. Each
-        // ssh spawns a fresh proxy, so throttle via the on-disk TTL stamp
-        // (cold: false): the first connection (or first after the TTL expires)
-        // does the metadata fetch, later ones skip it — no per-connection network
-        // round-trip. Best-effort — never blocks the connection.
-        await Discovery.HostKey.ReconcileAsync(tunnelId, cold: false, ct).ConfigureAwait(false);
+        Discovery.HostKey.RequirePairing(tunnelId, port);
 
         try
         {

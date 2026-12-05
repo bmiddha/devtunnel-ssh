@@ -1,0 +1,287 @@
+using Dtssh.Auth;
+using Dtssh.Discovery;
+using Dtssh.Infra;
+using Dtssh.Keys;
+using Dtssh.Ssh;
+
+namespace Dtssh.Commands;
+
+internal static class EnrollmentCommands
+{
+    private static string RequestPath => Path.Combine(Paths.ClientDir(), "enrollment-v2.tunnel");
+
+    public static async Task<int> RequestAsync(string[] args)
+    {
+        if (Help(args, """
+            dtssh request — ask hosts to let this client log in
+
+            USAGE:
+                dtssh request [--name NAME] [--new]
+
+            Publishes this client's public key on your devtunnel account, so hosts
+            can approve it. The private key never leaves this machine. A request
+            grants nothing by itself: each host decides, with `dtssh approve`.
+
+            Running it again updates the same request, for example to rename it.
+
+            OPTIONS:
+                --name NAME   label that hosts see in `dtssh requests` (default:
+                              this computer's host name). Hosts approve by
+                              fingerprint, so the name is only a hint.
+                --new         publish a new request instead of updating the saved
+                              one, such as after it expired or was deleted
+
+            Prints the request ID, this client's fingerprint and the exact
+            `dtssh approve` command to run on each host.
+            """)) return 0;
+        var flags = Flags.Parse(args, "new");
+        var name = flags.Str("name", Cli.Hostname());
+        SshInput.Name(name);
+        var pair = await KeyStore.EnsureClientIdentityAsync().ConfigureAwait(false);
+        var key = SshPublicKey.Parse(pair.ReadPublicKey());
+        var description = new EnrollmentRequest(name, key.Line).Encode();
+        _ = await DevtunnelCli.EnsureBinaryAsync().ConfigureAwait(false);
+        using var gate = PrivateFiles.Lock(RequestPath + ".lock");
+
+        string id;
+        if (!flags.Bool("new", false) && File.Exists(RequestPath))
+        {
+            id = PrivateFiles.ReadAllText(RequestPath).Trim();
+            var previous = await ReadRequestAsync(id).ConfigureAwait(false);
+            if (previous.PublicKey != key.Line)
+                throw new DtsshException("saved request no longer matches this client's key; review it before creating a replacement with --new");
+            await DevtunnelCli.UpdateDescriptionAsync(id, description).ConfigureAwait(false);
+        }
+        else
+        {
+            id = await DevtunnelCli.CreateRecordAsync(new[] { EnrollmentRequest.Label }, description)
+                .ConfigureAwait(false);
+            PrivateFiles.WriteAllText(RequestPath, id + "\n");
+        }
+        Console.WriteLine($"dtssh: published request {id} for this client.");
+        Console.WriteLine($"Client fingerprint: {key.Fingerprint}");
+        Console.WriteLine("On each host that should let this client log in, run:");
+        Console.WriteLine($"    dtssh approve {id} --fingerprint {key.Fingerprint}");
+        return 0;
+    }
+
+    public static async Task<int> RequestsAsync(string[] args)
+    {
+        if (Help(args, """
+            dtssh requests — list clients asking to log in
+
+            USAGE:
+                dtssh requests
+
+            Run on a host. Lists every client request on your devtunnel account,
+            one per line: REQUEST-ID  FINGERPRINT  NAME. Listing approves nothing,
+            and clients that are already approved are listed too (see
+            `dtssh approvals`).
+
+            Anyone who can use your devtunnel account can publish a request, with
+            any name. Before approving one, check its fingerprint against the one
+            shown on the client itself.
+            """)) return 0;
+        _ = await DevtunnelCli.EnsureBinaryAsync().ConfigureAwait(false);
+        var tunnels = await DevtunnelCli.ListByLabelAsync(EnrollmentRequest.Label).ConfigureAwait(false);
+        var invalid = false;
+        foreach (var tunnel in tunnels)
+        {
+            try
+            {
+                var id = DevtunnelCli.FullId(tunnel);
+                SshInput.TunnelId(id);
+                var request = EnrollmentRequest.Decode(tunnel.Description);
+                Console.WriteLine($"{id}  {SshPublicKey.Parse(request.PublicKey).Fingerprint}  {request.Name}");
+            }
+            catch (DtsshException e)
+            {
+                invalid = true;
+                Console.Error.WriteLine($"dtssh: skipped an invalid public-key request: {e.Message}");
+            }
+        }
+        if (tunnels.Count == 0) Console.WriteLine("dtssh: no public-key requests found.");
+        return invalid ? 1 : 0;
+    }
+
+    public static async Task<int> ApproveAsync(string[] args)
+    {
+        if (Help(args, """
+            dtssh approve — let a client log in to this host
+
+            USAGE:
+                dtssh approve <request-id> --fingerprint SHA256:...
+
+            Adds the client's public key to this host's approved keys. Get the
+            fingerprint from the client's own screen: `dtssh request` prints it
+            with the request ID, and `dtssh identity` prints it too. dtssh checks
+            that the request's key has exactly that fingerprint, so a renamed or
+            swapped request can't be approved by mistake.
+
+            New SSH logins from that client work right away, without restarting
+            the host. Undo it with `dtssh revoke`.
+            """)) return 0;
+        var flags = Flags.ParseStrict(args, 1, ["fingerprint"]);
+        var id = flags.Arg(0) ?? throw new DtsshException("approve requires a request id");
+        SshInput.TunnelId(id);
+        if (!flags.Has("fingerprint"))
+            throw new DtsshException("approve requires --fingerprint SHA256:..., the fingerprint shown on the client");
+        var fingerprint = flags.Str("fingerprint");
+        SshPublicKey.ValidateFingerprint(fingerprint);
+        _ = await DevtunnelCli.EnsureBinaryAsync().ConfigureAwait(false);
+        var request = await ReadRequestAsync(id).ConfigureAwait(false);
+        var added = HostAuthorizations.Approve(request.PublicKey, fingerprint, request.Name);
+        Console.WriteLine($"dtssh: {fingerprint} {(added ? "approved on this host" : "already approved on this host")}.");
+        return 0;
+    }
+
+    public static Task<int> ApprovalsAsync(string[] args)
+    {
+        if (Help(args, """
+            dtssh approvals — list clients approved on this host
+
+            USAGE:
+                dtssh approvals
+
+            Lists each approved key, one per line: FINGERPRINT  NAME. The name is
+            the one its request had when it was approved. To remove one, pass its
+            fingerprint to `dtssh revoke`.
+            """)) return Task.FromResult(0);
+        var keys = HostAuthorizations.List();
+        foreach (var key in keys) Console.WriteLine($"{key.Fingerprint}  {key.Comment}");
+        if (keys.Count == 0) Console.WriteLine("dtssh: no client keys approved on this host.");
+        return Task.FromResult(0);
+    }
+
+    public static Task<int> RevokeAsync(string[] args)
+    {
+        if (Help(args, """
+            dtssh revoke — stop a client logging in to this host
+
+            USAGE:
+                dtssh revoke SHA256:...
+
+            Removes one approved key from this host, by its fingerprint (see
+            `dtssh approvals`). New logins with that key fail right away; SSH
+            sessions already open stay open. Revoke it on every host that approved
+            it: deleting the client's request revokes nothing.
+            """)) return Task.FromResult(0);
+        if (args.Length != 1) throw new DtsshException("revoke requires exactly one fingerprint");
+        if (!HostAuthorizations.Revoke(args[0]))
+            throw new DtsshException("that fingerprint is not approved on this host");
+        Console.WriteLine($"dtssh: revoked {args[0]}; new logins using that key are denied. Existing sessions are unchanged.");
+        return Task.FromResult(0);
+    }
+
+    public static async Task<int> IdentityAsync(string[] args)
+    {
+        if (Help(args, """
+            dtssh identity — show this client's SSH key
+
+            USAGE:
+                dtssh identity
+
+            Prints this client's public key and fingerprint, creating the key the
+            first time. The private key stays on this machine. Hosts check this
+            fingerprint before approving the client.
+            """)) return 0;
+        var pair = await KeyStore.EnsureClientIdentityAsync().ConfigureAwait(false);
+        var key = SshPublicKey.Parse(pair.ReadPublicKey());
+        Console.WriteLine(key.Line);
+        Console.WriteLine(key.Fingerprint);
+        return 0;
+    }
+
+    public static async Task<int> HostKeyAsync(string[] args)
+    {
+        if (Help(args, """
+            dtssh host-key — show this host's fingerprint
+
+            USAGE:
+                dtssh host-key
+
+            Run on the host. Prints the fingerprint of the key that this host's SSH
+            server uses, creating the key the first time. `dtssh host` prints it too.
+
+            Clients need it for `dtssh pair --host-key`. Read it here, at the
+            host's own screen or over a connection you already trust, not from
+            anything the devtunnel account supplies.
+            """)) return 0;
+        var pair = await KeyStore.EnsureHostKeyAsync().ConfigureAwait(false);
+        Console.WriteLine(SshPublicKey.Parse(pair.ReadPublicKey()).Fingerprint);
+        return 0;
+    }
+
+    public static async Task<int> PairAsync(string[] args)
+    {
+        if (Help(args, """
+            dtssh pair — set up `ssh <alias>` for one host
+
+            USAGE:
+                dtssh pair <tunnel-id> --host-key SHA256:... [--alias NAME] [--replace]
+
+            Checks the host key published for that tunnel against the fingerprint
+            you give, then adds an alias to your SSH config and pins the key. If
+            they don't match, nothing changes.
+
+            Get the tunnel ID from `dtssh discover` or the host's `dtssh host`
+            output. Get the fingerprint on the host itself, from `dtssh host` or
+            `dtssh host-key`. Pairing doesn't let you log in by itself: the host
+            must also approve this client (see `dtssh request`).
+
+            OPTIONS:
+                --host-key FP   the host's fingerprint, read on the host (required)
+                --alias NAME    the name to use with ssh (default: the one the host
+                                suggests, usually dt-<host name>)
+                --replace       replace this alias's existing pairing, such as after
+                                the host's key or tunnel changed; check the new
+                                fingerprint on the host first
+            """)) return 0;
+        var flags = Flags.ParseStrict(args, 1, ["host-key", "alias"], "replace");
+        var id = flags.Arg(0) ?? throw new DtsshException("pair requires a tunnel id");
+        SshInput.TunnelId(id);
+        if (!flags.Has("host-key"))
+            throw new DtsshException("pair requires --host-key SHA256:..., the fingerprint shown on the host");
+        var expected = flags.Str("host-key");
+        SshPublicKey.ValidateFingerprint(expected);
+        if (flags.Has("alias")) SshInput.Alias(flags.Str("alias"));
+        _ = await DevtunnelCli.EnsureBinaryAsync().ConfigureAwait(false);
+        var tunnel = await DevtunnelCli.ShowRequiredAsync(id).ConfigureAwait(false);
+        if (tunnel.Labels?.Contains(Discover.Label) != true ||
+            !Discover.Meta.TryDecode(tunnel.Description, out var meta))
+            throw new DtsshException("pair requires valid, seed-free version-2 host metadata; legacy pairing is not supported");
+        SshPublicKey.Parse(meta.HostPub).RequireFingerprint(expected);
+        var entry = new SshConfigFile.Entry
+        {
+            Alias = flags.Str("alias", meta.Alias),
+            User = meta.User,
+            Port = meta.Port,
+            TunnelId = DevtunnelCli.FullId(tunnel),
+            IdentityFile = KeyStore.ClientIdentityPath,
+            HostPublicKey = meta.HostPub,
+            DtsshBin = Cli.SelfPath(),
+        };
+        entry.Validate();
+        var client = await KeyStore.EnsureClientIdentityAsync().ConfigureAwait(false);
+        entry.Install(flags.Bool("replace", false));
+        Console.WriteLine($"dtssh: paired {entry.Alias} with verified host {expected}.");
+        Console.WriteLine($"Client fingerprint: {SshPublicKey.Parse(client.ReadPublicKey()).Fingerprint}");
+        Console.WriteLine("The host must separately approve this client before SSH login is possible.");
+        return 0;
+    }
+
+    private static async Task<EnrollmentRequest> ReadRequestAsync(string id)
+    {
+        var tunnel = await DevtunnelCli.ShowRequiredAsync(id).ConfigureAwait(false);
+        if (tunnel.Labels?.Contains(EnrollmentRequest.Label) != true)
+            throw new DtsshException("the tunnel is not a version-2 public-key request");
+        return EnrollmentRequest.Decode(tunnel.Description);
+    }
+
+    private static bool Help(string[] args, string text)
+    {
+        if (!args.Any(a => a is "-h" or "--help" or "help")) return false;
+        Console.WriteLine(text);
+        return true;
+    }
+}

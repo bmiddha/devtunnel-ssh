@@ -1,0 +1,142 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using Dtssh.Discovery;
+using Dtssh.Infra;
+using Dtssh.Keys;
+using Dtssh.Ssh;
+using FakeDevtunnel;
+
+[assembly: CollectionBehavior(DisableTestParallelization = true)]
+
+namespace Dtssh.Tests;
+
+internal sealed class TestScope : IDisposable
+{
+    private readonly string? oldHome = Environment.GetEnvironmentVariable("DTSSH_HOME");
+    private readonly string? oldConfig = Environment.GetEnvironmentVariable("DTSSH_SSH_CONFIG");
+    public string Root { get; } = Path.Combine(Path.GetTempPath(), "dtssh-tests-" + Guid.NewGuid().ToString("N"));
+    public string StatePath => Path.Combine(Root, "service.json");
+    public string LogPath => Path.Combine(Root, "calls.jsonl");
+
+    public TestScope()
+    {
+        Directory.CreateDirectory(Root);
+        new SimulationState().Save(StatePath);
+        UseRole("unit");
+    }
+
+    public string Home(string role) => Path.Combine(Root, role);
+    public string Config(string role) => Path.Combine(Home(role), "ssh config");
+
+    public void UseRole(string role)
+    {
+        Environment.SetEnvironmentVariable("DTSSH_HOME", Home(role));
+        Environment.SetEnvironmentVariable("DTSSH_SSH_CONFIG", Config(role));
+    }
+
+    public SshConfigFile.Entry Entry(string alias = "dt-test", string? hostKey = null) => new()
+    {
+        Alias = alias,
+        User = @"DOMAIN\user",
+        Port = 2222,
+        TunnelId = "sample-tunnel.usw2",
+        IdentityFile = KeyStore.ClientIdentityPath,
+        HostPublicKey = hostKey ?? Key(1),
+        DtsshBin = Path.Combine(Root, "directory with spaces", "dtssh"),
+    };
+
+    public static string Key(byte value)
+    {
+        var blob = new byte[51];
+        BinaryPrimitives.WriteUInt32BigEndian(blob, 11);
+        "ssh-ed25519"u8.CopyTo(blob.AsSpan(4));
+        BinaryPrimitives.WriteUInt32BigEndian(blob.AsSpan(15), 32);
+        blob.AsSpan(19).Fill(value);
+        return "ssh-ed25519 " + Convert.ToBase64String(blob);
+    }
+
+    public void AddHost(string id, string key, string alias = "dt-test")
+    {
+        var state = SimulationState.Load(StatePath);
+        state.Tunnels.Add(new SimulatedTunnel
+        {
+            TunnelId = id,
+            Description = new Discover.Meta(alias, 2222, "testuser", key, "test-host").Encode(),
+            Labels = new[] { Discover.Label },
+            HostConnections = 1,
+        });
+        state.Save(StatePath);
+    }
+
+    public async Task<ProcessResult> Run(string role, params string[] args)
+    {
+        Assert.True(File.Exists(Binary()), "Missing dtssh build: " + Binary());
+        Assert.True(File.Exists(FakeCli()), "Missing fake CLI build: " + FakeCli());
+        return await Execute(Binary(), args, new Dictionary<string, string>
+        {
+            ["DTSSH_HOME"] = Home(role),
+            ["DTSSH_SSH_CONFIG"] = Config(role),
+            ["DTSSH_DEVTUNNEL"] = FakeCli(),
+            ["DTSSH_FAKE_STATE"] = StatePath,
+            ["DTSSH_FAKE_LOG"] = LogPath,
+            ["DTSSH_DEBUG"] = "1",
+            ["DTSSH_DIRECT"] = "",
+        });
+    }
+
+    private static string Configuration => new DirectoryInfo(AppContext.BaseDirectory).Parent!.Name;
+    private static string Extension => OperatingSystem.IsWindows() ? ".exe" : "";
+
+    private static string Binary() => Environment.GetEnvironmentVariable("DTSSH_TEST_BINARY") ??
+        Path.Combine(Repository(), "bin", Configuration, "net10.0", "dtssh" + Extension);
+
+    public static string FakeCli() => Path.Combine(Repository(), "tests", "FakeDevtunnel", "bin", Configuration,
+        "net10.0", "FakeDevtunnel" + Extension);
+
+    public static async Task<ProcessResult> Execute(
+        string binary, IReadOnlyList<string> args, IReadOnlyDictionary<string, string>? environment = null)
+    {
+        var start = new ProcessStartInfo(binary)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+        foreach (var arg in args) start.ArgumentList.Add(arg);
+        if (environment is not null)
+            foreach (var pair in environment) start.Environment[pair.Key] = pair.Value;
+        using var process = Process.Start(start) ?? throw new InvalidOperationException("process did not start");
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        try { await process.WaitForExitAsync(timeout.Token); }
+        catch (OperationCanceledException)
+        {
+            process.Kill(entireProcessTree: true);
+            await process.WaitForExitAsync();
+            throw;
+        }
+        return new ProcessResult(process.ExitCode, await stdout, await stderr);
+    }
+
+    private static string Repository()
+    {
+        for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
+            if (File.Exists(Path.Combine(directory.FullName, "Dtssh.csproj"))) return directory.FullName;
+        throw new DirectoryNotFoundException("test repository not found");
+    }
+
+    public void Dispose()
+    {
+        Environment.SetEnvironmentVariable("DTSSH_HOME", oldHome);
+        Environment.SetEnvironmentVariable("DTSSH_SSH_CONFIG", oldConfig);
+        Directory.Delete(Root, recursive: true);
+    }
+}
+
+internal sealed record ProcessResult(int Code, string Output, string Error)
+{
+    public void Succeeded() => Assert.True(Code == 0, $"exit={Code}\nstdout:\n{Output}\nstderr:\n{Error}");
+    public void Failed() => Assert.True(Code != 0, $"unexpected success:\n{Output}\n{Error}");
+}

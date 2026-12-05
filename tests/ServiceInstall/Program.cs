@@ -92,7 +92,12 @@ internal static class Program
                 Ensure(f.Str("persist") == "--tunnel" && f.Arg(0) == TunnelId, "Legacy parsing changed");
             }),
             ("legacy-missing-value", () => Ensure(Flags.Parse(["--tunnel"]).Str("tunnel") == "", "Legacy missing-value behavior changed")),
-            ("legacy-integer-fallback", () => Ensure(Flags.Parse(["--port", "abc"]).Int("port", 2222) == 2222, "Legacy integer fallback changed")),
+            ("integer-rejected", () =>
+            {
+                try { Flags.Parse(["--port", "abc"]).Int("port", 2222); }
+                catch (ArgumentException e) when (e.Message == "--port requires an integer") { return; }
+                throw new InvalidOperationException("Flags.Int accepted a non-integer");
+            }),
             ("legacy-proxy", () =>
             {
                 var f = Flags.Parse([TunnelId, "--port", "2222", "--direct", "localhost:22"]);

@@ -3,59 +3,62 @@ using Dtssh.Auth;
 using Dtssh.Infra;
 using Dtssh.Json;
 using Dtssh.Keys;
+using Dtssh.Ssh;
 
 namespace Dtssh.Discovery;
 
-// Automatic pairing with no manual step: hosts tag their tunnel with the "dtssh"
-// and stash compact pairing metadata (alias, port, user, host public key, and
-// the ephemeral SSH seed) in the tunnel description. Clients logged into the same
-// devtunnel account enumerate these tunnels and reconstruct everything needed to
-// connect — no bundle to copy. Wire-compatible with the Go implementation.
+// Discovery is public information, not an enrollment or host-trust decision.
 internal static class Discover
 {
     public const string Label = "dtssh";
 
     // Compact, description-embedded pairing metadata (400-char description cap).
     public sealed record Meta(
-        string Alias, int Port, string User, string HostPub, string Seed, string CreatedBy)
+        string Alias, int Port, string User, string HostPub, string CreatedBy)
     {
+        public void Validate()
+        {
+            SshInput.Alias(Alias);
+            SshInput.Port(Port);
+            SshInput.User(User);
+            _ = SshPublicKey.Parse(HostPub);
+            if (CreatedBy.Length > 0) SshInput.Name(CreatedBy);
+        }
+
         public string Encode()
         {
+            Validate();
             var j = new PairingMeta
             {
-                V = 1,
+                V = 2,
                 Alias = Alias,
                 Port = Port,
                 User = User,
-                HostPub = HostPub,
-                Seed = string.IsNullOrEmpty(Seed) ? null : Seed,
+                HostPub = SshPublicKey.Parse(HostPub).Line,
                 CreatedBy = string.IsNullOrEmpty(CreatedBy) ? null : CreatedBy,
             };
             var s = JsonSerializer.Serialize(j, AppJsonContext.Default.PairingMeta);
             if (s.Length > 400)
                 throw new DtsshException(
-                    $"pairing metadata is {s.Length} bytes, exceeds the 400-char tunnel description limit");
+                    $"discovery metadata is {s.Length} characters, exceeds the 400-character tunnel description limit");
             return s;
         }
 
         public static bool TryDecode(string? desc, out Meta meta)
         {
             meta = default!;
-            desc = desc?.Trim() ?? "";
+            if (desc is null || desc.Length > 400) return false;
+            desc = desc.Trim();
             if (!desc.StartsWith('{')) return false;
             PairingMeta? m;
             try { m = JsonSerializer.Deserialize(desc, AppJsonContext.Default.PairingMeta); }
             catch (JsonException) { return false; }
-            if (m is null || m.V == 0 || string.IsNullOrEmpty(m.Alias)) return false;
-            meta = new Meta(m.Alias!, m.Port, m.User ?? "", m.HostPub ?? "", m.Seed ?? "", m.CreatedBy ?? "");
+            if (m is null || m.V != 2) return false;
+            var candidate = new Meta(m.Alias ?? "", m.Port, m.User ?? "", m.HostPub ?? "", m.CreatedBy ?? "");
+            try { candidate.Validate(); }
+            catch (DtsshException) { return false; }
+            meta = candidate with { HostPub = SshPublicKey.Parse(candidate.HostPub).Line };
             return true;
-        }
-
-        // Reconstructs the client SSH identity from the embedded seed.
-        public Ed25519Identity Identity()
-        {
-            var seed = Ed25519Identity.DecodeSeedB64(Seed);
-            return Ed25519Identity.FromSeed(seed, "dtssh-" + Alias);
         }
     }
 
@@ -80,30 +83,72 @@ internal static class Discover
     public sealed record Resolved(string Alias, Host Host, bool Ambiguous, bool Unconfirmed);
 
     // Enumerates dtssh-labelled tunnels and decodes their pairing metadata.
-    public static async Task<List<Host>> ListAsync(CancellationToken ct = default)
+    public static async Task<(List<Host> hosts, int skipped)> ListAsync(CancellationToken ct = default)
     {
         var tuns = await DevtunnelCli.ListByLabelAsync(Label, ct).ConfigureAwait(false);
         var hosts = new List<Host>();
+        var skipped = 0;
         foreach (var t in tuns)
         {
             if (!Meta.TryDecode(t.Description, out var m))
             {
-                Log.Debugf("discover: skipping tunnel {0} (no dtssh metadata)", t.TunnelId);
+                Console.Error.WriteLine(Skipped(t));
+                skipped++;
                 continue;
             }
-            hosts.Add(new Host(DevtunnelCli.FullId(t), m, t.HostConnections));
+            var id = DevtunnelCli.FullId(t);
+            SshInput.TunnelId(id);
+            hosts.Add(new Host(id, m, t.HostConnections));
         }
         Log.Debugf("discover: found {0} dtssh host(s)", hosts.Count);
-        return hosts;
+        return (hosts, skipped);
     }
 
-    // Retrieves authoritative metadata for a single tunnel (used to reconcile a
-    // pinned host key after the host rotates its key). ok=false when the tunnel
-    // has no dtssh metadata or is not readable.
+    // Says which host was skipped, so a user can tell their older dtssh hosts from anything
+    // unexpected. The tunnel ID and alias come from the account, so each is printed only once
+    // it passes the same validation as a pairing's; nothing else from the metadata is shown.
+    internal static string Skipped(CliTunnel t)
+    {
+        var id = DevtunnelCli.FullId(t);
+        string? shownId = id;
+        try { SshInput.TunnelId(id); } catch (DtsshException) { shownId = null; }
+
+        int? version = null;
+        string? alias = null;
+        if (t.Description is { Length: <= 400 } description)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(description);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    if (doc.RootElement.TryGetProperty("v", out var v) && v.TryGetInt32(out var n)) version = n;
+                    if (doc.RootElement.TryGetProperty("a", out var a) && a.ValueKind == JsonValueKind.String)
+                    {
+                        alias = a.GetString();
+                        try { SshInput.Alias(alias ?? ""); } catch (DtsshException) { alias = null; }
+                    }
+                }
+            }
+            catch (JsonException) { }
+        }
+
+        var which = (alias, shownId) switch
+        {
+            (not null, not null) => $"{alias} (tunnel {shownId})",
+            (null, not null) => $"tunnel {shownId}",
+            (not null, null) => $"{alias} (a tunnel with an invalid ID)",
+            _ => "a tunnel with an invalid ID",
+        };
+        return version == 1
+            ? $"dtssh: skipped {which}: it publishes seed-based version-1 metadata, from an older dtssh; only seed-free version 2 is accepted."
+            : $"dtssh: skipped {which}: its discovery metadata is invalid or unsupported; only seed-free version 2 is accepted.";
+    }
+
+    // Fetching metadata does not authorize a key or update a trusted pin.
     public static async Task<(Meta meta, bool ok)> FetchAsync(string tunnelId, CancellationToken ct = default)
     {
-        var t = await DevtunnelCli.ShowAsync(tunnelId, ct).ConfigureAwait(false);
-        if (t is null) return (default!, false);
+        var t = await DevtunnelCli.ShowRequiredAsync(tunnelId, ct).ConfigureAwait(false);
         return Meta.TryDecode(t.Description, out var m) ? (m, true) : (default!, false);
     }
 
