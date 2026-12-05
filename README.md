@@ -6,17 +6,18 @@
 
 `dtssh` lets you `ssh` into any machine through a
 [Microsoft Dev Tunnel](https://learn.microsoft.com/azure/developer/dev-tunnels/) —
-across NAT and firewalls. This **local-only variant** requires explicit client
-approval on each host and verification of the host fingerprint before pairing.
-Once paired, plain `ssh`, `scp`, `git`, and **VS Code Remote-SSH** use the alias.
+across NAT and firewalls. In this **local-only variant**, no private key is ever
+published: each client keeps its own key and publishes only its public key,
+which hosts approve automatically (the default) or one at a time. Once paired,
+plain `ssh`, `scp`, `git`, and **VS Code Remote-SSH** use the alias.
 
 This is not an upstream release. Build from this checkout; the existing release
 installers download upstream binaries and do not provide this enrollment model.
 Do not push or publish this local work.
 
-Both machines need access through the devtunnel account. That access alone does
-not authorize an SSH login. Each client keeps its own private key; only its
-public key is sent for approval.
+Both machines sign in to the same devtunnel account. By default, dtssh trusts
+that account, as upstream dtssh does; see [Trust model](#trust-model). Hosts
+that shouldn't trust it can approve each client themselves instead.
 
 ## Build locally
 
@@ -35,21 +36,92 @@ The `devtunnel` CLI is auto-downloaded if no installed copy is available.
 
 ## Use it
 
-dtssh doesn't trust a machine just because it's on your devtunnel account. Each
-host approves each client's key, and each client checks each host's key, so
-setting up a client is a short exchange.
-
-**1. On the host** (the machine you want to reach), start hosting:
+**On the host** (the machine you want to reach):
 
 ```bash
 dtssh login    # sign in once (opens a browser)
-dtssh host     # prints this host's fingerprint and tunnel ID
+dtssh host     # or keep it running: dtssh service install
 ```
 
-**2. On the client** (the machine you connect from), ask for access:
+**On each client** (the machine you connect from), signed in to the same account:
 
 ```bash
-dtssh login                     # the same devtunnel account as the host
+dtssh login
+dtssh discover
+ssh dt-<host>
+```
+
+`dtssh discover` creates this client's SSH key if it doesn't have one, and
+publishes the public key as a request on your devtunnel account. For each host
+it finds, it adds an alias to your SSH config and pins the host key that the
+host published. It only adds aliases that start with `dt-` and have no dots, as
+hosts publish by default, so a published name can't take over another SSH
+destination such as `github.com`; pair a host with any other name explicitly
+(see host-approved mode below). The host approves the request on its next check,
+within about a minute; until then, `ssh` is refused. Run `dtssh discover` again
+whenever you add a host. Once paired, `scp`, `git`, and VS Code Remote-SSH work
+with the alias too.
+
+If a host gets a new tunnel, for example after the old one expires,
+`dtssh discover` moves the alias to it, as long as the host key is the same. It
+never changes a pinned host key. If a host's key changes, it says so and leaves
+the alias alone until you check the new fingerprint on the host
+(`dtssh host-key`) and run `dtssh pair <tunnel-id> --host-key SHA256:... --replace`.
+
+`dtssh host` without `--persist` (which services use) creates a new tunnel each
+time it starts, and the old ones stay on the account. When several are left and
+that host is stopped, `dtssh discover` reports its alias as `offline` and lists
+the tunnels, so you can remove the ones you don't need with `devtunnel delete`.
+
+On the host, `dtssh approvals` lists the clients it approved, and
+`dtssh revoke SHA256:...` removes one. A revoked key stays out: automatic
+approval skips it from then on, even though its request is still on the
+account. You can revoke a request before it's approved, too (`dtssh requests`
+lists them). To let a revoked key in again, approve it explicitly with
+`dtssh approve <request-id> --fingerprint SHA256:...`.
+
+### Trust model
+
+Automatic approval trusts your devtunnel account, as upstream dtssh does.
+Anyone who can manage the account's tunnels, including any machine signed in to
+it, can publish a request that hosts approve, and can supply the host key a
+client pins the first time it pairs. That trust covers dtssh's own `dt-`
+aliases only: `dtssh discover` won't install a published name that could stand
+for another SSH destination.
+
+What this variant changes is what the account publishes. Tunnel descriptions
+hold only public keys, names and connection details, so someone who can only
+connect to a tunnel or read it (through an access token, an anonymous grant, or
+a grant to another tenant) gets nothing that lets them log in. Upstream's
+descriptions held the seed of a login key. dtssh also validates every
+description before using it, so a description can't inject SSH configuration,
+and skips any that fails, saying why.
+
+Hosts find requests with `devtunnel list`. In testing with devtunnel CLI
+1.0.2115, a tunnel shared with the account through a tenant grant didn't appear
+in that list (though `devtunnel show` could read it), so a host's list held only
+the account's own requests. That's a measurement, not a documented guarantee.
+Sharing through a GitHub organization and anonymous access weren't tested.
+
+If a host shouldn't trust everyone who can use the account, use host-approved
+mode on it.
+
+### Stricter: host-approved mode
+
+Here each host approves each client's key, and each client checks each host's
+key, so setting up a client is a short exchange.
+
+**1. On the host**, start hosting in manual mode:
+
+```bash
+dtssh host --approval manual    # or: dtssh service install --approval manual
+```
+
+It prints this host's fingerprint and tunnel ID.
+
+**2. On the client**, ask for access:
+
+```bash
 dtssh request --name my-laptop  # --name defaults to this computer's host name
 ```
 
@@ -69,35 +141,38 @@ Approval takes effect for new logins right away.
 **4. On the client**, pair with the host and connect:
 
 ```bash
-dtssh discover    # lists hosts and their tunnel IDs; changes nothing
+dtssh discover --list    # lists hosts and their tunnel IDs; changes nothing
 dtssh pair <tunnel-id> --host-key SHA256:...
 ssh dt-<host>
 ```
 
 Copy the host fingerprint from the host's own screen: `dtssh host` prints it,
 along with the whole `pair` command, and so does `dtssh host-key`. If the key the
-host publishes doesn't match it, `pair` changes nothing. Once paired, `scp`,
-`git`, and VS Code Remote-SSH work with the alias too.
+host publishes doesn't match it, `pair` changes nothing.
 
 Repeat step 3 on every host the client should reach, and step 4 on the client
-for each of those hosts.
+for each of those hosts. A client paired this way can still run
+`dtssh discover`: it leaves verified pairings as they are.
 
 | Value | Read it on | Printed by | Used by |
 | --- | --- | --- | --- |
 | Client fingerprint and request ID | The client | `dtssh request` (or `dtssh identity`) | `dtssh approve`, on each host |
 | Host fingerprint | The host | `dtssh host` or `dtssh host-key` | `dtssh pair --host-key`, on each client |
-| Tunnel ID | Either | `dtssh discover`, or `dtssh host` | `dtssh pair`, on each client |
+| Tunnel ID | Either | `dtssh discover --list`, or `dtssh host` | `dtssh pair`, on each client |
+
+### Requests, tunnels and troubleshooting
 
 A request is a small record on your devtunnel account, holding only the client's
 name and public key. It has no ports and accepts no connections. Running
-`dtssh request` again updates the same record. Each record counts toward your
-account's tunnel limit and can expire. If the saved record has expired or been
-deleted, `dtssh request` publishes a new one for the same key, and hosts that
-approved this client still allow it. `--new` publishes a new record even when the
-saved one still exists, without deleting the old one.
+`dtssh request` or `dtssh discover` again updates the same record. Each record
+counts toward your account's tunnel limit and can expire. If the saved record
+has expired or been deleted, they publish a new one for the same key, and hosts
+that approved this client still allow it. `dtssh request --new` publishes a new
+record even when the saved one still exists, without deleting the old one.
 
 If a host's key or tunnel changes, `pair` refuses to update the alias until you
-check the new fingerprint on the host and run it again with `--replace`.
+check the new fingerprint on the host and run it again with `--replace`
+(`dtssh discover` follows a new tunnel by itself when the key is unchanged).
 `dtssh doctor` lists the tunnel IDs this machine has saved (its request, its
 pairings and any service tunnel), checks which are still on your account, and
 says how to fix each missing one.
@@ -121,27 +196,30 @@ dtssh service install --tunnel <tunnel-id>
 dtssh service status      # or: logs, restart, stop, start, uninstall
 ```
 
-Installation accepts similar flags as `host`: `--port`, `--user`, `--alias`,
-  `--tunnel`, `--expiration`,
+Installation accepts similar flags as `host`: `--approval`, `--port`, `--user`,
+  `--alias`, `--tunnel`, `--expiration`,
   and `--no-wsl-boot` (opts out of the WSL Startup launcher).
 Services always use persistent mode: `--persist` is accepted for compatibility,
 but is redundant. Setting `--persist=false` (or `0`, `no`, or `off`) is rejected.
 Unknown options, unexpected arguments, and missing option values are rejected.
+
+The service keeps the approval mode it was installed with; reinstall it to
+change the mode.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
 | `dtssh login` | Sign in to devtunnels (flags pass through, e.g. `-d` device code). |
-| `dtssh host` | Expose this machine; clients still need your approval to log in. |
+| `dtssh host` | Expose this machine. `--approval auto` (default) lets in the account's clients; `--approval manual` needs `dtssh approve`. |
+| `dtssh discover` | Set up `ssh <alias>` for every host on your devtunnel account, and ask them to let this client in. `--list` only lists them. |
 | `dtssh identity` | Show this client's public key and fingerprint. |
 | `dtssh request` | Ask hosts to let this client log in (publishes its public key only). |
 | `dtssh requests` | List clients asking to log in. Listing approves nothing. |
 | `dtssh approve <id> --fingerprint SHA256:...` | Let a client log in to this host, after checking its fingerprint. |
-| `dtssh approvals` | List clients approved on this host. |
-| `dtssh revoke SHA256:...` | Stop a client logging in to this host. |
-| `dtssh host-key` | Show this host's fingerprint, for clients to pair with. |
-| `dtssh discover` | List hosts on your devtunnel account; changes nothing. |
+| `dtssh approvals` | List clients approved, and revoked, on this host. |
+| `dtssh revoke SHA256:...` | Stop a client logging in to this host, and keep automatic approval from adding it back. |
+| `dtssh host-key` | Show this host's fingerprint, for clients to check. |
 | `dtssh pair <id> --host-key SHA256:...` | Set up `ssh <alias>` for a host, after checking its fingerprint; `--alias` picks the name. |
 | `dtssh service …` | Run the host as a background service (`install`/`status`/`logs`/…). |
 | `dtssh list` | List configured host aliases. |
@@ -163,14 +241,18 @@ logins by any one client, or by anyone who can connect to the tunnel, would lock
 every client out for a while.
 The tunnel's description holds only public data: alias, login user, port, host
 public key and host name. dtssh never treats it as a secret, and never lets it
-change a key you already trust.
+change a host key you already pinned.
 
 Approvals live in `host/approved_keys`, under the data folder that `dtssh doctor`
-shows. Starting or restarting the host keeps them, and never approves a waiting
-request; keys from the old seed-based `authorized_keys` are not imported.
-`dtssh revoke` stops new logins with that key, but SSH sessions already open stay
-open. Deleting a request revokes nothing, so revoke on each host that approved
-the key.
+shows; sshd reads that file at each login, so changes need no restart. Starting
+or restarting the host keeps them, and keys from the old seed-based
+`authorized_keys` are not imported. In automatic mode, the host lists the
+account's requests at startup and then once a minute, and adds each valid one;
+in manual mode it never approves a waiting request. `dtssh revoke` stops new
+logins with that key, but SSH sessions already open stay open. It also records
+the fingerprint in `host/revoked_keys`, which automatic approval checks under
+the same lock. Deleting a request revokes nothing, so revoke on each host that
+approved the key.
 
 Client keys are generated locally with `ssh-keygen`, retained across pairings and
 never reconstructed from metadata. Windows private files use a protected DACL for
@@ -187,13 +269,14 @@ that level of access is inappropriate.
 
 ## Migration from seed-based pairing
 
-Old seed-based tunnels and pairings are rejected, as is `--system-sshd`. There is
-no compatibility mode that trusts them automatically.
+Old seed-based tunnels are rejected, as is `--system-sshd`, and no host
+approves the old seed-derived keys.
 
 - Stop old hosts and services before switching. A service keeps running the
   executable it was installed with, so rebuilding doesn't update it: uninstall
   it and install it again with the new build.
-- Request and approve each client as in [Use it](#use-it). dtssh doesn't import
+- Run `dtssh discover` on each client, as in [Use it](#use-it) (or, in
+  host-approved mode, request and approve each client). dtssh doesn't import
   or delete the old seed-derived `authorized_keys` and `.seed` files; remove them
   yourself once nothing uses them.
 - Start a fresh host tunnel: old tunnels carry seed-based metadata, and `--tunnel`
@@ -202,9 +285,12 @@ no compatibility mode that trusts them automatically.
   data folder that `dtssh doctor` shows. If that tunnel has been deleted or has
   expired, the host stops with an error naming that file, rather than quietly
   creating another; delete the file to let it create a fresh one.
-- Aliases set up by the old `dtssh discover` no longer connect. Pair again with
-  `pair --replace`, checking the fingerprint on the host. dtssh doesn't delete
-  old client key files or old tunnels for you.
+- Aliases set up by the old `dtssh discover` no longer connect as they are.
+  The new `dtssh discover` moves each one to the host's new tunnel and this
+  client's own key, if the host key pinned for it is the one the host now
+  publishes. Otherwise it leaves the alias alone: check the fingerprint on the
+  host and pair again with `pair --replace`. dtssh doesn't delete old client key
+  files or old tunnels for you.
 - Old system-sshd authorizations may remain usable through other routes. Removing
   a tunnel does not revoke those keys. Review and remove only obsolete dtssh
   entries, preserving unrelated SSH configuration.

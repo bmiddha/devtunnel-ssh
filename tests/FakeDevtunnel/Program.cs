@@ -24,7 +24,7 @@ internal static class Program
         var log = Environment.GetEnvironmentVariable("DTSSH_FAKE_LOG");
         if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(log) || args.Length == 0)
             return Fail("fake service is not configured");
-        File.AppendAllText(log, JsonSerializer.Serialize(args, FakeJson.Default.StringArray) + "\n");
+        AppendLog(log, JsonSerializer.Serialize(args, FakeJson.Default.StringArray) + "\n");
         // Lets tests make chosen operations fail, as when signed out or offline.
         if ((Environment.GetEnvironmentVariable("DTSSH_FAKE_FAIL") ?? "").Split(',').Contains(args[0]))
             return Fail("simulated failure: " + args[0]);
@@ -63,6 +63,16 @@ internal static class Program
         }
         Console.WriteLine(JsonSerializer.Serialize(new TunnelEnvelope { Tunnel = tunnel }, FakeJson.Default.TunnelEnvelope));
         return 0;
+    }
+
+    // A host's approval loop and a client command can call the fake at the same moment.
+    private static void AppendLog(string path, string line)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try { File.AppendAllText(path, line); return; }
+            catch (IOException) when (attempt < 50) { Thread.Sleep(20); }
+        }
     }
 
     private static string Option(string[] args, string option)

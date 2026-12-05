@@ -1,9 +1,9 @@
 # Copilot instructions for dtssh
 
 This local-only variant makes `ssh <alias>` work through a Microsoft Dev Tunnel
-after explicit client approval and host-fingerprint verification. It's a single
-**.NET 10 NativeAOT** CLI (single self-contained binary). Do not push or publish
-these changes.
+without publishing private keys: clients publish only public keys, which hosts
+approve automatically or explicitly. It's a single **.NET 10 NativeAOT** CLI
+(single self-contained binary). Do not push or publish these changes.
 
 ## Project layout
 - `Dtssh.csproj` — `<Version>` (line ~16) is the **single source of truth** for the
@@ -45,12 +45,15 @@ these changes.
 ## Design notes
 - Client private keys stay on their client. Version-2 discovery and enrollment
   metadata carry only public data. Reject older metadata; do not restore seed-based pairing.
-- Only explicit local approval adds keys to `host/approved_keys`. Do not import
-  legacy `authorized_keys`, auto-approve requests, or reset approvals on startup.
+- Keys reach `host/approved_keys` only through the host's approval mode: automatic
+  approval of the devtunnel account's own requests (the default, which trusts the
+  account for ease of use), or explicit local approval by fingerprint. Do not
+  import legacy `authorized_keys` or reset approvals on startup.
 - `sshd` binds to loopback; only its configured port may be forwarded. Only the
   dedicated server is supported; `--system-sshd` is rejected.
-- `pair` requires a host fingerprint verified outside tunnel metadata. Pins never
-  self-heal from metadata; replacement needs explicit `pair --replace`.
+- `pair --host-key` verifies a host fingerprint read outside tunnel metadata;
+  automatic pairing may instead pin the key the account publishes. Either way,
+  pins never self-heal from metadata; replacement needs an explicit re-pair.
 - Tests use a local fake devtunnel CLI and isolated `DTSSH_HOME` plus
   `DTSSH_SSH_CONFIG`. Do not test against ordinary SSH state or live resources.
 - The `devtunnel` CLI is used only for login/tunnel-create/token issuance and is

@@ -20,8 +20,12 @@ internal static class EnrollmentCommands
                 dtssh request [--name NAME] [--new]
 
             Publishes this client's public key on your devtunnel account, so hosts
-            can approve it. The private key never leaves this machine. A request
-            grants nothing by itself: each host decides, with `dtssh approve`.
+            can approve it. The private key never leaves this machine.
+            `dtssh discover` does this too, as part of setting up every host.
+
+            Hosts in automatic mode (the default) approve requests on their own
+            account within about a minute. A host started with --approval manual
+            approves nothing by itself: it decides, with `dtssh approve`.
 
             Running it again updates the same request, for example to rename it.
             If that request has expired or been deleted, it publishes a new one
@@ -35,59 +39,72 @@ internal static class EnrollmentCommands
                               exists
 
             Prints the request ID, this client's fingerprint and the exact
-            `dtssh approve` command to run on each host.
+            `dtssh approve` command for hosts in manual mode.
             """)) return 0;
         var flags = Flags.Parse(args, "new");
         var name = flags.Str("name", Cli.Hostname());
         SshInput.Name(name);
         var pair = await KeyStore.EnsureClientIdentityAsync().ConfigureAwait(false);
         var key = SshPublicKey.Parse(pair.ReadPublicKey());
-        var description = new EnrollmentRequest(name, key.Line).Encode();
+        _ = new EnrollmentRequest(name, key.Line).Encode();
         _ = await DevtunnelCli.EnsureBinaryAsync().ConfigureAwait(false);
+        var published = await PublishRequestAsync(name, key, flags.Bool("new", false), skipUnchanged: false)
+            .ConfigureAwait(false);
+        var id = published.Id;
+        if (published.Replaced is not null)
+            Console.WriteLine($"dtssh: saved request {published.Replaced} is no longer on your devtunnel account (it expired or was deleted).");
+        Console.WriteLine(published.Created
+            ? $"dtssh: published request {id} for this client."
+            : $"dtssh: updated request {id} for this client.");
+        Console.WriteLine($"Client fingerprint: {key.Fingerprint}");
+        Console.WriteLine("Hosts in automatic mode (the default) let this client log in within about a minute.");
+        Console.WriteLine(published.Replaced is null
+            ? "On each host started with --approval manual that should let this client log in, run:"
+            : "Hosts that already approved this client still allow it. On any other host started with --approval manual, run:");
+        Console.WriteLine($"    dtssh approve {id} --fingerprint {key.Fingerprint}");
+        return 0;
+    }
+
+    internal sealed record PublishedRequest(string Id, string? Replaced, bool Created, bool Changed);
+
+    // Publishes this client's public-key request, or updates the saved one. A saved record is
+    // replaced only when the account's own list confirms it's gone, not after any failure:
+    // the CLI may just be signed out or offline. With skipUnchanged, a saved record that
+    // already says the same thing is left alone, saving a slow devtunnel call.
+    internal static async Task<PublishedRequest> PublishRequestAsync(
+        string name, SshPublicKey key, bool forceNew, bool skipUnchanged, CancellationToken ct = default)
+    {
+        var description = new EnrollmentRequest(name, key.Line).Encode();
         using var gate = PrivateFiles.Lock(RequestPath + ".lock");
 
-        string id;
         string? replaced = null;
-        if (!flags.Bool("new", false) && File.Exists(RequestPath))
+        if (!forceNew && File.Exists(RequestPath))
         {
-            id = PrivateFiles.ReadAllText(RequestPath).Trim();
+            var id = PrivateFiles.ReadAllText(RequestPath).Trim();
             CliTunnel? saved = null;
             DtsshException? unreadable = null;
-            try { saved = await DevtunnelCli.ShowRequiredAsync(id).ConfigureAwait(false); }
+            try { saved = await DevtunnelCli.ShowRequiredAsync(id, ct).ConfigureAwait(false); }
             catch (DtsshException e) { unreadable = e; }
             if (saved is not null)
             {
                 var previous = DecodeRequest(saved);
                 if (previous.PublicKey != key.Line)
-                    throw new DtsshException("saved request no longer matches this client's key; review it before creating a replacement with --new");
-                await DevtunnelCli.UpdateDescriptionAsync(id, description).ConfigureAwait(false);
+                    throw new DtsshException("saved request no longer matches this client's key; review it before creating a replacement with `dtssh request --new`");
+                if (skipUnchanged && saved.Description == description)
+                    return new PublishedRequest(id, null, Created: false, Changed: false);
+                await DevtunnelCli.UpdateDescriptionAsync(id, description, ct).ConfigureAwait(false);
+                return new PublishedRequest(id, null, Created: false, Changed: true);
             }
-            // Replace it only when the account's own list confirms it's gone, not after
-            // any failure: the CLI may just be signed out or offline.
-            else if (await DevtunnelCli.IsConfirmedMissingAsync(id, EnrollmentRequest.Label).ConfigureAwait(false))
-                replaced = id;
-            else
+            if (!await DevtunnelCli.IsConfirmedMissingAsync(id, EnrollmentRequest.Label, ct).ConfigureAwait(false))
                 throw new DtsshException(
                     $"{unreadable!.Message}\nIf saved request {id} has expired or been deleted, publish a new one with `dtssh request --new`.");
+            replaced = id;
         }
-        else
-            id = "";
 
-        if (id.Length == 0 || replaced is not null)
-        {
-            id = await DevtunnelCli.CreateRecordAsync(new[] { EnrollmentRequest.Label }, description)
-                .ConfigureAwait(false);
-            PrivateFiles.WriteAllText(RequestPath, id + "\n");
-        }
-        if (replaced is not null)
-            Console.WriteLine($"dtssh: saved request {replaced} is no longer on your devtunnel account (it expired or was deleted).");
-        Console.WriteLine($"dtssh: published request {id} for this client.");
-        Console.WriteLine($"Client fingerprint: {key.Fingerprint}");
-        Console.WriteLine(replaced is null
-            ? "On each host that should let this client log in, run:"
-            : "Hosts that already approved this client still allow it. On any other host, run:");
-        Console.WriteLine($"    dtssh approve {id} --fingerprint {key.Fingerprint}");
-        return 0;
+        var created = await DevtunnelCli.CreateRecordAsync(new[] { EnrollmentRequest.Label }, description, ct: ct)
+            .ConfigureAwait(false);
+        PrivateFiles.WriteAllText(RequestPath, created + "\n");
+        return new PublishedRequest(created, replaced, Created: true, Changed: true);
     }
 
     public static async Task<int> RequestsAsync(string[] args)
@@ -101,11 +118,12 @@ internal static class EnrollmentCommands
             Run on a host. Lists every client request on your devtunnel account,
             one per line: REQUEST-ID  FINGERPRINT  NAME. Listing approves nothing,
             and clients that are already approved are listed too (see
-            `dtssh approvals`).
+            `dtssh approvals`). A host in automatic mode approves each of these
+            within about a minute, except keys revoked on it.
 
             Anyone who can use your devtunnel account can publish a request, with
-            any name. Before approving one, check its fingerprint against the one
-            shown on the client itself.
+            any name. Before approving one by hand, check its fingerprint against
+            the one shown on the client itself.
             """)) return 0;
         _ = await DevtunnelCli.EnsureBinaryAsync().ConfigureAwait(false);
         var tunnels = await DevtunnelCli.ListByLabelAsync(EnrollmentRequest.Label).ConfigureAwait(false);
@@ -144,7 +162,8 @@ internal static class EnrollmentCommands
             swapped request can't be approved by mistake.
 
             New SSH logins from that client work right away, without restarting
-            the host. Undo it with `dtssh revoke`.
+            the host. Undo it with `dtssh revoke`. Approving a client that was
+            revoked also lets automatic approval include it again.
             """)) return 0;
         var flags = Flags.ParseStrict(args, 1, ["fingerprint"]);
         var id = flags.Arg(0) ?? throw new DtsshException("approve requires a request id");
@@ -155,8 +174,9 @@ internal static class EnrollmentCommands
         SshPublicKey.ValidateFingerprint(fingerprint);
         _ = await DevtunnelCli.EnsureBinaryAsync().ConfigureAwait(false);
         var request = await ReadRequestAsync(id).ConfigureAwait(false);
-        var added = HostAuthorizations.Approve(request.PublicKey, fingerprint, request.Name);
+        var added = HostAuthorizations.Approve(request.PublicKey, fingerprint, request.Name, out var unblocked);
         Console.WriteLine($"dtssh: {fingerprint} {(added ? "approved on this host" : "already approved on this host")}.");
+        if (unblocked) Console.WriteLine("dtssh: it was revoked before; that block is lifted.");
         return 0;
     }
 
@@ -170,11 +190,18 @@ internal static class EnrollmentCommands
 
             Lists each approved key, one per line: FINGERPRINT  NAME. The name is
             the one its request had when it was approved. To remove one, pass its
-            fingerprint to `dtssh revoke`.
+            fingerprint to `dtssh revoke`. Revoked keys are listed after them:
+            automatic approval never adds those back.
             """)) return Task.FromResult(0);
         var keys = HostAuthorizations.List();
         foreach (var key in keys) Console.WriteLine($"{key.Fingerprint}  {key.Comment}");
         if (keys.Count == 0) Console.WriteLine("dtssh: no client keys approved on this host.");
+        var blocked = HostAuthorizations.ListBlocked();
+        if (blocked.Count > 0)
+        {
+            Console.WriteLine("\nRevoked (automatic approval skips these; `dtssh approve` allows one again):");
+            foreach (var block in blocked) Console.WriteLine($"{block.Fingerprint}  {block.Name}");
+        }
         return Task.FromResult(0);
     }
 
@@ -190,11 +217,20 @@ internal static class EnrollmentCommands
             `dtssh approvals`). New logins with that key fail right away; SSH
             sessions already open stay open. Revoke it on every host that approved
             it: deleting the client's request revokes nothing.
+
+            The key also stays blocked from automatic approval, even though its
+            request is still on the account. That works for a request that hasn't
+            been approved yet too (see `dtssh requests`). To allow the key again,
+            approve it explicitly with `dtssh approve`.
             """)) return Task.FromResult(0);
         if (args.Length != 1) throw new DtsshException("revoke requires exactly one fingerprint");
-        if (!HostAuthorizations.Revoke(args[0]))
-            throw new DtsshException("that fingerprint is not approved on this host");
-        Console.WriteLine($"dtssh: revoked {args[0]}; new logins using that key are denied. Existing sessions are unchanged.");
+        var removed = HostAuthorizations.Revoke(args[0], out var newlyBlocked);
+        if (removed)
+            Console.WriteLine($"dtssh: revoked {args[0]}; new logins using that key are denied. Existing sessions are unchanged.");
+        else if (newlyBlocked)
+            Console.WriteLine($"dtssh: {args[0]} wasn't approved on this host; it's now blocked from automatic approval.");
+        else
+            Console.WriteLine($"dtssh: {args[0]} was already revoked on this host.");
         return Task.FromResult(0);
     }
 
@@ -247,12 +283,15 @@ internal static class EnrollmentCommands
 
             Checks the host key published for that tunnel against the fingerprint
             you give, then adds an alias to your SSH config and pins the key. If
-            they don't match, nothing changes.
+            they don't match, nothing changes. This is the stricter alternative to
+            `dtssh discover`, which pins the key your devtunnel account publishes.
 
-            Get the tunnel ID from `dtssh discover` or the host's `dtssh host`
-            output. Get the fingerprint on the host itself, from `dtssh host` or
-            `dtssh host-key`. Pairing doesn't let you log in by itself: the host
-            must also approve this client (see `dtssh request`).
+            Get the tunnel ID from `dtssh discover --list` or the host's
+            `dtssh host` output. Get the fingerprint on the host itself, from
+            `dtssh host` or `dtssh host-key`. Pairing doesn't let you log in by
+            itself: the host must also approve this client, automatically once
+            `dtssh request` has published its key, or with `dtssh approve` on a
+            host started with --approval manual.
 
             OPTIONS:
                 --host-key FP   the host's fingerprint, read on the host (required)
@@ -291,7 +330,9 @@ internal static class EnrollmentCommands
         entry.Install(flags.Bool("replace", false));
         Console.WriteLine($"dtssh: paired {entry.Alias} with verified host {expected}.");
         Console.WriteLine($"Client fingerprint: {SshPublicKey.Parse(client.ReadPublicKey()).Fingerprint}");
-        Console.WriteLine("The host must separately approve this client before SSH login is possible.");
+        Console.WriteLine("The host must also approve this client before SSH login is possible:");
+        Console.WriteLine("automatically once `dtssh request` has published it, or with `dtssh approve`");
+        Console.WriteLine("on a host started with --approval manual.");
         return 0;
     }
 

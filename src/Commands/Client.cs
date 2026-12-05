@@ -7,8 +7,9 @@ using Dtssh.Ssh;
 namespace Dtssh.Commands;
 
 // Client-side commands: discover, list, remove, connect, config, doctor.
-// Discovery lists public metadata; only explicit fingerprint-verified pairing
-// installs client configuration. The C# proxy connects
+// `discover` sets up every host in one step: its client key, its public-key request and a
+// pairing per host, pinning the host key the account publishes the first time. It never
+// changes a pin. `pair --host-key` is the stricter path. The C# proxy connects
 // the tunnel in-process per invocation (no persistent forwarder process), so the
 // Go `forward` status/stop concept and the "FORWARDER" column in `list` are dropped.
 
@@ -16,16 +17,21 @@ internal static class DiscoverCommand
 {
     public static async Task<int> RunAsync(string[] args)
     {
-        var f = Flags.Parse(args, "q", "prune", "clean");
+        var f = Flags.Parse(args, "q", "prune", "clean", "list");
         if (args.Any(a => a is "-h" or "--help" or "help")) { Usage(); return 0; }
         var quiet = f.Bool("q", false);
         var prune = f.Bool("prune", false);
         var clean = f.Bool("clean", false);
+        var listOnly = f.Bool("list", false);
         var ct = CancellationToken.None;
         if (prune || clean)
             throw new DtsshException("discovery no longer removes local trust or remote tunnels; remove a chosen alias explicitly");
+        var name = f.Str("name", Cli.Hostname());
+        if (!listOnly) SshInput.Name(name);
         _ = await DevtunnelCli.EnsureBinaryAsync(ct).ConfigureAwait(false);
 
+        // List and validate first: with no valid host there is nothing to set up, so nothing
+        // is created, not even a key or a request.
         var (hosts, skipped) = await Discover.ListAsync(ct).ConfigureAwait(false);
         if (hosts.Count == 0)
         {
@@ -40,32 +46,298 @@ internal static class DiscoverCommand
             Console.WriteLine("dtssh: no discoverable hosts (matching tunnels had no dtssh metadata).");
             return skipped == 0 ? 0 : 1;
         }
+        if (listOnly) return List(resolved, quiet, skipped);
+        return await SetUpAsync(resolved, name, quiet, skipped, ct).ConfigureAwait(false);
+    }
 
+    private static int List(List<Discover.Resolved> resolved, bool quiet, int skipped)
+    {
         foreach (var r in resolved)
         {
-            var note = "";
-            if (r.Ambiguous) note = "  (alias collided; suffixed with tunnel id)";
-            if (r.Unconfirmed) note += "  (host connection unconfirmed — connecting will fail if stale)";
             if (quiet) Console.WriteLine(r.Alias);
-            else Console.WriteLine($"dtssh: available {r.Alias,-24} ({r.Host.Meta.User}@ tunnel {r.Host.TunnelId}){note}");
+            else Console.WriteLine($"dtssh: available {r.Alias,-24} ({r.Host.Meta.User}@ tunnel {r.Host.TunnelId}){Notes(r)}");
         }
-
         if (!quiet)
-            Console.WriteLine("\nTo pair, get the host's fingerprint on the host itself (dtssh host-key), then run:\n    dtssh pair <tunnel-id> --host-key SHA256:...");
+            Console.WriteLine("\nTo set these up, run `dtssh discover` without --list. To check a host's key yourself" +
+                "\ninstead, get its fingerprint on the host (dtssh host-key), then run:" +
+                "\n    dtssh pair <tunnel-id> --host-key SHA256:...");
         return skipped == 0 ? 0 : 1;
     }
 
+    private static async Task<int> SetUpAsync(
+        List<Discover.Resolved> resolved, string name, bool quiet, int problems, CancellationToken ct)
+    {
+        var client = await KeyStore.EnsureClientIdentityAsync(ct).ConfigureAwait(false);
+        var clientKey = SshPublicKey.Parse(client.ReadPublicKey());
+
+        var usable = new List<Discover.Resolved>();
+        var pinnedNow = false;
+        var offlineReported = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var r in resolved)
+        {
+            var id = r.Host.TunnelId;
+            var hostKey = SshPublicKey.Parse(r.Host.Meta.HostPub).Fingerprint;
+            // Several tunnels share this alias and none shows a host connection: the host just
+            // restarted on a new tunnel (the count lags by seconds), or it isn't running and these
+            // are left over from earlier runs. Pairing them would pin a guess under a suffixed
+            // alias, which later runs would keep, so leave them, reporting the alias once. An
+            // offline host isn't a failure, so this doesn't change the exit code.
+            if (r.Ambiguous && r.Unconfirmed)
+            {
+                if (offlineReported.Add(r.Host.Meta.Alias) && ReportOffline(r.Host.Meta.Alias, resolved, quiet) is { } ready)
+                    usable.Add(ready);
+                continue;
+            }
+            // The same wait when the old tunnel still counts as live: it lags too. A new tunnel
+            // with the key already pinned for the plain alias is that host moving, not a second
+            // host, and a suffixed alias for it would leave the plain one on the old tunnel.
+            if (r.Ambiguous && OtherTunnelWithSameKey(r) is { } other)
+            {
+                problems++;
+                Console.Error.WriteLine(
+                    $"dtssh: not yet {r.Host.Meta.Alias}: tunnel {id} has the host key pinned for it, and its tunnel " +
+                    $"{other} is also still listed as live. If the host just moved to a new tunnel, run `dtssh discover` " +
+                    "again in a moment.");
+                continue;
+            }
+            SetUp outcome;
+            try { outcome = SetUpHost(r); }
+            catch (DtsshException e)
+            {
+                problems++;
+                Console.Error.WriteLine($"dtssh: skipped {r.Alias} (tunnel {id}): {e.Message}");
+                continue;
+            }
+            var alias = outcome.Alias;
+            switch (outcome.Result)
+            {
+                case SetUpResult.Paired:
+                    pinnedNow = true;
+                    usable.Add(r with { Alias = alias });
+                    if (!quiet) Console.WriteLine($"dtssh: paired   {alias,-24} ({r.Host.Meta.User}@ tunnel {id}), host key {hostKey}{Notes(r)}");
+                    break;
+                case SetUpResult.Ready:
+                    usable.Add(r with { Alias = alias });
+                    if (!quiet) Console.WriteLine($"dtssh: ready    {alias,-24} (already paired){Notes(r)}");
+                    break;
+                case SetUpResult.Moved:
+                    usable.Add(r with { Alias = alias });
+                    if (!quiet) Console.WriteLine($"dtssh: updated  {alias,-24} now uses tunnel {id} (same host key){Notes(r)}");
+                    break;
+                case SetUpResult.Upgraded:
+                    usable.Add(r with { Alias = alias });
+                    if (!quiet) Console.WriteLine($"dtssh: updated  {alias,-24} from an older dtssh: now uses tunnel {id} and this client's own key (same host key){Notes(r)}");
+                    break;
+                case SetUpResult.KeyChanged:
+                    problems++;
+                    Console.Error.WriteLine(
+                        $"dtssh: NOT changed {alias}: tunnel {id} publishes host key {hostKey}, not the key pinned for it.\n" +
+                        "       If that host's key really changed, check its fingerprint on the host (dtssh host-key), then run:\n" +
+                        $"           dtssh pair {id} --host-key <fingerprint shown on the host>{AliasOption(r, alias)} --replace");
+                    break;
+                case SetUpResult.Unverified:
+                    problems++;
+                    Console.Error.WriteLine(
+                        $"dtssh: NOT changed {alias}: it has no pinned host key to compare with.\n" +
+                        "       Check the host's fingerprint on the host (dtssh host-key), then run:\n" +
+                        $"           dtssh pair {id} --host-key <fingerprint shown on the host>{AliasOption(r, alias)} --replace");
+                    break;
+                case SetUpResult.NotDtsshAlias:
+                    problems++;
+                    Console.Error.WriteLine(
+                        $"dtssh: skipped {alias} (tunnel {id}): discover sets up only aliases that start with dt- and\n" +
+                        "       have no dots, so a published name can't take over another SSH destination. To use this\n" +
+                        "       host, check its fingerprint on the host (dtssh host-key), then run:\n" +
+                        $"           dtssh pair {id} --host-key <fingerprint shown on the host> --alias dt-<name>");
+                    break;
+            }
+            if (quiet && outcome.Result is SetUpResult.Paired or SetUpResult.Ready or SetUpResult.Moved or SetUpResult.Upgraded)
+                Console.WriteLine(alias);
+        }
+
+        // Publish after pairing: if the account can't take the request, the pairings still help
+        // with hosts that already approved this key.
+        EnrollmentCommands.PublishedRequest? request = null;
+        try
+        {
+            request = await EnrollmentCommands.PublishRequestAsync(name, clientKey, forceNew: false, skipUnchanged: true, ct)
+                .ConfigureAwait(false);
+        }
+        catch (DtsshException e)
+        {
+            problems++;
+            Console.Error.WriteLine($"dtssh: couldn't publish this client's request, so hosts can't approve it yet: {e.Message}");
+        }
+        if (quiet) return problems == 0 ? 0 : 1;
+
+        Console.WriteLine();
+        if (request?.Replaced is not null)
+            Console.WriteLine($"dtssh: saved request {request.Replaced} is no longer on your devtunnel account (it expired or was deleted).");
+        if (request is not null && request.Changed)
+            Console.WriteLine(request.Created
+                ? $"dtssh: published request {request.Id} for this client's public key."
+                : $"dtssh: updated request {request.Id} for this client's public key.");
+        Console.WriteLine($"Client fingerprint: {clientKey.Fingerprint}");
+        if (request is not null)
+        {
+            Console.WriteLine("Hosts in automatic mode (the default) let this client log in within about a minute.");
+            Console.WriteLine("On a host started with --approval manual, run:");
+            Console.WriteLine($"    dtssh approve {request.Id} --fingerprint {clientKey.Fingerprint}");
+        }
+        if (pinnedNow)
+            Console.WriteLine("New host keys were pinned as your devtunnel account published them. To check one,\n" +
+                "compare it with `dtssh host-key` on that host.");
+        var hint = usable.FirstOrDefault(r => !r.Unconfirmed && !r.Ambiguous) ?? usable.FirstOrDefault();
+        if (hint is not null) Console.WriteLine($"\nConnect with:  ssh {hint.Alias}");
+        return problems == 0 ? 0 : 1;
+    }
+
+    internal enum SetUpResult { Paired, Ready, Moved, Upgraded, KeyChanged, Unverified, NotDtsshAlias }
+
+    internal sealed record SetUp(SetUpResult Result, string Alias);
+
+    // Sets up one discovered host. A new alias pins the host key the account publishes. An
+    // existing pairing, found by tunnel and then by alias, is only ever re-routed: when the
+    // published key is the pinned key, its tunnel, port and user may follow the host, since
+    // ssh still checks the host against the same pin. A different key is never pinned here;
+    // replacing one needs `dtssh pair --host-key ... --replace` with the fingerprint read on
+    // the host. Don't relax that to "refresh the pin when the alias matches": metadata comes
+    // from anyone who can manage the account, and a silent refresh is what v0.2.2 did.
+    internal static SetUp SetUpHost(Discover.Resolved r)
+    {
+        var host = r.Host;
+        var entries = SshConfigFile.List();
+        var existing =
+            entries.FirstOrDefault(e => e.TunnelId.Equals(host.TunnelId, StringComparison.OrdinalIgnoreCase)) ??
+            entries.FirstOrDefault(e => e.Alias.Equals(r.Alias, StringComparison.OrdinalIgnoreCase));
+        var entry = new SshConfigFile.Entry
+        {
+            Alias = existing?.Alias ?? r.Alias,
+            User = host.Meta.User,
+            Port = host.Meta.Port,
+            TunnelId = host.TunnelId,
+            IdentityFile = KeyStore.ClientIdentityPath,
+            HostPublicKey = host.Meta.HostPub,
+            DtsshBin = Cli.SelfPath(),
+        };
+        entry.Validate();
+        if (existing is null)
+        {
+            if (!IsDtsshAlias(entry.Alias))
+                return new SetUp(SetUpResult.NotDtsshAlias, entry.Alias);
+            entry.Install(replace: false);
+            return new SetUp(SetUpResult.Paired, entry.Alias);
+        }
+
+        var (pinnedKey, pinned) = SshConfigFile.PinnedKey(existing.Alias);
+        if (!pinned)
+            return new SetUp(SetUpResult.Unverified, existing.Alias);
+        if (!SshConfigFile.SameHostKey(pinnedKey, host.Meta.HostPub))
+            return new SetUp(SetUpResult.KeyChanged, existing.Alias);
+        // An alias from before version 2 (upstream's seed-based discover) pinned the same
+        // known_hosts file. With the same key it moves to this client's own key and the new
+        // tunnel; with a different key or no pin it's refused like any other.
+        var legacy = existing.PairingVersion != 2 || !existing.Pinned;
+        if (!legacy && existing.TunnelId == host.TunnelId && existing.Port == host.Meta.Port &&
+            existing.User == host.Meta.User && existing.IdentityFile.Length > 0 &&
+            SshConfigFile.SamePath(existing.IdentityFile, KeyStore.ClientIdentityPath))
+            return new SetUp(SetUpResult.Ready, existing.Alias);
+        entry.Install(replace: true, expectedPin: pinnedKey);
+        return new SetUp(legacy ? SetUpResult.Upgraded : SetUpResult.Moved, existing.Alias);
+    }
+
+    // New aliases come from metadata, which anyone who can manage the account writes, and
+    // dtssh's blocks come first in the SSH config with their own pin file. So an alias like
+    // github.com or an IP address would silently send that destination through someone's
+    // tunnel. Automatic pairing therefore creates only names in dtssh's own namespace: "dt-",
+    // then letters, digits, '-' or '_', no dots (hosts default to dt-<host name>). Don't widen
+    // this to anything SshInput.Alias accepts; other names need an explicit `dtssh pair --alias`.
+    internal static bool IsDtsshAlias(string alias) =>
+        alias.Length > 3 && alias.StartsWith("dt-", StringComparison.OrdinalIgnoreCase) &&
+        alias[3..].All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
+
+    // Reports an alias whose tunnels are all offline, and returns the pairing that already uses
+    // one of them, if any, so the caller can count it as set up. Changes nothing.
+    private static Discover.Resolved? ReportOffline(string alias, List<Discover.Resolved> resolved, bool quiet)
+    {
+        var group = resolved.Where(x => x.Ambiguous && x.Unconfirmed &&
+            x.Host.Meta.Alias.Equals(alias, StringComparison.OrdinalIgnoreCase)).ToList();
+        var entries = SshConfigFile.List();
+        foreach (var candidate in group)
+        {
+            var paired = entries.FirstOrDefault(e =>
+                e.TunnelId.Equals(candidate.Host.TunnelId, StringComparison.OrdinalIgnoreCase));
+            if (paired is null) continue;
+            if (quiet) Console.WriteLine(paired.Alias);
+            else Console.WriteLine($"dtssh: ready    {paired.Alias,-24} (already paired; none of the {group.Count} tunnels for {alias} is online)");
+            return candidate with { Alias = paired.Alias };
+        }
+        if (!quiet)
+            Console.WriteLine(
+                $"dtssh: offline  {alias,-24} none of its {group.Count} tunnels is online ({string.Join(", ", group.Select(g => g.Host.TunnelId))}).\n" +
+                "       If its host just started, run `dtssh discover` again in a moment. Otherwise they're left over\n" +
+                "       from earlier runs of that host, and `devtunnel delete <tunnel-id>` removes the ones you don't need.");
+        return null;
+    }
+
+    // The tunnel of the pairing for this host's plain alias, if that pairing pins this host's key
+    // on a different tunnel and nothing is paired with this tunnel yet.
+    private static string? OtherTunnelWithSameKey(Discover.Resolved r)
+    {
+        var entries = SshConfigFile.List();
+        if (entries.Any(e => e.TunnelId.Equals(r.Host.TunnelId, StringComparison.OrdinalIgnoreCase))) return null;
+        var plain = entries.FirstOrDefault(e => e.Alias.Equals(r.Host.Meta.Alias, StringComparison.OrdinalIgnoreCase));
+        if (plain is null) return null;
+        var (pin, pinned) = SshConfigFile.PinnedKey(plain.Alias);
+        return pinned && SshConfigFile.SameHostKey(pin, r.Host.Meta.HostPub) ? plain.TunnelId : null;
+    }
+
+    private static string Notes(Discover.Resolved r)
+    {
+        var note = "";
+        if (r.Ambiguous) note = "  (alias collided; suffixed with tunnel id)";
+        if (r.Unconfirmed) note += "  (host connection unconfirmed — connecting will fail if stale)";
+        return note;
+    }
+
+    private static string AliasOption(Discover.Resolved r, string alias) =>
+        alias.Equals(r.Host.Meta.Alias, StringComparison.OrdinalIgnoreCase) ? "" : $" --alias {alias}";
+
     private static void Usage() => Console.Error.Write(
 """
-dtssh discover — list dtssh hosts on your devtunnel account
+dtssh discover — set up `ssh <alias>` for the dtssh hosts on your account
 
 USAGE:
-    dtssh discover [-q]
+    dtssh discover [--name NAME] [-q]
+    dtssh discover --list [-q]
 
-    -q        print only the suggested aliases
+Finds the dtssh hosts on your devtunnel account. For each one, it adds an
+alias to your SSH config and pins the host key the host published. It also
+creates this client's key if needed, and publishes its public key as a
+request (see `dtssh request`) so hosts can let it log in. The private key
+never leaves this machine. Hosts in automatic mode (the default) approve the
+request within about a minute; a host started with --approval manual needs
+`dtssh approve`.
 
-Discovery changes nothing: no keys, host-key pins or SSH configuration.
-To use a host, pair with it; see `dtssh pair --help`.
+Run it again at any time: it pairs new hosts, and when a host's tunnel
+changes but its key doesn't, it moves the alias to the new tunnel. An alias
+set up by an older, seed-based dtssh moves to this client's own key the
+same way, if the key pinned for it is the one the host publishes. It never
+changes a pinned key. If a host's key changes, it says so and leaves the
+alias alone until you check the fingerprint on the host and run
+`dtssh pair --replace`.
+
+The first time, this trusts your devtunnel account for each host's key, as
+upstream dtssh does. It sets up only aliases that start with dt- and have no
+dots, so a host can't publish a name such as github.com and take it over;
+pair any other name with `dtssh pair --alias`. To check each host's
+fingerprint yourself instead, use --list and `dtssh pair --host-key`.
+
+OPTIONS:
+    --name NAME   the name hosts see for this client's request (default: this
+                  computer's host name)
+    --list        only list the hosts; change nothing
+    -q            print only the aliases
 
 """);
 }
@@ -84,7 +356,7 @@ internal static class ListCommand
         var entries = SshConfigFile.List();
         if (entries.Count == 0)
         {
-            if (!quiet) Console.WriteLine("dtssh: no managed hosts. List candidates with dtssh discover, then verify and pair explicitly.");
+            if (!quiet) Console.WriteLine("dtssh: no managed hosts. Run `dtssh discover` to set up the hosts on your devtunnel account.");
             return Task.FromResult(0);
         }
         if (quiet)
@@ -231,7 +503,7 @@ internal static class DoctorCommand
                 Console.WriteLine($"  pairing:   {p.Alias} -> {(p.TunnelId.Length > 0 ? p.TunnelId : "(no tunnel)")}");
                 if (p.TunnelId.Length > 0)
                     saved.Add(new SavedTunnel(p.TunnelId, Discover.Label, $"pairing {p.Alias} (tunnel {p.TunnelId})",
-                        $"if the host has a new tunnel, run `dtssh discover`, then `dtssh pair <new-tunnel-id> --host-key <fingerprint shown on the host> --replace`; otherwise `dtssh remove {p.Alias}`"));
+                        $"if the host has a new tunnel, run `dtssh discover`, which moves the alias when the host key is unchanged (if the key changed, check it on the host and run `dtssh pair <new-tunnel-id> --host-key <fingerprint shown on the host> --replace`); otherwise `dtssh remove {p.Alias}`"));
             }
         }
         catch (Exception e) { Console.WriteLine($"  pairings:  could not read {Paths.SshConfigPath()}: {e.Message}"); }

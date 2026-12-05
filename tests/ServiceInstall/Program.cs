@@ -60,22 +60,30 @@ internal static class Program
             ("duplicate-persist", () => Tunnel(["--persist", "--persist", "--tunnel", TunnelId])),
             ("persist-true-last", () => Tunnel(["--persist=false", "--persist=true", "--tunnel", TunnelId])),
             ("persist-false-last", () => Reject(["--persist", "--persist=false"], "services always persist; omit --persist=false")),
-            ("defaults", () => Equal(["--persist", "--port", "2222"], ServiceInstallOptions.Parse([]).HostArgs)),
+            ("defaults", () => Equal(["--persist", "--approval", "auto", "--port", "2222"], ServiceInstallOptions.Parse([]).HostArgs)),
             ("forward-options", () =>
             {
                 var options = ServiceInstallOptions.Parse([
                     "--port=2200", "--user", "A&B", "--alias", "my host",
                     "--tunnel", TunnelId, "--expiration", "24h", "--system-sshd", "--no-wsl-boot"]);
-                Equal(["--persist", "--port", "2200", "--user", "A&B", "--alias", "my host",
+                Equal(["--persist", "--approval", "auto", "--port", "2200", "--user", "A&B", "--alias", "my host",
                     "--tunnel", TunnelId, "--expiration", "24h", "--system-sshd"], options.HostArgs);
                 Ensure(options.NoWslBoot, "no-wsl-boot was not retained");
             }),
             ("install-only-default", () => Ensure(!ServiceInstallOptions.Parse([]).NoWslBoot, "WSL boot default changed")),
-            ("duplicate-port", () => Equal(["--persist", "--port", "2201"],
+            ("approval-manual", () =>
+            {
+                var options = ServiceInstallOptions.Parse(["--approval", "manual"]);
+                Equal(["--persist", "--approval", "manual", "--port", "2222"], options.HostArgs);
+                Ensure(options.Approval == "manual", "approval mode was not retained");
+            }),
+            ("approval-invalid", () => Reject(["--approval", "sometimes"], "--approval must be auto or manual")),
+            ("approval-case", () => Reject(["--approval=Manual"], "--approval must be auto or manual")),
+            ("duplicate-port", () => Equal(["--persist", "--approval", "auto", "--port", "2201"],
                 ServiceInstallOptions.Parse(["--port", "2200", "--port", "2201"]).HostArgs)),
-            ("negative-integer", () => Equal(["--persist", "--port", "-1"],
+            ("negative-integer", () => Equal(["--persist", "--approval", "auto", "--port", "-1"],
                 ServiceInstallOptions.Parse(["--port", "-1"]).HostArgs)),
-            ("dash-prefixed-value", () => Equal(["--persist", "--port", "2222", "--alias", "-host"],
+            ("dash-prefixed-value", () => Equal(["--persist", "--approval", "auto", "--port", "2222", "--alias", "-host"],
                 ServiceInstallOptions.Parse(["--alias", "-host"]).HostArgs)),
             ("unknown-before-tunnel", () => Reject(["--typo", "--tunnel", TunnelId], "unknown option \"--typo\"")),
             ("unknown-inline", () => Reject(["--typo=value"], "unknown option \"--typo=value\"")),
@@ -158,7 +166,7 @@ internal static class Program
                 Ensure(options.NoWslBoot == expected, "no-wsl-boot boolean changed");
             }));
         }
-        foreach (var name in new[] { "port", "user", "alias", "tunnel", "expiration" })
+        foreach (var name in new[] { "approval", "port", "user", "alias", "tunnel", "expiration" })
         {
             tests.Add(($"missing-{name}", () => Reject(["--" + name], $"--{name} requires a value")));
             tests.Add(($"empty-{name}", () => Reject(["--" + name + "="], $"--{name} requires a value")));
@@ -179,7 +187,7 @@ internal static class Program
     private static void Tunnel(string[] args)
     {
         var hostArgs = ServiceInstallOptions.Parse(args).HostArgs;
-        Equal(["--persist", "--port", "2222", "--tunnel", TunnelId], hostArgs);
+        Equal(["--persist", "--approval", "auto", "--port", "2222", "--tunnel", TunnelId], hostArgs);
     }
 
     private static void Reject(string[] args, string message)
