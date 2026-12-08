@@ -102,6 +102,10 @@ tunnel is the only ingress, and the host key is pinned (no trust-on-first-use),
 so the relay can't MITM the connection. If a host stops publishing its key, the
 existing pin is kept; `dtssh discover --accept-new` opts into trust-on-first-use.
 
+`--system-sshd` adds the client key to `~/.ssh/authorized_keys`, tagged
+`dtssh-managed:<alias>`, and removes that line when the host stops or fails, on
+`dtssh service stop`/`uninstall`, or on the next start after a crash.
+
 ## Building from source
 
 Requires the [.NET 10 SDK](https://dotnet.microsoft.com/download); `dtssh` is a

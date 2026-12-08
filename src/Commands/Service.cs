@@ -1,6 +1,7 @@
 using Dtssh.Auth;
 using Dtssh.Infra;
 using Dtssh.Service;
+using Dtssh.Ssh;
 
 namespace Dtssh.Commands;
 
@@ -11,6 +12,11 @@ namespace Dtssh.Commands;
 // restarts). Ported from the Go internal/commands Service.
 internal static class ServiceCommand
 {
+    // Lets offline checks stand in for the platform's service manager.
+    internal static Func<IServiceManager> NewManager { get; set; } = ServiceManager.New;
+
+    private static readonly TimeSpan StopWait = TimeSpan.FromSeconds(5);
+
     public static async Task<int> RunAsync(string[] args)
     {
         if (args.Length == 0) { PrintUsage(); Console.Error.WriteLine("service: missing subcommand"); return 2; }
@@ -19,12 +25,14 @@ internal static class ServiceCommand
 
         if (sub == "install") return await InstallAsync(rest).ConfigureAwait(false);
 
-        var m = ServiceManager.New();
+        var m = NewManager();
         switch (sub)
         {
             case "uninstall" or "remove":
                 m.Uninstall();
                 Console.Error.WriteLine("dtssh: service uninstalled.");
+                // A --system-sshd service's key goes with it, even if it didn't stop cleanly.
+                SystemAuthorizedKeys.TryRemoveStale(includeService: true, wait: StopWait);
                 if (Wsl.Wsl.IsWsl())
                 {
                     try { Wsl.Wsl.UninstallBoot(); Console.Error.WriteLine("dtssh: removed the Windows Startup launcher that booted this WSL distro."); }
@@ -32,7 +40,11 @@ internal static class ServiceCommand
                 }
                 return 0;
             case "start": m.Start(); return 0;
-            case "stop": m.Stop(); return 0;
+            case "stop":
+                m.Stop();
+                // Task Scheduler ends the host without a chance to clean up after itself.
+                SystemAuthorizedKeys.TryRemoveStale(wait: StopWait);
+                return 0;
             case "restart": try { m.Stop(); } catch { } m.Start(); return 0;
             case "status": m.Status(); return 0;
             case "logs": m.Logs(); return 0;
@@ -50,7 +62,7 @@ internal static class ServiceCommand
         Paths.EnsureAll();
         _ = await DevtunnelCli.EnsureBinaryAsync(ct).ConfigureAwait(false);
 
-        var m = ServiceManager.New();
+        var m = NewManager();
         var cfg = new ServiceConfig(Cli.SelfPath(), options.HostArgs, ServiceManager.DefaultEnv());
         m.Install(cfg);
         Console.Error.WriteLine($"dtssh: service installed and started ({m.UnitPath()}).");

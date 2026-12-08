@@ -53,30 +53,31 @@ internal static class HostCommand
 
         // 2. Prepare authentication + sshd.
         Process? sshdProc = null;
+        SystemAuthorizedKeys.Grant? grant = null;
         var hostPub = "";
-        if (systemSshd)
-        {
-            AuthorizeSystem(clientPub);
-            Console.Error.WriteLine($"dtssh: authorized ephemeral key in {HomeSshDir()}/authorized_keys (system sshd)");
-        }
-        else
-        {
-            var cfg = await Sshd.PrepareAsync(port, clientPub, ct).ConfigureAwait(false);
-            await cfg.ValidateAsync(ct).ConfigureAwait(false);
-            var hk = await KeyStore.EnsureHostKeyAsync(ct: ct).ConfigureAwait(false);
-            hostPub = hk.ReadPublicKey();
-            var (file, sargs) = cfg.Command();
-            sshdProc = Proc.Spawn(file, sargs, "[sshd] ", cfg.Environment);
-            Console.Error.WriteLine($"dtssh: dedicated sshd listening on 127.0.0.1:{port}");
-            if (!await Cli.WaitPortAsync(port, TimeSpan.FromSeconds(5), ct).ConfigureAwait(false))
-            {
-                TryKill(sshdProc);
-                throw new DtsshException($"dedicated sshd did not open 127.0.0.1:{port}");
-            }
-        }
-
         try
         {
+            if (systemSshd)
+            {
+                // Taken back out of authorized_keys when the host stops or fails to start.
+                grant = SystemAuthorizedKeys.Authorize(al, clientPub, persist);
+                Console.Error.WriteLine($"dtssh: authorized ephemeral key in {SystemAuthorizedKeys.FilePath()} (system sshd)");
+            }
+            else
+            {
+                // Clean up after a --system-sshd host that didn't stop cleanly.
+                SystemAuthorizedKeys.TryRemoveStale();
+                var cfg = await Sshd.PrepareAsync(port, clientPub, ct).ConfigureAwait(false);
+                await cfg.ValidateAsync(ct).ConfigureAwait(false);
+                var hk = await KeyStore.EnsureHostKeyAsync(ct: ct).ConfigureAwait(false);
+                hostPub = hk.ReadPublicKey();
+                var (file, sargs) = cfg.Command();
+                sshdProc = Proc.Spawn(file, sargs, "[sshd] ", cfg.Environment);
+                Console.Error.WriteLine($"dtssh: dedicated sshd listening on 127.0.0.1:{port}");
+                if (!await Cli.WaitPortAsync(port, TimeSpan.FromSeconds(5), ct).ConfigureAwait(false))
+                    throw new DtsshException($"dedicated sshd did not open 127.0.0.1:{port}");
+            }
+
             return await HostLoopAsync(
                 al, uname, hostName, port, expiration, persist, tunnelFlag,
                 hostPub, ident, ct).ConfigureAwait(false);
@@ -84,6 +85,7 @@ internal static class HostCommand
         finally
         {
             TryKill(sshdProc);
+            grant?.Dispose();
         }
     }
 
@@ -218,24 +220,6 @@ internal static class HostCommand
             File.WriteAllText(PersistTunnelPath(alias), tunnelId + "\n");
         }
         catch (Exception e) { Console.Error.WriteLine($"dtssh: warning: could not persist tunnel id: {e.Message}"); }
-    }
-
-    private static string HomeSshDir()
-    {
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        return Path.Combine(home, ".ssh");
-    }
-
-    private static void AuthorizeSystem(string pub)
-    {
-        var sshDir = HomeSshDir();
-        Directory.CreateDirectory(sshDir);
-        var ak = Path.Combine(sshDir, "authorized_keys");
-        var existing = File.Exists(ak) ? File.ReadAllText(ak) : "";
-        if (existing.Contains(pub.Trim())) return;
-        File.AppendAllText(ak, pub.Trim() + "\n");
-        if (!OperatingSystem.IsWindows())
-            try { File.SetUnixFileMode(ak, UnixFileMode.UserRead | UnixFileMode.UserWrite); } catch { }
     }
 
     private static void TryKill(Process? p)
