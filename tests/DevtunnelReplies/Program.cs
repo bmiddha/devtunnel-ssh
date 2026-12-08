@@ -233,6 +233,95 @@ internal static class Program
             ("create-without-json", async () => Quiet(await WithReply(replyPath, Banner, () =>
                 Throws(() => DevtunnelCli.CreateAsync(2222, null, ["dtssh"], "test host"),
                     "could not parse created tunnel id")))),
+
+            // Never from a shared temp dir.
+            ("no-shared-temp-candidate", () =>
+            {
+                // The harness keeps DTSSH_HOME (dtssh's private install dir) under temp.
+                var temp = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar);
+                foreach (var c in DevtunnelCli.DefaultLocations().Where(c => c != DevtunnelCli.ManagedPath()))
+                {
+                    var full = Path.GetFullPath(c);
+                    Ensure(!full.StartsWith(temp + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+                        && !c.StartsWith("/tmp/", StringComparison.Ordinal), $"candidate {c} is in a temp dir");
+                }
+                return Task.CompletedTask;
+            }),
+            ("shared-temp-binary-not-run", async () =>
+            {
+                if (OperatingSystem.IsWindows() || File.Exists("/tmp/devtunnel") || File.Exists("/usr/local/bin/devtunnel"))
+                {
+                    Console.WriteLine("  (skipped: needs a Unix host without /tmp/devtunnel or /usr/local/bin/devtunnel)");
+                    return;
+                }
+                var dir = TempDir();
+                var marker = Path.Combine(dir, "ran");
+                try
+                {
+                    File.WriteAllText("/tmp/devtunnel", $"#!/bin/sh\necho ran > '{marker}'\n");
+                    Chmod("/tmp/devtunnel", 0b111_101_101);
+                    await WithoutDevtunnel(dir, "", async () =>
+                        await Throws(() => DevtunnelCli.ShowAsync(TunnelId), "devtunnel CLI not found"));
+                    Ensure(!File.Exists(marker), "the planted /tmp/devtunnel ran");
+                }
+                finally
+                {
+                    File.Delete("/tmp/devtunnel");
+                    Directory.Delete(dir, recursive: true);
+                }
+            }),
+            ("world-writable-fallback-skipped", async () =>
+            {
+                if (OperatingSystem.IsWindows())
+                {
+                    Console.WriteLine("  (skipped: Unix file modes)");
+                    return;
+                }
+                var dir = TempDir();
+                var marker = Path.Combine(dir, "ran");
+                try
+                {
+                    await WithoutDevtunnel(dir, "", () =>
+                    {
+                        var managed = DevtunnelCli.ManagedPath();
+                        Directory.CreateDirectory(Path.GetDirectoryName(managed)!);
+                        File.WriteAllText(managed, $"#!/bin/sh\necho ran > '{marker}'\n");
+                        Chmod(managed, 0b111_101_101);
+                        Chmod(Path.GetDirectoryName(managed)!, 0b111_111_111);
+                        Ensure(Resolve() != managed, "resolved a binary in a world-writable dir");
+                        Chmod(Path.GetDirectoryName(managed)!, 0b111_000_000);
+                        Chmod(managed, 0b111_101_111);
+                        Ensure(Resolve() != managed, "resolved a world-writable binary");
+                        Chmod(managed, 0b111_101_101);
+                        Ensure(Resolve() == managed, "did not resolve dtssh's own install");
+                        return Task.CompletedTask;
+                    });
+                    Ensure(!File.Exists(marker), "a fallback binary ran");
+                }
+                finally { Directory.Delete(dir, recursive: true); }
+            }),
+            ("relative-path-entry-skipped", async () =>
+            {
+                var dir = TempDir();
+                var previous = Environment.CurrentDirectory;
+                try
+                {
+                    File.WriteAllText(Path.Combine(dir, OperatingSystem.IsWindows() ? "devtunnel.exe" : "devtunnel"), "");
+                    Environment.CurrentDirectory = dir;
+                    await WithoutDevtunnel(dir, ".", () =>
+                    {
+                        var got = Resolve();
+                        Ensure(got is null || (Path.IsPathFullyQualified(got) && !got.StartsWith(dir, StringComparison.Ordinal)),
+                            $"resolved {got} from a relative PATH entry");
+                        return Task.CompletedTask;
+                    });
+                }
+                finally
+                {
+                    Environment.CurrentDirectory = previous;
+                    Directory.Delete(dir, recursive: true);
+                }
+            }),
         };
 
         var failures = 0;
@@ -271,6 +360,43 @@ internal static class Program
     }
 
     private static string Lines(params string[] lines) => string.Join("\r\n", lines) + "\r\n";
+
+    private static string TempDir()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "dtssh-resolve-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    // Leaves only dtssh's own fallbacks able to resolve devtunnel.
+    private static async Task WithoutDevtunnel(string home, string path, Func<Task> action)
+    {
+        string[] names = ["DTSSH_DEVTUNNEL", "PATH", "HOME", "DTSSH_HOME"];
+        var saved = names.ToDictionary(n => n, Environment.GetEnvironmentVariable);
+        Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", null);
+        Environment.SetEnvironmentVariable("PATH", path);
+        Environment.SetEnvironmentVariable("HOME", home);
+        Environment.SetEnvironmentVariable("DTSSH_HOME", home);
+        DevtunnelCli.ResetCache();
+        try { await action(); }
+        finally
+        {
+            foreach (var (n, v) in saved) Environment.SetEnvironmentVariable(n, v);
+            DevtunnelCli.ResetCache();
+        }
+    }
+
+    private static string? Resolve()
+    {
+        DevtunnelCli.ResetCache();
+        try { return DevtunnelCli.Binary(); }
+        catch (DtsshException) { return null; }
+    }
+
+    private static void Chmod(string path, int mode)
+    {
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(path, (UnixFileMode)mode);
+    }
 
     private static async Task Throws(Func<Task> action, string messageStart)
     {

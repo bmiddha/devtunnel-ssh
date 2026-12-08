@@ -26,12 +26,14 @@ internal static class DevtunnelCli
         if (onPath is not null) return cached = onPath;
 
         foreach (var c in DefaultLocations())
-            if (File.Exists(c)) return cached = c;
+            if (File.Exists(c) && TrustedFallback(c)) return cached = c;
 
         throw new DtsshException(
             "devtunnel CLI not found; run `dtssh login` (auto-downloads it), " +
             "install from https://aka.ms/devtunnels/download, or set DTSSH_DEVTUNNEL");
     }
+
+    internal static void ResetCache() => cached = null;
 
     public static string ManagedPath()
     {
@@ -136,13 +138,31 @@ internal static class DevtunnelCli
         src.CopyTo(outFile);
     }
 
-    private static IEnumerable<string> DefaultLocations()
+    // Fallbacks when devtunnel isn't on PATH. Never a shared temp dir: any local user
+    // could plant a binary there.
+    internal static IEnumerable<string> DefaultLocations()
     {
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         yield return ManagedPath();
-        yield return Path.Combine(home, "bin", "devtunnel");
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) yield break;
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrEmpty(home)) yield return Path.Combine(home, "bin", "devtunnel");
         yield return "/usr/local/bin/devtunnel";
-        yield return "/tmp/devtunnel";
+    }
+
+    // On Unix, neither the file nor its directory may be world-writable.
+    internal static bool TrustedFallback(string path)
+    {
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) return true;
+        try
+        {
+            if ((File.GetUnixFileMode(path) & UnixFileMode.OtherWrite) != 0) return false;
+            var dir = Path.GetDirectoryName(Path.GetFullPath(path));
+            return dir is null || (File.GetUnixFileMode(dir) & UnixFileMode.OtherWrite) == 0;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     private static string? Which(string exe)
@@ -153,7 +173,8 @@ internal static class DevtunnelCli
         var names = isWin ? new[] { exe + ".exe", exe + ".cmd", exe } : new[] { exe };
         foreach (var dir in path.Split(Path.PathSeparator))
         {
-            if (string.IsNullOrEmpty(dir)) continue;
+            // Relative entries resolve against the current directory.
+            if (string.IsNullOrEmpty(dir) || !Path.IsPathFullyQualified(dir)) continue;
             foreach (var n in names)
             {
                 var full = Path.Combine(dir, n);
