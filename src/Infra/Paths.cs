@@ -31,8 +31,12 @@ internal static class Paths
         return Path.Combine(Home(), fallbackRel, "dtssh");
     }
 
-    private static string Home()
+    // For offline checks (UserProfile ignores HOME/USERPROFILE on Windows).
+    internal static string? HomeOverride { get; set; }
+
+    internal static string Home()
     {
+        if (!string.IsNullOrEmpty(HomeOverride)) return HomeOverride;
         var h = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         return string.IsNullOrEmpty(h) ? "." : h;
     }

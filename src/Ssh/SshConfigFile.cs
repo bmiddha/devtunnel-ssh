@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.RegularExpressions;
+using Dtssh.Auth;
 using Dtssh.Infra;
 
 namespace Dtssh.Ssh;
@@ -20,20 +21,22 @@ internal static partial class SshConfigFile
         public string HostPublicKey { get; init; } = "";
         public string DtsshBin { get; init; } = "";
 
+        // Throws, before anything is written, on a value that isn't one safe ssh_config word.
         public string Block()
         {
-            var proxy = $"{DtsshBin} proxy {TunnelId} --port {Port}";
+            var hostKey = Validate();
+            var proxy = $"{SshSyntax.ProxyProgram(DtsshBin)} proxy {TunnelId} --port {Port}";
 
             var b = new StringBuilder();
             b.Append(MarkerStart(Alias)).Append('\n');
             b.Append($"Host {Alias}\n");
             b.Append($"    User {User}\n");
-            b.Append($"    IdentityFile {IdentityFile}\n");
+            b.Append($"    IdentityFile {SshSyntax.ConfigPath(IdentityFile)}\n");
             b.Append("    IdentitiesOnly yes\n");
             b.Append($"    ProxyCommand {proxy}\n");
-            if (!string.IsNullOrEmpty(HostPublicKey))
+            if (hostKey.Length > 0)
             {
-                b.Append($"    UserKnownHostsFile {KnownHostsPath()}\n");
+                b.Append($"    UserKnownHostsFile {SshSyntax.ConfigPath(KnownHostsPath())}\n");
                 b.Append("    StrictHostKeyChecking yes\n");
             }
             else
@@ -48,13 +51,32 @@ internal static partial class SshConfigFile
         // Writes the known_hosts pin and inserts/updates the ssh_config block.
         public string Install()
         {
-            if (!string.IsNullOrEmpty(HostPublicKey)) PinHostKey(Alias, HostPublicKey);
+            var block = Block();
+            var hostKey = Validate();
+            if (hostKey.Length > 0) PinHostKey(Alias, hostKey);
             var cfgPath = Paths.SshConfigPath();
             Directory.CreateDirectory(Path.GetDirectoryName(cfgPath)!);
             var existing = File.Exists(cfgPath) ? File.ReadAllText(cfgPath) : "";
-            var updated = UpsertBlock(existing, Alias, Block());
+            var updated = UpsertBlock(existing, Alias, block);
             File.WriteAllText(cfgPath, updated);
             return cfgPath;
+        }
+
+        // Checks every field and returns the host key as "type base64" ("" when unpinned).
+        private string Validate()
+        {
+            if (!SshSyntax.IsAlias(Alias))
+                throw new DtsshException($"invalid host alias \"{SshSyntax.Printable(Alias)}\"");
+            if (!SshSyntax.IsUser(User))
+                throw new DtsshException($"invalid user name \"{SshSyntax.Printable(User)}\" for \"{Alias}\"");
+            if (!SshSyntax.IsTunnelId(TunnelId))
+                throw new DtsshException($"invalid tunnel id \"{SshSyntax.Printable(TunnelId)}\" for \"{Alias}\"");
+            if (!SshSyntax.IsPort(Port))
+                throw new DtsshException($"invalid port {Port} for \"{Alias}\"");
+            var hostKey = "";
+            if (!string.IsNullOrEmpty(HostPublicKey) && !SshSyntax.TryCanonicalHostKey(HostPublicKey, out hostKey))
+                throw new DtsshException($"invalid host key for \"{Alias}\"");
+            return hostKey;
         }
     }
 
@@ -161,10 +183,10 @@ internal static partial class SshConfigFile
         return ("", false);
     }
 
-    // Refreshes the pinned host key for alias to pub, returning whether it changed.
+    // Returns whether the pin changed. An invalid pub or alias leaves it untouched.
     public static bool UpdatePin(string alias, string pub)
     {
-        pub = pub.Trim();
+        if (!SshSyntax.IsAlias(alias) || !SshSyntax.TryCanonicalHostKey(pub, out pub)) return false;
         var (cur, ok) = PinnedKey(alias);
         if (ok && SameHostKey(cur, pub)) return false;
         PinHostKey(alias, pub);

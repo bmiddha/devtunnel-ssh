@@ -34,6 +34,13 @@ internal static class HostCommand
             var suffix = Wsl.Wsl.AliasSuffix();
             if (!string.IsNullOrEmpty(suffix)) al += "-" + suffix;
         }
+        // Clients reject an alias or user that isn't a single plain word.
+        if (!SshSyntax.IsAlias(al))
+            throw new DtsshException(
+                $"invalid --alias \"{SshSyntax.Printable(al)}\": use up to {SshSyntax.MaxAlias} letters, digits, '.', '_' or '-', starting with a letter or digit");
+        if (!SshSyntax.IsUser(uname))
+            throw new DtsshException(
+                $"login user \"{SshSyntax.Printable(uname)}\" isn't a plain account name: pass --user");
 
         Log.Debugf("host: user={0} alias={1} port={2} systemSSHD={3} reuseTunnel={4}",
             uname, al, port, systemSshd, tunnelFlag);

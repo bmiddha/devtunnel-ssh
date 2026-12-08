@@ -95,21 +95,25 @@ internal static class DiscoverCommand
     }
 
     // Installs the ssh_config alias, private key and host-key pin for a discovered
-    // host, reconstructing the SSH key from the metadata seed.
+    // host, reconstructing the SSH key from the metadata seed. Validates everything
+    // before writing anything.
     private static void Materialize(string alias, Discover.Host h)
     {
+        if (!SshSyntax.IsAlias(alias))
+            throw new DtsshException($"invalid host alias \"{SshSyntax.Printable(alias)}\"");
         var ident = h.Meta.Identity();
-        var keyPath = KeyStore.WritePrivateKey(alias + ".key", ident.PrivatePem);
         var entry = new SshConfigFile.Entry
         {
             Alias = alias,
             User = h.Meta.User,
             Port = h.Meta.Port,
             TunnelId = h.TunnelId,
-            IdentityFile = keyPath,
+            IdentityFile = Path.Combine(Paths.ClientDir(), alias + ".key"),
             HostPublicKey = h.Meta.HostPub,
             DtsshBin = Cli.SelfPath(),
         };
+        _ = entry.Block();
+        KeyStore.WritePrivateKey(alias + ".key", ident.PrivatePem);
         entry.Install();
     }
 

@@ -3,6 +3,7 @@ using Dtssh.Auth;
 using Dtssh.Infra;
 using Dtssh.Json;
 using Dtssh.Keys;
+using Dtssh.Ssh;
 
 namespace Dtssh.Discovery;
 
@@ -38,17 +39,41 @@ internal static class Discover
             return s;
         }
 
-        public static bool TryDecode(string? desc, out Meta meta)
+        public static bool TryDecode(string? desc, out Meta meta) => TryDecode(desc, out meta, out _);
+
+        // Validates the whole record. error is null when desc isn't dtssh metadata.
+        public static bool TryDecode(string? desc, out Meta meta, out string? error)
         {
             meta = default!;
+            error = null;
             desc = desc?.Trim() ?? "";
             if (!desc.StartsWith('{')) return false;
             PairingMeta? m;
             try { m = JsonSerializer.Deserialize(desc, AppJsonContext.Default.PairingMeta); }
-            catch (JsonException) { return false; }
+            catch (JsonException) { error = "malformed pairing metadata"; return false; }
             if (m is null || m.V == 0 || string.IsNullOrEmpty(m.Alias)) return false;
-            meta = new Meta(m.Alias!, m.Port, m.User ?? "", m.HostPub ?? "", m.Seed ?? "", m.CreatedBy ?? "");
+
+            var hostKey = "";
+            error = m.V != 1 ? $"unsupported pairing metadata version {m.V} (a newer dtssh may be needed)"
+                : !SshSyntax.IsAlias(m.Alias) ? $"invalid alias \"{SshSyntax.Printable(m.Alias)}\""
+                : !SshSyntax.IsUser(m.User) ? $"invalid user name \"{SshSyntax.Printable(m.User)}\""
+                : !SshSyntax.IsPort(m.Port) ? $"invalid port {m.Port}"
+                : !string.IsNullOrEmpty(m.HostPub) && !SshSyntax.TryCanonicalHostKey(m.HostPub, out hostKey)
+                    ? "invalid host key (want exactly one OpenSSH public key)"
+                : !IsSeed(m.Seed) ? "invalid client key seed"
+                : (m.CreatedBy ?? "").Any(char.IsControl) ? "invalid host name"
+                : null;
+            if (error is not null) return false;
+
+            meta = new Meta(m.Alias, m.Port, m.User!, hostKey, m.Seed!.Trim(), m.CreatedBy ?? "");
             return true;
+        }
+
+        private static bool IsSeed(string? s)
+        {
+            if (string.IsNullOrWhiteSpace(s)) return false;
+            try { return Ed25519Identity.DecodeSeedB64(s).Length == Ed25519Identity.SeedSize; }
+            catch (FormatException) { return false; }
         }
 
         // Reconstructs the client SSH identity from the embedded seed.
@@ -86,12 +111,19 @@ internal static class Discover
         var hosts = new List<Host>();
         foreach (var t in tuns)
         {
-            if (!Meta.TryDecode(t.Description, out var m))
+            var id = DevtunnelCli.FullId(t);
+            if (!Meta.TryDecode(t.Description, out var m, out var error))
             {
-                Log.Debugf("discover: skipping tunnel {0} (no dtssh metadata)", t.TunnelId);
+                if (error is null) Log.Debugf("discover: skipping tunnel {0} (no dtssh metadata)", t.TunnelId);
+                else Log.Info($"ignoring tunnel {SshSyntax.Printable(id)}: {error}");
                 continue;
             }
-            hosts.Add(new Host(DevtunnelCli.FullId(t), m, t.HostConnections));
+            if (!SshSyntax.IsTunnelId(id))
+            {
+                Log.Info($"ignoring tunnel {SshSyntax.Printable(id)}: invalid tunnel id");
+                continue;
+            }
+            hosts.Add(new Host(id, m, t.HostConnections));
         }
         Log.Debugf("discover: found {0} dtssh host(s)", hosts.Count);
         return hosts;
@@ -104,7 +136,9 @@ internal static class Discover
     {
         var t = await DevtunnelCli.ShowAsync(tunnelId, ct).ConfigureAwait(false);
         if (t is null) return (default!, false);
-        return Meta.TryDecode(t.Description, out var m) ? (m, true) : (default!, false);
+        if (Meta.TryDecode(t.Description, out var m, out var error)) return (m, true);
+        if (error is not null) Log.Debugf("discover: tunnel {0} metadata rejected: {1}", SshSyntax.Printable(tunnelId), error);
+        return (default!, false);
     }
 
     // Deduplicates discovered hosts by alias so one alias maps to one tunnel.
