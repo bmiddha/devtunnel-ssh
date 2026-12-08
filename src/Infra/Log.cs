@@ -13,8 +13,21 @@ internal static class Log
     });
 
     private static readonly object gate = new();
+    private static bool? forced;
 
-    public static bool Enabled => enabled.Value;
+    public static bool Enabled => forced ?? enabled.Value;
+
+    // Lets offline checks turn debug output on or off (null restores DTSSH_DEBUG).
+    internal static void ForceEnabled(bool? on) => forced = on;
+
+    // Redacts secrets quoted in another component's error.
+    public static string Scrub(string text, params string?[] secrets)
+    {
+        foreach (var s in secrets)
+            if (!string.IsNullOrEmpty(s) && s.Length >= 8)
+                text = text.Replace(s, "[redacted]", StringComparison.Ordinal);
+        return text;
+    }
 
     public static void Debug(string message)
     {

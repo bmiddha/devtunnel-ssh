@@ -66,7 +66,7 @@ internal static class Svc
         var r = Proc.RunAsync(name, args).GetAwaiter().GetResult();
         if (r.Stdout.Length > 0) Console.Error.Write(r.Stdout);
         if (r.Stderr.Length > 0) Console.Error.Write(r.Stderr);
-        if (!r.Ok) throw new DtsshException($"{name} {string.Join(' ', args)}: exit {r.ExitCode}");
+        if (!r.Ok) throw new DtsshException($"{name} {Proc.DescribeArgs(args)}: exit {r.ExitCode}");
     }
 
     // Runs a best-effort command, returning success and discarding output.

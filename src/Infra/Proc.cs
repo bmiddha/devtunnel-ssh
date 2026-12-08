@@ -28,7 +28,7 @@ internal static class Proc
         };
         foreach (var a in args) psi.ArgumentList.Add(a);
 
-        Log.Debugf("exec: {0} {1}", file, string.Join(' ', args));
+        Log.Debugf("exec: {0} {1}", file, DescribeArgs(args));
         using var p = new Process { StartInfo = psi };
         var sb = new StringBuilder();
         var eb = new StringBuilder();
@@ -88,6 +88,35 @@ internal static class Proc
         }
     }
 
+    // Options whose values are secrets.
+    private static readonly HashSet<string> SecretOptions = new(StringComparer.Ordinal)
+    {
+        "--description", "-d", "--access-token", "--token", "--password",
+    };
+
+    // Joins args for logs and errors, redacting secret option values and inline JSON.
+    // Defense in depth: dtssh keeps secrets off command lines.
+    public static string DescribeArgs(IReadOnlyList<string> args)
+    {
+        var parts = new string[args.Count];
+        for (var i = 0; i < args.Count; i++)
+        {
+            var a = args[i];
+            var eq = a.IndexOf('=');
+            if (i > 0 && SecretOptions.Contains(args[i - 1]))
+                parts[i] = Redacted;
+            else if (eq > 0 && a.StartsWith("--", StringComparison.Ordinal) && SecretOptions.Contains(a[..eq]))
+                parts[i] = a[..(eq + 1)] + Redacted;
+            else if (a.TrimStart().StartsWith('{'))
+                parts[i] = Redacted;
+            else
+                parts[i] = a;
+        }
+        return string.Join(' ', parts);
+    }
+
+    private const string Redacted = "[redacted]";
+
     // Spawns a long-running child process, streaming its stderr to our stderr with
     // a prefix (used for the dedicated sshd). The returned Process is owned by the
     // caller, which must kill it on shutdown.
@@ -108,7 +137,7 @@ internal static class Proc
             foreach (var (key, value) in environment)
                 psi.Environment[key] = value;
 
-        Log.Debugf("spawn: {0} {1}", file, string.Join(' ', args));
+        Log.Debugf("spawn: {0} {1}", file, DescribeArgs(args));
         var p = new Process { StartInfo = psi };
         p.ErrorDataReceived += (_, e) =>
         {

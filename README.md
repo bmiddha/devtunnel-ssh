@@ -91,7 +91,8 @@ Run `dtssh <command> --help` for options. Set `DTSSH_DEBUG=1` for diagnostics.
 a dev tunnel in-process via the
 [Dev Tunnels SDK](https://github.com/microsoft/dev-tunnels). It publishes pairing
 info (alias, host key, and an ephemeral key seed) in the tunnel's account-private
-description. `dtssh discover` reads that, installs the key, pins the host key, and
+description, set through the management API so the seed never appears on a
+command line or in logs. `dtssh discover` reads that, installs the key, pins the host key, and
 adds an `ssh_config` alias whose `ProxyCommand` (`dtssh proxy`) pipes SSH straight
 into the tunnel.
 

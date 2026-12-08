@@ -163,7 +163,7 @@ internal static class Program
             {
                 var id = "";
                 var errors = await WithReply(replyPath, Banner + ShowReply,
-                    async () => id = await DevtunnelCli.CreateAsync(2222, null, ["dtssh"], "test host"));
+                    async () => id = await DevtunnelCli.CreateAsync(2222, null, ["dtssh"]));
                 Ensure(id == TunnelId, $"created \"{id}\"");
                 Warned(errors, BannerWarning);
             }),
@@ -214,7 +214,7 @@ internal static class Program
             {
                 var id = "";
                 Quiet(await WithReply(replyPath, ShowReply,
-                    async () => id = await DevtunnelCli.CreateAsync(2222, null, ["dtssh"], "test host")));
+                    async () => id = await DevtunnelCli.CreateAsync(2222, null, ["dtssh"])));
                 Ensure(id == TunnelId, $"created \"{id}\"");
             }),
 
@@ -231,7 +231,7 @@ internal static class Program
             ("list-without-json", async () => Quiet(await WithReply(replyPath, Banner, () =>
                 Throws(() => DevtunnelCli.ListByLabelAsync("dtssh"), "parse devtunnel list output: ")))),
             ("create-without-json", async () => Quiet(await WithReply(replyPath, Banner, () =>
-                Throws(() => DevtunnelCli.CreateAsync(2222, null, ["dtssh"], "test host"),
+                Throws(() => DevtunnelCli.CreateAsync(2222, null, ["dtssh"]),
                     "could not parse created tunnel id")))),
 
             // Never from a shared temp dir.

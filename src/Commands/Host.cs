@@ -121,9 +121,11 @@ internal static class HostCommand
         }
         if (string.IsNullOrEmpty(effTunnelId))
         {
+            var metadata = description;
             effTunnelId = await DevtunnelCli.CreateAsync(
-                port, string.IsNullOrEmpty(expiration) ? null : expiration,
-                labels, description, ct).ConfigureAwait(false);
+                port, string.IsNullOrEmpty(expiration) ? null : expiration, labels,
+                metadata is null ? null : (id, c) => Relay.PublishDescriptionAsync(Relay.ManagementClient(), id, metadata, c),
+                ct).ConfigureAwait(false);
             createdFresh = true;
         }
         else if (discover && !persist)

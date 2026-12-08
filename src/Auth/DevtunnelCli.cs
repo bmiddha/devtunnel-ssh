@@ -194,7 +194,7 @@ internal static class DevtunnelCli
         return await Proc.RunInteractiveAsync(bin, args, ct).ConfigureAwait(false);
     }
 
-    // Issues a tunnel access token with the given scope ("host" or "connect").
+    // Issues a tunnel access token with the given scope ("host", "connect" or "manage").
     public static async Task<string> IssueTokenAsync(string tunnelId, string scope, CancellationToken ct = default)
     {
         var r = await Proc.RunAsync(Binary(), new[] { "token", tunnelId, "--scopes", scope, "-j" }, ct)
@@ -270,17 +270,16 @@ internal static class DevtunnelCli
         return (IReadOnlyList<CliTunnel>?)obj?.Tunnels ?? obj?.Value ?? Array.Empty<CliTunnel>();
     }
 
-    // Creates a new tunnel with the given port, labels and description, returning
-    // its full id (name.cluster). Tunnel creation needs a user token, so it goes
-    // through the CLI; hosting then runs in-process on the SDK.
+    // Creates a tunnel and returns its full id (name.cluster). Creation needs a user
+    // token, so it goes through the CLI. configure runs before returning; if it fails,
+    // the tunnel is deleted.
     public static async Task<string> CreateAsync(
         int port, string? expiration, IReadOnlyList<string> labels,
-        string? description, CancellationToken ct = default)
+        Func<string, CancellationToken, Task>? configure = null, CancellationToken ct = default)
     {
         var args = new List<string> { "create", "-j" };
         if (!string.IsNullOrEmpty(expiration)) { args.Add("--expiration"); args.Add(expiration!); }
         foreach (var l in labels) if (!string.IsNullOrEmpty(l)) { args.Add("--labels"); args.Add(l); }
-        if (!string.IsNullOrEmpty(description)) { args.Add("--description"); args.Add(description!); }
 
         var r = await Proc.RunAsync(Binary(), args, ct).ConfigureAwait(false);
         if (!r.Ok) throw new DtsshException($"devtunnel create: {r.StderrTrim}");
@@ -288,6 +287,16 @@ internal static class DevtunnelCli
             ?? throw new DtsshException("could not parse created tunnel id");
         var id = FullId(t);
         await PortCreateAsync(id, port, ct).ConfigureAwait(false);
+        if (configure is not null)
+        {
+            try { await configure(id, ct).ConfigureAwait(false); }
+            catch
+            {
+                try { await DeleteAsync(id, CancellationToken.None).ConfigureAwait(false); }
+                catch (Exception e) { Console.Error.WriteLine($"dtssh: warning: could not delete tunnel {id}: {e.Message}"); }
+                throw;
+            }
+        }
         return id;
     }
 

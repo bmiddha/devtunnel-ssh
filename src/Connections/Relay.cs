@@ -3,8 +3,10 @@ using Microsoft.DevTunnels.Contracts;
 using Microsoft.DevTunnels.Management;
 using System.Diagnostics;
 using System.Net.Http.Headers;
+using System.Text.Json;
 using Dtssh.Auth;
 using Dtssh.Infra;
+using Dtssh.Json;
 
 namespace Dtssh.Connections;
 
@@ -59,6 +61,33 @@ internal static class Relay
         tunnel.AccessTokens ??= new Dictionary<string, string>();
         tunnel.AccessTokens[scope] = accessToken;
         return tunnel;
+    }
+
+    // Sets the tunnel description through the management API. It holds the pairing
+    // seed, so it must never go on a command line.
+    public static async Task PublishDescriptionAsync(
+        TunnelManagementClient mgmt, string tunnelId, string description, CancellationToken ct)
+    {
+        var token = await DevtunnelCli.IssueTokenAsync(tunnelId, TunnelAccessScopes.Manage, ct).ConfigureAwait(false);
+        try
+        {
+            var tunnel = await FetchTunnelAsync(mgmt, tunnelId, token, TunnelAccessScopes.Manage, ct).ConfigureAwait(false);
+            tunnel.Description = description;
+            var options = new TunnelRequestOptions
+            {
+                AccessToken = token,
+                TokenScopes = new[] { TunnelAccessScopes.Manage },
+            };
+            await mgmt.UpdateTunnelAsync(tunnel, options, ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            string? seed = null;
+            try { seed = JsonSerializer.Deserialize(description, AppJsonContext.Default.PairingMeta)?.Seed; }
+            catch (JsonException) { }
+            throw new DtsshException(
+                $"publish discovery metadata to tunnel {tunnelId}: {Log.Scrub(e.Message, description, seed, token)}");
+        }
     }
 
     // Connects an in-process relay host for a tunnel, authorized solely by a
