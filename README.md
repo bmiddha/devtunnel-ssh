@@ -99,7 +99,8 @@ into the tunnel.
 So `ssh <alias>` does normal SSH public-key auth over the tunnel — "no extra
 auth" means dtssh provisions the key for you, not that SSH auth is disabled. The
 tunnel is the only ingress, and the host key is pinned (no trust-on-first-use),
-so the relay can't MITM the connection.
+so the relay can't MITM the connection. If a host stops publishing its key, the
+existing pin is kept; `dtssh discover --accept-new` opts into trust-on-first-use.
 
 ## Building from source
 

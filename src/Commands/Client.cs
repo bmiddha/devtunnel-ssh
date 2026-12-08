@@ -16,11 +16,12 @@ internal static class DiscoverCommand
 {
     public static async Task<int> RunAsync(string[] args)
     {
-        var f = Flags.Parse(args, "q", "prune", "clean");
+        var f = Flags.Parse(args, "q", "prune", "clean", "accept-new");
         if (args.Any(a => a is "-h" or "--help" or "help")) { Usage(); return 0; }
         var quiet = f.Bool("q", false);
         var prune = f.Bool("prune", false);
         var clean = f.Bool("clean", false);
+        var acceptNew = f.Bool("accept-new", false);
         var ct = CancellationToken.None;
 
         Paths.EnsureAll();
@@ -63,7 +64,7 @@ internal static class DiscoverCommand
         var found = new HashSet<string>();
         foreach (var r in resolved)
         {
-            try { Materialize(r.Alias, r.Host); }
+            try { Materialize(r.Alias, r.Host, acceptNew); }
             catch (Exception e) { Console.Error.WriteLine($"dtssh: skip \"{r.Alias}\": {e.Message}"); continue; }
             found.Add(r.Alias);
             var note = "";
@@ -97,7 +98,7 @@ internal static class DiscoverCommand
     // Installs the ssh_config alias, private key and host-key pin for a discovered
     // host, reconstructing the SSH key from the metadata seed. Validates everything
     // before writing anything.
-    private static void Materialize(string alias, Discover.Host h)
+    private static void Materialize(string alias, Discover.Host h, bool acceptNew)
     {
         if (!SshSyntax.IsAlias(alias))
             throw new DtsshException($"invalid host alias \"{SshSyntax.Printable(alias)}\"");
@@ -111,7 +112,7 @@ internal static class DiscoverCommand
             Port = h.Meta.Port,
             TunnelId = h.TunnelId,
             IdentityFile = keyPath,
-            HostPublicKey = h.Meta.HostPub,
+            HostPublicKey = HostKeyFor(alias, h.Meta.HostPub, acceptNew),
             DtsshBin = Cli.SelfPath(),
         };
         _ = entry.Block();
@@ -119,16 +120,34 @@ internal static class DiscoverCommand
         entry.Install();
     }
 
+    // Keeps an existing pin when the host stops publishing its key, unless --accept-new.
+    private static string HostKeyFor(string alias, string published, bool acceptNew)
+    {
+        if (published.Length > 0 || acceptNew) return published;
+        if (!SshConfigFile.List().Any(e => e.Alias == alias && e.Pinned)) return "";
+        var (pin, ok) = SshConfigFile.PinnedKey(alias);
+        if (!ok || !SshSyntax.TryCanonicalHostKey(pin, out pin))
+            throw new DtsshException(
+                "the host no longer publishes a host key and its pin is missing; " +
+                "run `dtssh discover --accept-new` to trust its key on first use");
+        Console.Error.WriteLine(
+            $"dtssh: \"{alias}\" no longer publishes a host key; kept the existing pin " +
+            "(run `dtssh discover --accept-new` to trust its key on first use instead)");
+        return pin;
+    }
+
     private static void Usage() => Console.Error.Write(
 """
 dtssh discover — auto-discover dtssh hosts and wire up `ssh <alias>`
 
 USAGE:
-    dtssh discover [-q] [--prune] [--clean]
+    dtssh discover [-q] [--prune] [--clean] [--accept-new]
 
-    -q        print only the aliases wired up
-    --prune   remove local managed aliases no longer discoverable
-    --clean   delete superseded stale tunnels (offline duplicates of a live host)
+    -q            print only the aliases wired up
+    --prune       remove local managed aliases no longer discoverable
+    --clean       delete superseded stale tunnels (offline duplicates of a live host)
+    --accept-new  let a pinned host that stopped publishing its host key (e.g. one
+                  switched to --system-sshd) fall back to trust-on-first-use
 
 """);
 }

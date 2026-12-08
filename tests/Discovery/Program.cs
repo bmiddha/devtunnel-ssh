@@ -144,6 +144,60 @@ internal static class Checks
                 await DiscoverAsync(Tunnel(AlphaTunnel, Record(hostPub: "")));
                 Same(Read(Paths.SshConfigPath()), UserConfig + ExpectedBlock("alpha", "alice", AlphaTunnel, pinned: false));
                 Same(Read(KnownHosts()), "other.example " + Key2 + "\n");
+                var (_, errors) = await DiscoverAsync(Tunnel(AlphaTunnel, Record(hostPub: "")));
+                Same(Read(Paths.SshConfigPath()), UserConfig + ExpectedBlock("alpha", "alice", AlphaTunnel, pinned: false));
+                Same(errors, "");
+            }),
+            // Only --accept-new drops an existing pin.
+            ("rediscover-without-host-key-keeps-pin", async () =>
+            {
+                await SeedAsync();
+                var before = Snapshot();
+                var (output, errors) = await DiscoverAsync(Tunnel(AlphaTunnel, Record(hostPub: "")));
+                Ensure(output.Contains("wired up alpha", StringComparison.Ordinal), $"output: {output}");
+                Ensure(errors.Contains("\"alpha\" no longer publishes a host key; kept the existing pin", StringComparison.Ordinal),
+                    $"errors: {errors}");
+                Same(Read(Paths.SshConfigPath()), Text(before[Rel(Paths.SshConfigPath())]));
+                Same(Read(KnownHosts()), Text(before[Rel(KnownHosts())]));
+            }),
+            ("accept-new-unpins-explicitly", async () =>
+            {
+                await SeedAsync();
+                var (_, errors) = await DiscoverAsync(["--accept-new"], Tunnel(AlphaTunnel, Record(hostPub: "")));
+                Same(errors, "");
+                Same(Read(Paths.SshConfigPath()), UserConfig + ExpectedBlock("alpha", "alice", AlphaTunnel, pinned: false));
+                Ensure(!SshConfigFile.List().Single().Pinned, "alpha is still pinned");
+                await DiscoverAsync(["--accept-new"], Tunnel(AlphaTunnel, Record(hostPub: HostKey2.PublicLine)));
+                Same(Read(Paths.SshConfigPath()), UserConfig + ExpectedBlock("alpha", "alice", AlphaTunnel, pinned: true));
+                Same(Read(KnownHosts()), "other.example " + Key2 + "\nalpha " + Key2 + "\n");
+            }),
+            ("pinned-alias-without-pin-line-is-skipped", async () =>
+            {
+                await SeedAsync();
+                File.WriteAllText(KnownHosts(), "other.example " + Key2 + "\n");
+                var before = Snapshot();
+                var (_, errors) = await DiscoverAsync(Tunnel(AlphaTunnel, Record(hostPub: "")));
+                SameFiles(before, Snapshot(), "missing-pin");
+                Ensure(errors.Contains("dtssh: skip \"alpha\"", StringComparison.Ordinal)
+                    && errors.Contains("--accept-new", StringComparison.Ordinal), $"errors: {errors}");
+            }),
+            ("rediscover-with-new-host-key-rotates-pin", async () =>
+            {
+                await SeedAsync();
+                await DiscoverAsync(Tunnel(AlphaTunnel, Record(hostPub: HostKey2.PublicLine)));
+                Same(Read(Paths.SshConfigPath()), UserConfig + ExpectedBlock("alpha", "alice", AlphaTunnel, pinned: true));
+                Same(Read(KnownHosts()), "other.example " + Key2 + "\nalpha " + Key2 + "\n");
+            }),
+            ("failed-pin-refresh-keeps-pin", async () =>
+            {
+                await SeedAsync();
+                var before = Snapshot();
+                File.Delete(Environment.GetEnvironmentVariable(ShowVariable)!);
+                await Dtssh.Discovery.HostKey.ReconcileAsync(AlphaTunnel, cold: true);
+                SameFiles(before, Snapshot(), "failed-fetch");
+                WriteShow(Tunnel(AlphaTunnel, Record(hostPub: "")));
+                await Dtssh.Discovery.HostKey.ReconcileAsync(AlphaTunnel, cold: true);
+                SameFiles(before, Snapshot(), "no-host-key");
             }),
             // Records from older and newer hosts are the same wire format; the host's key comment is dropped.
             ("record-format-unchanged", () =>
