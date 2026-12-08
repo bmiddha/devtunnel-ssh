@@ -58,16 +58,76 @@ internal static class KeyStore
         return pair;
     }
 
-    // Writes a private key blob to disk with strict permissions and returns the path.
-    // Used by `dtssh discover` to materialize a discovered host's client key.
-    public static string WritePrivateKey(string name, string blob)
+    // <alias><ext> in the client dir, or null unless alias is a plain file name there
+    // (aliases come from tunnel metadata).
+    public static string? AliasFile(string alias, string ext)
+    {
+        if (!IsPlainFileName(alias)) return null;
+        var dir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Paths.ClientDir()));
+        var full = Path.GetFullPath(Path.Combine(dir, alias + ext));
+        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return string.Equals(Path.GetDirectoryName(full), dir, cmp) ? full : null;
+    }
+
+    // Writes via rename, so a symlink at the target is replaced, not followed.
+    public static string WriteClientKey(string alias, string blob)
     {
         Paths.EnsureDir(Paths.ClientDir());
-        var p = Path.Combine(Paths.ClientDir(), name);
+        var p = AliasFile(alias, ".key")
+            ?? throw new DtsshException($"unsafe key file name for alias \"{Ssh.SshSyntax.Printable(alias)}\"");
         if (!blob.EndsWith('\n')) blob += "\n";
-        File.WriteAllText(p, blob);
-        ChmodPrivate(p);
+        var tmp = Path.Combine(Path.GetDirectoryName(p)!, $".{Path.GetFileName(p)}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            var opts = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
+            if (!OperatingSystem.IsWindows()) opts.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            using (var w = new StreamWriter(new FileStream(tmp, opts), new System.Text.UTF8Encoding(false)))
+                w.Write(blob);
+            ChmodPrivate(tmp);
+            File.Move(tmp, p, overwrite: true);
+        }
+        catch
+        {
+            TryDelete(tmp);
+            throw;
+        }
         return p;
+    }
+
+    // Removes a symlink itself, never its target. False when the alias isn't safe.
+    public static bool DeleteAliasFile(string alias, string ext)
+    {
+        var p = AliasFile(alias, ext);
+        if (p is null) return false;
+        try
+        {
+            var fi = new FileInfo(p);
+            if (fi.Exists || fi.LinkTarget is not null) File.Delete(p);
+        }
+        catch { /* best effort */ }
+        return true;
+    }
+
+    private static readonly HashSet<string> WindowsDeviceNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+        "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    };
+
+    private static bool IsPlainFileName(string name)
+    {
+        if (string.IsNullOrEmpty(name) || name.Length > Ssh.SshSyntax.MaxAlias || name[0] is '.' or ' ' || name[^1] == ' ')
+            return false;
+        foreach (var c in name)
+            if (c is < ' ' or > '~' or '/' or '\\' or ':' or '*' or '?' or '"' or '<' or '>' or '|')
+                return false;
+        if (OperatingSystem.IsWindows())
+        {
+            var dot = name.IndexOf('.');
+            if (WindowsDeviceNames.Contains((dot < 0 ? name : name[..dot]).TrimEnd(' '))) return false;
+        }
+        return true;
     }
 
     private static void ChmodPrivate(string path)

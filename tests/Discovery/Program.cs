@@ -315,6 +315,79 @@ internal static class Checks
                 Same(Read(KnownHosts()), "other.example " + Key2 + "\nalpha " + Key2 + "\n");
                 Same(Read(Paths.SshConfigPath()), Text(before[Rel(Paths.SshConfigPath())]));
             }),
+            // No alias may resolve outside the client dir.
+            ("alias-files-stay-in-client-dir", () =>
+            {
+                Same(KeyStore.AliasFile("alpha", ".key")!, Path.Combine(data, "client", "alpha.key"));
+                Same(KeyStore.AliasFile("gamma-ccc3333", ".token")!, Path.Combine(data, "client", "gamma-ccc3333.token"));
+                foreach (var bad in new[]
+                {
+                    "", ".", "..", "../outside", "..\\outside", "a/b", "a\\b", "/tmp/outside",
+                    "C:\\outside", "C:outside", "\\\\server\\share\\x", "a:stream", "a\nb", ".hidden",
+                    " lead", "trail ", "a*b", "a?b", "a\"b", "a<b", "a>b", "a|b", "caf\u00e9", new string('a', 201),
+                })
+                    Ensure(KeyStore.AliasFile(bad, ".key") is null, $"\"{SshSyntax.Printable(bad)}\" was accepted");
+                foreach (var device in new[] { "con", "NUL", "aux", "prn", "com1", "LPT9", "con.x", "nul .x" })
+                    Ensure((KeyStore.AliasFile(device, ".key") is null) == OperatingSystem.IsWindows(),
+                        $"device name \"{device}\" handled wrongly");
+                return Task.CompletedTask;
+            }),
+            ("remove-stays-in-client-dir", async () =>
+            {
+                await SeedAsync();
+                var victims = Victims();
+                foreach (var alias in VictimAliases())
+                {
+                    var errors = await CaptureErrorsAsync(() => RemoveCommand.RunAsync([alias]));
+                    Ensure(errors.Contains("left the client key directory untouched", StringComparison.Ordinal),
+                        $"remove {alias}: {errors}");
+                }
+                VictimsIntact(victims);
+                Ensure(File.Exists(Path.Combine(data, "client", "alpha.key")), "an unrelated key was deleted");
+            }),
+            ("prune-stays-in-client-dir", async () =>
+            {
+                await SeedAsync();
+                var victims = Victims();
+                var config = Read(Paths.SshConfigPath());
+                foreach (var alias in VictimAliases())
+                    config += $"# >>> dtssh {alias} >>>\nHost stale\n# <<< dtssh {alias} <<<\n";
+                File.WriteAllText(Paths.SshConfigPath(), config);
+                await DiscoverAsync(["--prune"], Tunnel(AlphaTunnel, Record()));
+                VictimsIntact(victims);
+                Same(SshConfigFile.List().Single().Alias, "alpha");
+            }),
+            // A symlink planted at a key's name is replaced, not written through or deleted through.
+            ("key-write-replaces-symlink", async () =>
+            {
+                Reset();
+                var target = Path.Combine(root, "outside.txt");
+                var missing = Path.Combine(root, "created-outside.key");
+                File.WriteAllText(target, "keep");
+                foreach (var to in new[] { target, missing })
+                {
+                    var link = Path.Combine(data, "client", "alpha.key");
+                    if (!TrySymlink(link, to)) return;
+                    await DiscoverAsync(Tunnel(AlphaTunnel, Record()));
+                    Ensure(new FileInfo(link).LinkTarget is null, "the key is still a symlink");
+                    Ensure(Read(link).StartsWith("-----BEGIN OPENSSH PRIVATE KEY-----", StringComparison.Ordinal), "the key wasn't written");
+                    File.Delete(link);
+                }
+                Same(Read(target), "keep");
+                Ensure(!File.Exists(missing), "the key was written through a dangling symlink");
+                Ensure(!Directory.EnumerateFiles(Path.Combine(data, "client"), "*.tmp").Any(), "a temp file was left behind");
+            }),
+            ("key-delete-removes-symlink-only", async () =>
+            {
+                await SeedAsync();
+                var target = Path.Combine(root, "outside.txt");
+                File.WriteAllText(target, "keep");
+                var link = Path.Combine(data, "client", "beta.key");
+                if (!TrySymlink(link, target)) return;
+                await CaptureErrorsAsync(() => RemoveCommand.RunAsync(["beta"]));
+                Ensure(new FileInfo(link).LinkTarget is null && !File.Exists(link), "the symlink wasn't removed");
+                Same(Read(target), "keep");
+            }),
         };
         foreach (var (name, record) in Hostile())
         {
@@ -374,7 +447,10 @@ internal static class Checks
         Environment.SetEnvironmentVariable("DTSSH_HOME", d);
     }
 
-    private static async Task<(string Output, string Errors)> DiscoverAsync(params CliTunnel[] tunnels)
+    private static Task<(string Output, string Errors)> DiscoverAsync(params CliTunnel[] tunnels) =>
+        DiscoverAsync([], tunnels);
+
+    private static async Task<(string Output, string Errors)> DiscoverAsync(string[] args, params CliTunnel[] tunnels)
     {
         var list = JsonSerializer.Serialize(new CliListResult { Tunnels = tunnels }, AppJsonContext.Default.CliListResult);
         File.WriteAllText(Environment.GetEnvironmentVariable(ListVariable)!, list);
@@ -384,7 +460,7 @@ internal static class Checks
         Console.SetOut(output);
         Console.SetError(errors);
         int code;
-        try { code = await DiscoverCommand.RunAsync([]); }
+        try { code = await DiscoverCommand.RunAsync(args); }
         finally
         {
             Console.SetOut(prevOut);
@@ -401,11 +477,59 @@ internal static class Checks
     private static async Task<string> CaptureErrorsAsync(Func<Task> action)
     {
         var errors = new StringWriter();
-        var prev = Console.Error;
+        var (prevOut, prevErr) = (Console.Out, Console.Error);
+        Console.SetOut(TextWriter.Null);
         Console.SetError(errors);
         try { await action(); }
-        finally { Console.SetError(prev); }
+        finally
+        {
+            Console.SetOut(prevOut);
+            Console.SetError(prevErr);
+        }
         return errors.ToString();
+    }
+
+    // Files beside and above the client dir that a traversing alias would reach.
+    private static Dictionary<string, string> Victims()
+    {
+        var victims = new Dictionary<string, string>();
+        foreach (var p in new[]
+        {
+            Path.Combine(root, "victim.key"), Path.Combine(root, "victim.token"),
+            Path.Combine(data, "victim.key"), Path.Combine(home, ".ssh", "id_ed25519.key"),
+        })
+        {
+            File.WriteAllText(p, "victim " + p);
+            victims[p] = "victim " + p;
+        }
+        return victims;
+    }
+
+    private static IEnumerable<string> VictimAliases() =>
+    [
+        "../../victim", "..\\..\\victim", "../victim", Path.Combine(root, "victim"),
+        Path.Combine(home, ".ssh", "id_ed25519"), "../../home/.ssh/id_ed25519",
+    ];
+
+    private static void VictimsIntact(Dictionary<string, string> victims)
+    {
+        foreach (var (p, text) in victims)
+            Ensure(File.Exists(p) && Read(p) == text, $"{Rel(p)} was touched");
+    }
+
+    // Symlinks need Developer Mode or elevation on Windows; report when they're unavailable.
+    private static bool TrySymlink(string link, string target)
+    {
+        try
+        {
+            File.CreateSymbolicLink(link, target);
+            return true;
+        }
+        catch (Exception e) when (e is UnauthorizedAccessException or IOException)
+        {
+            Console.WriteLine($"  (symlinks unavailable here, skipped: {e.Message.Trim()})");
+            return false;
+        }
     }
 
     private static CliTunnel Tunnel(string fullId, string description)

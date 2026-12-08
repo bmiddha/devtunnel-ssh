@@ -79,7 +79,7 @@ internal static class DiscoverCommand
             {
                 if (found.Contains(e.Alias)) continue;
                 SshConfigFile.Remove(e.Alias);
-                TryDelete(Path.Combine(Paths.ClientDir(), e.Alias + ".key"));
+                KeyStore.DeleteAliasFile(e.Alias, ".key");
                 if (!quiet) Console.WriteLine($"dtssh: pruned stale alias \"{e.Alias}\"");
             }
         }
@@ -101,6 +101,8 @@ internal static class DiscoverCommand
     {
         if (!SshSyntax.IsAlias(alias))
             throw new DtsshException($"invalid host alias \"{SshSyntax.Printable(alias)}\"");
+        var keyPath = KeyStore.AliasFile(alias, ".key")
+            ?? throw new DtsshException($"host alias \"{alias}\" can't be used as a file name here");
         var ident = h.Meta.Identity();
         var entry = new SshConfigFile.Entry
         {
@@ -108,16 +110,14 @@ internal static class DiscoverCommand
             User = h.Meta.User,
             Port = h.Meta.Port,
             TunnelId = h.TunnelId,
-            IdentityFile = Path.Combine(Paths.ClientDir(), alias + ".key"),
+            IdentityFile = keyPath,
             HostPublicKey = h.Meta.HostPub,
             DtsshBin = Cli.SelfPath(),
         };
         _ = entry.Block();
-        KeyStore.WritePrivateKey(alias + ".key", ident.PrivatePem);
+        KeyStore.WriteClientKey(alias, ident.PrivatePem);
         entry.Install();
     }
-
-    private static void TryDelete(string p) { try { if (File.Exists(p)) File.Delete(p); } catch { } }
 
     private static void Usage() => Console.Error.Write(
 """
@@ -173,13 +173,13 @@ internal static class RemoveCommand
         }
         var alias = args[0];
         SshConfigFile.Remove(alias);
-        TryDelete(Path.Combine(Paths.ClientDir(), alias + ".key"));
-        TryDelete(Path.Combine(Paths.ClientDir(), alias + ".token"));
-        Console.WriteLine($"dtssh: removed host alias \"{alias}\"");
+        var safe = KeyStore.DeleteAliasFile(alias, ".key");
+        KeyStore.DeleteAliasFile(alias, ".token");
+        if (!safe)
+            Console.Error.WriteLine($"dtssh: \"{SshSyntax.Printable(alias)}\" isn't a plain alias; left the client key directory untouched");
+        Console.WriteLine($"dtssh: removed host alias \"{SshSyntax.Printable(alias)}\"");
         return Task.FromResult(0);
     }
-
-    private static void TryDelete(string p) { try { if (File.Exists(p)) File.Delete(p); } catch { } }
 }
 
 internal static class ConnectCommand
