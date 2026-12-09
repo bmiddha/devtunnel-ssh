@@ -60,10 +60,14 @@ internal static class ServiceManager
 // Shared process helpers for the service managers.
 internal static class Svc
 {
+    // Runs supervisor commands; offline checks stand in a fake supervisor here.
+    internal static Func<string, string[], ProcResult> Exec { get; set; } =
+        (name, args) => Proc.RunAsync(name, args).GetAwaiter().GetResult();
+
     // Runs a command, streaming output to the user's stderr; throws on failure.
     public static void Run(string name, params string[] args)
     {
-        var r = Proc.RunAsync(name, args).GetAwaiter().GetResult();
+        var r = Exec(name, args);
         if (r.Stdout.Length > 0) Console.Error.Write(r.Stdout);
         if (r.Stderr.Length > 0) Console.Error.Write(r.Stderr);
         if (!r.Ok) throw new DtsshException($"{name} {Proc.DescribeArgs(args)}: exit {r.ExitCode}");
@@ -72,7 +76,7 @@ internal static class Svc
     // Runs a best-effort command, returning success and discarding output.
     public static bool TryRun(string name, params string[] args)
     {
-        try { return Proc.RunAsync(name, args).GetAwaiter().GetResult().Ok; }
+        try { return Exec(name, args).Ok; }
         catch { return false; }
     }
 
@@ -172,15 +176,22 @@ internal sealed class SystemdManager : IServiceManager
 internal sealed class LaunchdManager : IServiceManager
 {
     private const string Label = "com.bmiddha.dtssh-host";
+    private readonly uint _uid;
+    private readonly string _home;
 
     [DllImport("libc", SetLastError = false)]
     private static extern uint getuid();
 
-    public string UnitPath() =>
-        Path.Combine(Svc.HomeDir(), "Library", "LaunchAgents", Label + ".plist");
+    public LaunchdManager() : this(getuid(), Svc.HomeDir()) { }
 
-    private static string Domain() => "gui/" + getuid();
-    private static string Target() => Domain() + "/" + Label;
+    internal LaunchdManager(uint uid, string home) { _uid = uid; _home = home; }
+
+    public string UnitPath() =>
+        Path.Combine(_home, "Library", "LaunchAgents", Label + ".plist");
+
+    private string Domain() => "gui/" + _uid;
+    private string Target() => Domain() + "/" + Label;
+    private bool Loaded() => Svc.TryRun("launchctl", "print", Target());
 
     public void Install(ServiceConfig cfg)
     {
@@ -229,14 +240,38 @@ internal sealed class LaunchdManager : IServiceManager
 
     public void Uninstall()
     {
-        if (!Svc.TryRun("launchctl", "bootout", Target()))
+        // A stopped agent isn't loaded; `unload -w` would leave it disabled for a reinstall.
+        if (Loaded() && !Svc.TryRun("launchctl", "bootout", Target()))
             Svc.TryRun("launchctl", "unload", "-w", UnitPath());
         try { if (File.Exists(UnitPath())) File.Delete(UnitPath()); } catch (Exception e) { throw new DtsshException(e.Message); }
     }
 
-    public void Start() => Svc.Run("launchctl", "kickstart", "-k", Target());
-    public void Stop() => Svc.Run("launchctl", "kill", "SIGTERM", Target());
-    public void Status() => Svc.Run("launchctl", "print", Target());
+    // A stopped agent is unloaded, so `start` loads it again (RunAtLoad starts the host).
+    public void Start()
+    {
+        if (Loaded()) { Svc.Run("launchctl", "kickstart", "-k", Target()); return; }
+        var path = UnitPath();
+        if (!File.Exists(path))
+            throw new DtsshException($"service is not installed ({path}); run `dtssh service install`");
+        Svc.TryRun("launchctl", "enable", Target());
+        Svc.Run("launchctl", "bootstrap", Domain(), path);
+    }
+
+    // KeepAlive relaunches a signalled host, so unload the agent instead.
+    public void Stop()
+    {
+        if (Loaded()) Svc.Run("launchctl", "bootout", Target());
+    }
+
+    public void Status()
+    {
+        if (!Loaded())
+            throw new DtsshException(File.Exists(UnitPath())
+                ? "service is stopped; start it with `dtssh service start`"
+                : $"service is not installed ({UnitPath()})");
+        Svc.Run("launchctl", "print", Target());
+    }
+
     public void Logs() => Svc.TailFile(ServiceManager.LogPath());
 }
 

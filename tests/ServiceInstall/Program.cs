@@ -161,6 +161,8 @@ internal static class Program
             tests.Add(($"flag-as-{name}", () => Reject(["--" + name, "--persist"], $"--{name} requires a value")));
         }
 
+        tests.AddRange(LaunchdTests.All(root));
+
         var failures = 0;
         foreach (var (name, run) in tests)
         {

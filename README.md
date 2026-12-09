@@ -64,6 +64,9 @@ dtssh service install --tunnel <tunnel-id>
 dtssh service status      # or: logs, restart, stop, start, uninstall
 ```
 
+`dtssh service stop` keeps the host stopped until `dtssh service start` or your
+next login.
+
 Installation accepts similar flags as `host`: `--port`, `--user`, `--alias`,
   `--tunnel`, `--expiration`, `--system-sshd`,
   and `--no-wsl-boot` (opts out of the WSL Startup launcher).
