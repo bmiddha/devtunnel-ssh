@@ -38,6 +38,40 @@ jobs:
       - name: Typecheck scripts
         run: npm --prefix scripts run typecheck
 
+  # Offline: fakes stand in for devtunnel, sshd and the service managers.
+  tests:
+    name: 🧪 tests (${{ matrix.os }})
+    if: ${{ inputs.ref == '' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-15, windows-2022]
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@v7
+
+      - name: ⚙️ Set up .NET 10 SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: 🧪 Run regression programs
+        shell: bash
+        run: |
+          set -u
+          failed=()
+          for project in tests/*/*.csproj; do
+            name=$(basename "$project" .csproj)
+            echo "::group::$name"
+            if ! dotnet run --project "$project" -c Release; then failed+=("$name"); fi
+            echo "::endgroup::"
+          done
+          if [ ${#failed[@]} -ne 0 ]; then
+            echo "::error::failed: ${failed[*]}"
+            exit 1
+          fi
+
   build:
     name: 🏗️ ${{ matrix.rid }}
     runs-on: ${{ matrix.os }}
@@ -90,6 +124,18 @@ jobs:
             cp "$out/dtssh" "dist/dtssh-${{ matrix.rid }}"
             chmod +x "dist/dtssh-${{ matrix.rid }}"
           fi
+
+      # Option parsing in the trimmed native binary, checked before any setup can run.
+      - name: 🧪 Smoke-test the native binary
+        shell: bash
+        env:
+          RID: ${{ matrix.rid }}
+        run: |
+          set -euo pipefail
+          exe="dist/dtssh-$RID"
+          if [ -f "$exe.exe" ]; then exe="$exe.exe"; fi
+          dotnet run --project tests/HostOptions -c Release -- --cli-smoke "$exe"
+          dotnet run --project tests/ServiceInstall -c Release -- --cli-smoke "$exe"
 
       - name: ⬆️ Upload binary artifact
         uses: actions/upload-artifact@v7

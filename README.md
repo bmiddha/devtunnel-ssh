@@ -125,11 +125,12 @@ single self-contained NativeAOT binary.
 dotnet publish -c Release -r linux-x64 -p:PublishAot=true
 ```
 
-Run the dependency-free host shutdown regression checks with the .NET 10 SDK:
+Offline regression checks live under `tests/`; fakes stand in for `devtunnel`,
+`sshd` and the service managers. Run them with the .NET 10 SDK:
 
 ```bash
-dotnet run --project tests/HostShutdown/HostShutdown.csproj -c Release
+for p in tests/*/*.csproj; do dotnet run --project "$p" -c Release || echo "FAILED: $p"; done
 ```
 
-Each scenario runs in a child process so checks include the real process-exit
-callbacks. No Dev Tunnel, SSH server, or sign-in is needed.
+`HostOptions` and `ServiceInstall` also take `--cli-smoke <path-to-dtssh>` to check
+a published binary.
