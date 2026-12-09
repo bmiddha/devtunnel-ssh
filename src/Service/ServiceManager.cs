@@ -254,8 +254,17 @@ internal sealed class LaunchdManager : IServiceManager
         if (!File.Exists(path))
             throw new DtsshException($"service is not installed ({path}); run `dtssh service install`");
         Svc.TryRun("launchctl", "enable", Target());
+        // launchd may still be tearing down a just-booted-out agent ("Bootstrap failed: 5").
+        for (var attempt = 1; attempt < BootstrapAttempts; attempt++)
+        {
+            if (Svc.TryRun("launchctl", "bootstrap", Domain(), path) || Loaded()) return;
+            BootstrapBackoff(TimeSpan.FromMilliseconds(250 << (attempt - 1)));
+        }
         Svc.Run("launchctl", "bootstrap", Domain(), path);
     }
+
+    internal const int BootstrapAttempts = 4;
+    internal static Action<TimeSpan> BootstrapBackoff { get; set; } = Thread.Sleep;
 
     // KeepAlive relaunches a signalled host, so unload the agent instead.
     public void Stop()

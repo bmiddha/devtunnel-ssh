@@ -63,6 +63,27 @@ internal static class LaunchdTests
             m.Start();
             Ensure(f.Loaded && f.Running && f.Launches == 2, "restart did not leave one fresh host running");
         })),
+        ("launchd-restart-teardown-race", Launchd(root, (f, m) =>
+        {
+            Installed(m);
+            f.Load();
+            // launchd is still tearing the booted-out agent down for the first bootstrap.
+            f.FailBootstraps = 2;
+            try { m.Stop(); } catch { }
+            m.Start();
+            Ensure(f.Loaded && f.Running && f.Launches == 2, "restart gave up while launchd finished the bootout");
+            Ensure(f.Calls.Count(c => c.StartsWith("bootstrap", StringComparison.Ordinal)) == 3,
+                $"expected 3 bootstrap attempts: {string.Join("; ", f.Calls)}");
+        })),
+        ("launchd-start-bootstrap-fails", Launchd(root, (f, m) =>
+        {
+            Installed(m);
+            f.FailBootstraps = int.MaxValue;
+            Throws(m.Start, "launchctl bootstrap");
+            Ensure(!f.Loaded, "fake loaded the agent on a failed bootstrap");
+            Ensure(f.Calls.Count(c => c.StartsWith("bootstrap", StringComparison.Ordinal)) == LaunchdManager.BootstrapAttempts,
+                $"bootstrap retried an unexpected number of times: {string.Join("; ", f.Calls)}");
+        })),
         ("launchd-status", Launchd(root, (f, m) =>
         {
             Throws(m.Status, "not installed");
@@ -96,9 +117,11 @@ internal static class LaunchdTests
         var m = new LaunchdManager(501, Path.Combine(root, "home-" + Guid.NewGuid().ToString("N")));
         var f = new FakeLaunchd(m.UnitPath());
         var saved = Svc.Exec;
+        var savedBackoff = LaunchdManager.BootstrapBackoff;
         Svc.Exec = f.Exec;
+        LaunchdManager.BootstrapBackoff = _ => { };
         try { body(f, m); }
-        finally { Svc.Exec = saved; }
+        finally { Svc.Exec = saved; LaunchdManager.BootstrapBackoff = savedBackoff; }
     };
 
     private static void Installed(LaunchdManager m)
@@ -134,6 +157,7 @@ internal sealed class FakeLaunchd(string plist)
     public bool Running { get; private set; }
     public bool Disabled { get; set; }
     public bool FailBootout { get; set; }
+    public int FailBootstraps { get; set; }
     public int Launches { get; private set; }
     public List<string> Calls { get; } = [];
 
@@ -153,6 +177,7 @@ internal sealed class FakeLaunchd(string plist)
                 Loaded = Running = false;
                 return Ok;
             case ["bootstrap", Domain, var p] when p == plist:
+                if (FailBootstraps > 0) { FailBootstraps--; return Fail(5, "Bootstrap failed: 5: Input/output error"); }
                 if (Loaded || Disabled || !File.Exists(p)) return Fail(5, "Bootstrap failed: 5: Input/output error");
                 Load();
                 return Ok;
