@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using Dtssh.Auth;
 using Dtssh.Infra;
@@ -139,6 +140,34 @@ internal sealed class Sshd
     public (string file, string[] args) Command() =>
         (BinaryPath, new[] { "-D", "-e", "-f", ConfigOut });
 
+    // How long sshd gets to start answering; it normally takes well under a second.
+    internal static TimeSpan ReadyTimeout { get; set; } = TimeSpan.FromSeconds(10);
+
+    // How long a just-stopped sshd gets to release the port before it counts as taken.
+    internal static TimeSpan PortGrace { get; set; } = TimeSpan.FromSeconds(2);
+
+    // Refuses a port another process already listens on, and waits until our child is
+    // running and an SSH server answers.
+    public async Task<SshdProcess> StartAsync(CancellationToken ct = default)
+    {
+        await SshdProbe.WaitPortFreeAsync(Port, PidFile, PortGrace, ct).ConfigureAwait(false);
+        var (file, args) = Command();
+        var process = Proc.Spawn(file, args, "[sshd] ", Environment);
+        var running = new SshdProcess(process, ChildLifetime.Tie(process));
+        try
+        {
+            var notReady = await SshdProbe.WaitReadyAsync(process, Port, ReadyTimeout, ct).ConfigureAwait(false);
+            if (notReady is not null)
+                throw new DtsshException($"dedicated sshd did not start on 127.0.0.1:{Port}: {notReady}");
+            return running;
+        }
+        catch
+        {
+            running.Dispose();
+            throw;
+        }
+    }
+
     private static string QuoteConfigValue(string value) =>
         "\"" + value.Replace("\\", "/", StringComparison.Ordinal)
             .Replace("\"", "\\\"", StringComparison.Ordinal) + "\"";
@@ -151,5 +180,26 @@ internal sealed class Sshd
             try { File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
             catch { /* best effort */ }
         }
+    }
+}
+
+// A running dedicated sshd; disposing it stops sshd and its sessions.
+internal sealed class SshdProcess : IDisposable
+{
+    private readonly IDisposable lifetime;
+
+    public SshdProcess(Process process, IDisposable lifetime)
+    {
+        Process = process;
+        this.lifetime = lifetime;
+    }
+
+    public Process Process { get; }
+
+    public void Dispose()
+    {
+        try { if (!Process.HasExited) Process.Kill(entireProcessTree: true); }
+        catch { /* already gone */ }
+        lifetime.Dispose();
     }
 }

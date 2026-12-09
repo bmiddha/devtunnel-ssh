@@ -105,6 +105,10 @@ tunnel is the only ingress, and the host key is pinned (no trust-on-first-use),
 so the relay can't MITM the connection. If a host stops publishing its key, the
 existing pin is kept; `dtssh discover --accept-new` opts into trust-on-first-use.
 
+The dedicated `sshd` lives only as long as `dtssh host`. The host won't start if
+another process holds its loopback `--port`, and exits non-zero (so a service
+restarts it) if `sshd` exits.
+
 `--system-sshd` adds the client key to `~/.ssh/authorized_keys`, tagged
 `dtssh-managed:<alias>`, and removes that line when the host stops or fails, on
 `dtssh service stop`/`uninstall`, or on the next start after a crash.

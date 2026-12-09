@@ -52,7 +52,7 @@ internal static class HostCommand
         var clientPub = ident.PublicLine;
 
         // 2. Prepare authentication + sshd.
-        Process? sshdProc = null;
+        SshdProcess? sshd = null;
         SystemAuthorizedKeys.Grant? grant = null;
         var hostPub = "";
         try
@@ -71,20 +71,17 @@ internal static class HostCommand
                 await cfg.ValidateAsync(ct).ConfigureAwait(false);
                 var hk = await KeyStore.EnsureHostKeyAsync(ct: ct).ConfigureAwait(false);
                 hostPub = hk.ReadPublicKey();
-                var (file, sargs) = cfg.Command();
-                sshdProc = Proc.Spawn(file, sargs, "[sshd] ", cfg.Environment);
+                sshd = await cfg.StartAsync(ct).ConfigureAwait(false);
                 Console.Error.WriteLine($"dtssh: dedicated sshd listening on 127.0.0.1:{port}");
-                if (!await Cli.WaitPortAsync(port, TimeSpan.FromSeconds(5), ct).ConfigureAwait(false))
-                    throw new DtsshException($"dedicated sshd did not open 127.0.0.1:{port}");
             }
 
             return await HostLoopAsync(
                 al, uname, hostName, port, expiration, persist, tunnelFlag,
-                hostPub, ident, ct).ConfigureAwait(false);
+                hostPub, ident, sshd?.Process, ct).ConfigureAwait(false);
         }
         finally
         {
-            TryKill(sshdProc);
+            sshd?.Dispose();
             grant?.Dispose();
         }
     }
@@ -92,7 +89,7 @@ internal static class HostCommand
     private static async Task<int> HostLoopAsync(
         string al, string uname, string hostName, int port, string expiration,
         bool persist, string tunnelFlag, string hostPub,
-        Ed25519Identity ident, CancellationToken ct)
+        Ed25519Identity ident, Process? sshd, CancellationToken ct)
     {
         // 3. Build discovery metadata for the tunnel description. The seed lets
         // any client on the same account reconstruct the SSH identity — this is
@@ -159,12 +156,17 @@ internal static class HostCommand
 
         PrintBanner(effTunnelId, al, uname, discover);
 
-        // 6. Block until interrupted; if the relay host stops on its own, exit
-        // non-zero so a supervising service manager restarts us (auto-recovery).
+        // 6. Block until interrupted; if the relay host or sshd stops on its own,
+        // exit non-zero so a supervising service manager restarts us (auto-recovery).
         var stopping = await HostShutdown.WaitForShutdownAsync(
-            relayHost.WaitForConnectionAndDisposeAsync, cts).ConfigureAwait(false);
+            relayHost.WaitForConnectionAndDisposeAsync, cts, sshd).ConfigureAwait(false);
 
         if (stopping) return 0;
+        if (sshd is { HasExited: true })
+        {
+            Console.Error.WriteLine($"dtssh: dedicated sshd exited (code {sshd.ExitCode}); stopped hosting the tunnel");
+            return 1;
+        }
         Console.Error.WriteLine("dtssh: tunnel host exited unexpectedly");
         return 1;
     }
@@ -223,12 +225,6 @@ internal static class HostCommand
             File.WriteAllText(PersistTunnelPath(alias), tunnelId + "\n");
         }
         catch (Exception e) { Console.Error.WriteLine($"dtssh: warning: could not persist tunnel id: {e.Message}"); }
-    }
-
-    private static void TryKill(Process? p)
-    {
-        if (p is null) return;
-        try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
     }
 
     private static void PrintBanner(string tunnelId, string alias, string user, bool discoverable)

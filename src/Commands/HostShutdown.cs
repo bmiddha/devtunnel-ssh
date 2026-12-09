@@ -1,7 +1,27 @@
+using System.Diagnostics;
+
 namespace Dtssh.Commands;
 
 internal static class HostShutdown
 {
+    // A stop signal reaches sshd and dtssh together; this much lag still counts as a clean stop.
+    internal static TimeSpan ExitGrace { get; set; } = TimeSpan.FromSeconds(1);
+
+    // Also returns, without stopping, once `dependency` (sshd) exits.
+    internal static Task<bool> WaitForShutdownAsync(
+        Func<Task, CancellationToken, Task> wait, CancellationTokenSource cts, Process? dependency)
+    {
+        if (dependency is null) return WaitForShutdownAsync(wait, cts);
+        var exited = dependency.WaitForExitAsync();
+        return WaitForShutdownAsync((stop, ct) => wait(StopOrExitAsync(stop, exited), ct), cts);
+    }
+
+    private static async Task StopOrExitAsync(Task stop, Task exited)
+    {
+        if (await Task.WhenAny(stop, exited).ConfigureAwait(false) == exited)
+            await Task.WhenAny(stop, Task.Delay(ExitGrace)).ConfigureAwait(false);
+    }
+
     internal static async Task<bool> WaitForShutdownAsync(
         Func<Task, CancellationToken, Task> wait, CancellationTokenSource cts)
     {
