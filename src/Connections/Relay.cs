@@ -44,7 +44,8 @@ internal static class Relay
 
     // Fetches the full tunnel (endpoints + ports) authorized by a tunnel access token.
     public static async Task<Tunnel> FetchTunnelAsync(
-        TunnelManagementClient mgmt, string tunnelId, string accessToken, string scope, CancellationToken ct)
+        TunnelManagementClient mgmt, string tunnelId, string accessToken, string scope, CancellationToken ct,
+        bool includeAccessControl = false)
     {
         var (name, cluster) = SplitId(tunnelId);
         var stub = new Tunnel { TunnelId = name, ClusterId = cluster };
@@ -53,6 +54,7 @@ internal static class Relay
             AccessToken = accessToken,
             TokenScopes = new[] { scope },
             IncludePorts = true,
+            IncludeAccessControl = includeAccessControl,
         };
         var tunnel = await mgmt.GetTunnelAsync(stub, options, ct).ConfigureAwait(false)
             ?? throw new DtsshException($"tunnel {tunnelId} not found or access denied");
@@ -90,17 +92,59 @@ internal static class Relay
         }
     }
 
+    // A reused tunnel must pass TunnelPolicy. Either way only the SSH port is hosted.
+    public static async Task<Tunnel> FetchForHostingAsync(
+        TunnelManagementClient mgmt, string tunnelId, int port, bool reused, string hint, CancellationToken ct)
+    {
+        var hostToken = await DevtunnelCli.IssueTokenAsync(tunnelId, TunnelAccessScopes.Host, ct).ConfigureAwait(false);
+        var tunnel = await FetchTunnelAsync(mgmt, tunnelId, hostToken, TunnelAccessScopes.Host, ct).ConfigureAwait(false);
+        if (reused)
+        {
+            var withAccess = await TryFetchAccessControlAsync(mgmt, tunnelId, ct).ConfigureAwait(false);
+            var problems = TunnelPolicy.Problems(port, tunnel.Ports, withAccess);
+            if (problems.Count > 0)
+            {
+                throw new DtsshException(
+                    $"refusing to host tunnel {tunnelId}: {string.Join("; ", problems)}. dtssh only hosts a tunnel " +
+                    $"that forwards port {port} alone, to your account alone: remove the rest with `devtunnel port delete` " +
+                    $"and `devtunnel access reset`, {hint}");
+            }
+        }
+        tunnel.Ports = TunnelPolicy.OnlyPort(tunnel.Ports, port);
+        return tunnel;
+    }
+
+    // Null if the access control can't be read.
+    private static async Task<Tunnel?> TryFetchAccessControlAsync(
+        TunnelManagementClient mgmt, string tunnelId, CancellationToken ct)
+    {
+        string? token = null;
+        try
+        {
+            token = await DevtunnelCli.IssueTokenAsync(tunnelId, TunnelAccessScopes.Manage, ct).ConfigureAwait(false);
+            return await FetchTunnelAsync(mgmt, tunnelId, token, TunnelAccessScopes.Manage, ct, includeAccessControl: true)
+                .ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            Console.Error.WriteLine(
+                $"dtssh: warning: could not read the access control of tunnel {tunnelId}, so only its ports were checked: " +
+                Log.Scrub(e.Message, token));
+            return null;
+        }
+    }
+
     // Connects an in-process relay host for a tunnel, authorized solely by a
     // host-scoped tunnel access token (no interactive user token needed — verified
-    // under NativeAOT). The tunnel's ports are forwarded to same-numbered loopback
-    // ports where the local sshd listens. The returned host auto-reconnects and
+    // under NativeAOT). Only the SSH port is forwarded, to the same-numbered
+    // loopback port where the local sshd listens. The returned host auto-reconnects and
     // (via the token-refresh subscription) re-mints a fresh host token from the
     // devtunnel CLI when the current one nears expiry, so long sessions survive
     // token rotation without any user interaction — the headline SDK win.
     public static async Task<TunnelRelayTunnelHost> HostAsync(
-        TunnelManagementClient mgmt, Tunnel tunnel, string tunnelId, TraceSource trace, CancellationToken ct)
+        TunnelManagementClient mgmt, Tunnel tunnel, string tunnelId, int port, TraceSource trace, CancellationToken ct)
     {
-        var host = new TunnelRelayTunnelHost(mgmt, trace);
+        var host = new SinglePortTunnelHost(mgmt, trace, port);
         host.RefreshingTunnelAccessToken += (_, e) => OnRefreshToken(e, tunnelId);
         var options = new TunnelConnectionOptions { EnableReconnect = true };
         await host.ConnectAsync(tunnel, options, ct).ConfigureAwait(false);

@@ -71,6 +71,9 @@ Services always use persistent mode: `--persist` is accepted for compatibility,
 but is redundant. Setting `--persist=false` (or `0`, `no`, or `off`) is rejected.
 Unknown options, unexpected arguments, and missing option values are rejected.
 
+dtssh hosts an existing tunnel (`--tunnel`, or a service's saved one) only if it
+forwards just the SSH port and grants no access beyond your account.
+
 ## Commands
 
 | Command | What it does |

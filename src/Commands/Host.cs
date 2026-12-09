@@ -145,13 +145,16 @@ internal static class HostCommand
         if (persist && createdFresh) SavePersistentTunnel(al, effTunnelId);
 
         // 5. Host in-process on the SDK relay with a host-scoped token.
-        var hostToken = await DevtunnelCli.IssueTokenAsync(effTunnelId, "host", ct).ConfigureAwait(false);
         var trace = Relay.Trace();
         var mgmt = Relay.ManagementClient();
-        var tunnel = await Relay.FetchTunnelAsync(mgmt, effTunnelId, hostToken, "host", ct).ConfigureAwait(false);
+        var hint = createdFresh ? ""
+            : !string.IsNullOrEmpty(tunnelFlag) ? "or drop --tunnel to have dtssh create a tunnel"
+            : $"or delete {PersistTunnelPath(al)} to have dtssh create a new tunnel";
+        var tunnel = await Relay.FetchForHostingAsync(mgmt, effTunnelId, port, reused: !createdFresh, hint, ct)
+            .ConfigureAwait(false);
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var relayHost = await Relay.HostAsync(mgmt, tunnel, effTunnelId, trace, cts.Token).ConfigureAwait(false);
+        var relayHost = await Relay.HostAsync(mgmt, tunnel, effTunnelId, port, trace, cts.Token).ConfigureAwait(false);
         Log.Debugf("host: tunnel ready, id={0}", effTunnelId);
 
         PrintBanner(effTunnelId, al, uname, discover);
