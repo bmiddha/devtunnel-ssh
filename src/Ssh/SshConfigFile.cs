@@ -97,10 +97,9 @@ internal static partial class SshConfigFile
 
     [GeneratedRegex(@"^#\s*>>>\s*dtssh\s+(\S+)\s+>>>\s*$")]
     private static partial Regex BlockStartRe();
-    [GeneratedRegex(@"\bproxy\s+(\S+)")]
-    private static partial Regex ProxyTunRe();
-    [GeneratedRegex(@"--port\s+(\d+)")]
-    private static partial Regex ProxyPortRe();
+    // Anchored at the end: the dtssh path may itself contain "proxy" or "--port".
+    [GeneratedRegex(@"\sproxy\s+(\S+)\s+--port\s+(\d+)$")]
+    private static partial Regex ProxyRe();
 
     // Parses the dtssh-managed blocks from the ssh_config in file order.
     public static List<ManagedEntry> List()
@@ -131,10 +130,12 @@ internal static partial class SshConfigFile
                 case "IdentityFile": cur.IdentityFile = fields[1]; break;
                 case "StrictHostKeyChecking": cur.Pinned = fields[1] == "yes"; break;
                 case "ProxyCommand":
-                    var tm = ProxyTunRe().Match(line);
-                    if (tm.Success) cur.TunnelId = tm.Groups[1].Value;
-                    var pm = ProxyPortRe().Match(line);
-                    if (pm.Success) cur.Port = int.Parse(pm.Groups[1].Value);
+                    var pm = ProxyRe().Match(line);
+                    if (pm.Success)
+                    {
+                        cur.TunnelId = pm.Groups[1].Value;
+                        if (int.TryParse(pm.Groups[2].Value, out var port)) cur.Port = port;
+                    }
                     break;
             }
         }

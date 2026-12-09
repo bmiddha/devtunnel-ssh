@@ -291,6 +291,26 @@ internal static class Checks
                 Same(SshSyntax.ProxyProgram("/opt/100%/dtssh"), "/opt/100%%/dtssh");
                 return Task.CompletedTask;
             }),
+            // "proxy" or "--port" in the dtssh path mustn't shadow the tunnel id.
+            ("proxy-command-read-back", () =>
+            {
+                var bins = OperatingSystem.IsWindows()
+                    ? new[] { @"C:\proxy x\--port 9\dtssh.exe", @"C:\Program Files\dtssh\dtssh.exe", @"C:\tools\dtssh.exe" }
+                    : new[] { "/opt/proxy x/--port 9/dtssh", "/opt/a proxy/dtssh", "/usr/local/bin/dtssh" };
+                foreach (var bin in bins)
+                {
+                    Reset();
+                    new SshConfigFile.Entry
+                    {
+                        Alias = "alpha", User = "me", Port = 2222, TunnelId = AlphaTunnel,
+                        IdentityFile = Path.Combine(data, "client", "alpha.key"), HostPublicKey = Key1, DtsshBin = bin,
+                    }.Install();
+                    var e = SshConfigFile.List().Single();
+                    Ensure(e.TunnelId == AlphaTunnel && e.Port == 2222 && e.Pinned,
+                        $"{bin}: read back tunnel \"{e.TunnelId}\" port {e.Port} pinned {e.Pinned}");
+                }
+                return Task.CompletedTask;
+            }),
             ("host-key-parsing", () =>
             {
                 Ensure(SshSyntax.TryCanonicalHostKey(HostKey1.PublicLine, out var k) && k == Key1, $"got \"{k}\"");
