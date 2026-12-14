@@ -28,14 +28,6 @@ internal sealed class CliShowResult
     [JsonPropertyName("tunnel")] public CliTunnel? Tunnel { get; set; }
 }
 
-// `devtunnel list -j` returns {"tunnels":[...]} (or {"value":[...]}).
-internal sealed class CliListResult
-{
-    [JsonPropertyName("tunnels")] public CliTunnel[]? Tunnels { get; set; }
-    [JsonPropertyName("value")] public CliTunnel[]? Value { get; set; }
-    [JsonPropertyName("warning")] public string? Warning { get; set; }
-}
-
 // Version 2 carries only public discovery data. Unknown fields are not accepted.
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 internal sealed class PairingMeta
@@ -63,7 +55,6 @@ internal sealed class ClientRequestMeta
 [JsonSerializable(typeof(CliTunnel))]
 [JsonSerializable(typeof(CliTunnel[]))]
 [JsonSerializable(typeof(CliShowResult))]
-[JsonSerializable(typeof(CliListResult))]
 [JsonSerializable(typeof(PairingMeta))]
 [JsonSerializable(typeof(ClientRequestMeta))]
 [JsonSerializable(typeof(JsonElement))]

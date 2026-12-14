@@ -66,7 +66,8 @@ If a host gets a new tunnel, for example after the old one expires,
 `dtssh discover` moves the alias to it, as long as the host key is the same. It
 never changes a pinned host key. If a host's key changes, it says so and leaves
 the alias alone until you check the new fingerprint on the host
-(`dtssh host-key`) and run `dtssh pair <tunnel-id> --host-key SHA256:... --replace`.
+(`dtssh host-key`) and run
+`dtssh pair <tunnel-id> --host-key SHA256:... --alias <name> --replace`.
 
 `dtssh host` without `--persist` (which services use) creates a new tunnel each
 time it starts, and the old ones stay on the account. When several are left and
@@ -221,12 +222,12 @@ change the mode.
 | `dtssh approvals` | List clients approved, and revoked, on this host. |
 | `dtssh revoke SHA256:...` | Stop a client logging in to this host, and keep automatic approval from adding it back. |
 | `dtssh host-key` | Show this host's fingerprint, for clients to check. |
-| `dtssh pair <id> --host-key SHA256:...` | Set up `ssh <alias>` for a host, after checking its fingerprint; `--alias` picks the name. |
+| `dtssh pair <id> --host-key SHA256:...` | Verify the fingerprint and pin the host. Use `--alias NAME` outside the `dt-` namespace. |
 | `dtssh service …` | Run the host as a background service (`install`/`status`/`logs`/…). |
 | `dtssh list` | List configured host aliases. |
 | `dtssh remove <alias>` | Remove an alias and pin, keeping the shared client identity. |
 | `dtssh config <id>` | Print an already paired tunnel's configuration. |
-| `dtssh doctor` | Check tools, and whether this machine's saved tunnels still exist. |
+| `dtssh doctor` | Check tools, saved tunnels and legacy SSH access without making changes. |
 
 Run `dtssh <command> --help` for options. Set `DTSSH_DEBUG=1` for diagnostics.
 
@@ -270,31 +271,27 @@ that level of access is inappropriate.
 
 ## Migration from seed-based pairing
 
-Old seed-based tunnels are rejected, as is `--system-sshd`, and no host
-approves the old seed-derived keys.
+Version-1 tunnels contain a shared SSH seed. The new build rejects them and
+doesn't support `--system-sshd`. `dtssh doctor` reports possible leftovers;
+it never removes them.
 
-- Stop old hosts and services before switching. A service keeps running the
-  executable it was installed with, so rebuilding doesn't update it: uninstall
-  it and install it again with the new build.
-- Run `dtssh discover` on each client, as in [Use it](#use-it) (or, in
-  host-approved mode, request and approve each client). dtssh doesn't import
-  or delete the old seed-derived `authorized_keys` and `.seed` files; remove them
-  yourself once nothing uses them.
-- Start a fresh host tunnel: old tunnels carry seed-based metadata, and `--tunnel`
-  accepts only a tunnel that already carries this host's current metadata. A
-  service remembers its tunnel in `host/service-v2-<alias>.tunnel`, under the
-  data folder that `dtssh doctor` shows. If that tunnel has been deleted or has
-  expired, the host stops with an error naming that file, rather than quietly
-  creating another; delete the file to let it create a fresh one.
-- Aliases set up by the old `dtssh discover` no longer connect as they are.
-  The new `dtssh discover` moves each one to the host's new tunnel and this
-  client's own key, if the host key pinned for it is the one the host now
-  publishes. Otherwise it leaves the alias alone: check the fingerprint on the
-  host and pair again with `pair --replace`. dtssh doesn't delete old client key
-  files or old tunnels for you.
-- Old system-sshd authorizations may remain usable through other routes. Removing
-  a tunnel does not revoke those keys. Review and remove only obsolete dtssh
-  entries, preserving unrelated SSH configuration.
+1. Stop old hosts. For an installed service, run `dtssh service uninstall`.
+   Run the new `dtssh doctor` on each machine with the original account and
+   data directory. Verify each old tunnel ID before retiring it with
+   `devtunnel delete <tunnel-id>`.
+2. Deleting a tunnel **does not revoke system SSH access**. If you used
+   `--system-sshd`, review `~/.ssh/authorized_keys`. Compare fingerprints
+   with trusted records; a `dtssh-client-` comment alone proves nothing.
+   Remove only confirmed obsolete lines. Keep unrelated keys and config.
+3. Start `dtssh host` or reinstall with `dtssh service install`, without
+   the old `--tunnel`. Version 2 uses `host/service-v2-<alias>.tunnel`.
+   Remove old `host/service-<alias>.tunnel` and `host/service-<alias>.seed`
+   files, `host/authorized_keys` and old client keys only after verifying
+   nothing still uses them.
+4. Run `dtssh discover` on each client to migrate aliases with matching pins.
+   Otherwise check `dtssh host-key` on the host and run `dtssh pair <new-id>
+   --host-key <fingerprint> --alias <name> --replace`. For manual approval,
+   [request and approve](#use-it) each client too.
 
 ## Local regression checks
 

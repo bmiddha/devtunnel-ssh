@@ -100,6 +100,7 @@ CLIENT COMMANDS (run on the machine you connect from):
     identity    Show this client's public key and fingerprint.
     request     Ask hosts to let this client log in (sends its public key).
     pair        Set up 'ssh <alias>' after checking the host's fingerprint.
+                Choose --alias NAME for names outside the dt- namespace.
     list        List the host aliases dtssh currently manages.
     remove      Remove a managed alias and pin, retaining the client identity.
     connect     Thin ssh wrapper: dtssh connect <alias> [ssh args...]
@@ -107,7 +108,7 @@ CLIENT COMMANDS (run on the machine you connect from):
 
 UTILITIES:
     config      Print an already verified pairing's ssh_config block.
-    doctor      Check tools, and whether this machine's saved tunnels still exist.
+    doctor      Check tools, saved tunnels and legacy SSH access (read-only).
     version     Print version.
 
 Automatic approval (the default) trusts your devtunnel account: anyone who can
@@ -130,7 +131,7 @@ EXAMPLES:
     dtssh host --approval manual                       # on the host
     dtssh request                                      # on the client
     dtssh approve <request-id> --fingerprint SHA256:...   # on the host
-    dtssh pair <tunnel-id> --host-key SHA256:...       # on the client
+    dtssh pair <tunnel-id> --host-key SHA256:... --alias <chosen-name>  # on the client
 
 """);
 }

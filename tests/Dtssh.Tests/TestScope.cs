@@ -26,6 +26,7 @@ internal sealed class TestScope : IDisposable
     }
 
     public string Home(string role) => Path.Combine(Root, role);
+    public string Profile(string role) => Path.Combine(Home(role), "profile");
     public string Config(string role) => Path.Combine(Home(role), "ssh config");
 
     public void UseRole(string role)
@@ -76,6 +77,7 @@ internal sealed class TestScope : IDisposable
         {
             ["DTSSH_HOME"] = Home(role),
             ["DTSSH_SSH_CONFIG"] = Config(role),
+            [OperatingSystem.IsWindows() ? "USERPROFILE" : "HOME"] = Profile(role),
             ["DTSSH_DEVTUNNEL"] = FakeCli(),
             ["DTSSH_FAKE_STATE"] = StatePath,
             ["DTSSH_FAKE_LOG"] = LogPath,

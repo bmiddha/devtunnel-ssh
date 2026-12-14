@@ -53,6 +53,11 @@ internal static class Program
                 state.Save(path);
                 break;
             case "list":
+                if (state.ListReply is not null)
+                {
+                    Console.WriteLine(state.ListReply);
+                    return 0;
+                }
                 var label = Option(args, "--labels");
                 Console.WriteLine(JsonSerializer.Serialize(
                     new TunnelList { Tunnels = state.Tunnels.Where(t => t.Labels.Contains(label)).ToArray() },
@@ -90,6 +95,7 @@ internal static class Program
 
 public sealed class SimulationState
 {
+    public string? ListReply { get; set; }
     public int NextId { get; set; } = 1;
     public List<SimulatedTunnel> Tunnels { get; set; } = new();
 

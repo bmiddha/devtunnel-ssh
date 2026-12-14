@@ -104,35 +104,35 @@ internal static class Discover
         return (hosts, skipped);
     }
 
-    // Says which host was skipped, so a user can tell their older dtssh hosts from anything
-    // unexpected. The tunnel ID and alias come from the account, so each is printed only once
-    // it passes the same validation as a pairing's; nothing else from the metadata is shown.
+    // Diagnostics only. Never deserialize a legacy key or accept it for pairing.
+    internal static (bool Legacy, bool HasSeed, string? Alias) Inspect(string? description)
+    {
+        if (description is not { Length: <= 400 }) return default;
+        try
+        {
+            using var doc = JsonDocument.Parse(description);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return default;
+            var legacy = root.TryGetProperty("v", out var v) && v.ValueKind == JsonValueKind.Number &&
+                v.TryGetInt32(out var version) && version == 1;
+            var hasSeed = root.TryGetProperty("k", out var k) && k.ValueKind == JsonValueKind.String && !k.ValueEquals("");
+            string? alias = null;
+            if (root.TryGetProperty("a", out var a) && a.ValueKind == JsonValueKind.String)
+            {
+                alias = a.GetString();
+                try { SshInput.Alias(alias ?? ""); } catch (DtsshException) { alias = null; }
+                if (hasSeed && k.ValueEquals(alias)) alias = null;
+            }
+            return (legacy, hasSeed, alias);
+        }
+        catch (JsonException) { return default; }
+    }
+
     internal static string Skipped(CliTunnel t)
     {
-        var id = DevtunnelCli.FullId(t);
-        string? shownId = id;
-        try { SshInput.TunnelId(id); } catch (DtsshException) { shownId = null; }
-
-        int? version = null;
-        string? alias = null;
-        if (t.Description is { Length: <= 400 } description)
-        {
-            try
-            {
-                using var doc = JsonDocument.Parse(description);
-                if (doc.RootElement.ValueKind == JsonValueKind.Object)
-                {
-                    if (doc.RootElement.TryGetProperty("v", out var v) && v.TryGetInt32(out var n)) version = n;
-                    if (doc.RootElement.TryGetProperty("a", out var a) && a.ValueKind == JsonValueKind.String)
-                    {
-                        alias = a.GetString();
-                        try { SshInput.Alias(alias ?? ""); } catch (DtsshException) { alias = null; }
-                    }
-                }
-            }
-            catch (JsonException) { }
-        }
-
+        string? shownId = DevtunnelCli.FullId(t);
+        try { SshInput.TunnelId(shownId); } catch (DtsshException) { shownId = null; }
+        var (legacy, _, alias) = Inspect(t.Description);
         var which = (alias, shownId) switch
         {
             (not null, not null) => $"{alias} (tunnel {shownId})",
@@ -140,8 +140,8 @@ internal static class Discover
             (not null, null) => $"{alias} (a tunnel with an invalid ID)",
             _ => "a tunnel with an invalid ID",
         };
-        return version == 1
-            ? $"dtssh: skipped {which}: it publishes seed-based version-1 metadata, from an older dtssh; only seed-free version 2 is accepted."
+        return legacy
+            ? $"dtssh: skipped {which}: it publishes seed-based version-1 metadata. Run `dtssh doctor` on the host, retire the old tunnel and re-pair."
             : $"dtssh: skipped {which}: its discovery metadata is invalid or unsupported; only seed-free version 2 is accepted.";
     }
 
