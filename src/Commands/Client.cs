@@ -32,7 +32,15 @@ internal static class DiscoverCommand
 
         // List and validate first: with no valid host there is nothing to set up, so nothing
         // is created, not even a key or a request.
-        var (hosts, skipped) = await Discover.ListAsync(ct).ConfigureAwait(false);
+        var (hosts, skipped, complete) = await Discover.ListAsync(ct).ConfigureAwait(false);
+        var (resolved, countsKnown) = Discover.Resolve(hosts);
+        if (!complete || !countsKnown)
+        {
+            Console.Error.WriteLine("dtssh: incomplete host list; no pairings changed. Retry discovery.");
+            if (listOnly)
+                foreach (var host in hosts) PrintHost(host.Meta.Alias, host, quiet);
+            return 1;
+        }
         if (hosts.Count == 0)
         {
             Console.WriteLine("dtssh: no discoverable hosts found on this devtunnel account.");
@@ -40,23 +48,19 @@ internal static class DiscoverCommand
             return skipped == 0 ? 0 : 1;
         }
 
-        var resolved = Discover.Resolve(hosts);
-        if (resolved.Count == 0)
-        {
-            Console.WriteLine("dtssh: no discoverable hosts (matching tunnels had no dtssh metadata).");
-            return skipped == 0 ? 0 : 1;
-        }
         if (listOnly) return List(resolved, quiet, skipped);
         return await SetUpAsync(resolved, name, quiet, skipped, ct).ConfigureAwait(false);
     }
 
+    private static void PrintHost(string alias, Discover.Host host, bool quiet, string notes = "")
+    {
+        if (quiet) Console.WriteLine(alias);
+        else Console.WriteLine($"dtssh: available {alias,-24} ({host.Meta.User}@ tunnel {host.TunnelId}){notes}");
+    }
+
     private static int List(List<Discover.Resolved> resolved, bool quiet, int skipped)
     {
-        foreach (var r in resolved)
-        {
-            if (quiet) Console.WriteLine(r.Alias);
-            else Console.WriteLine($"dtssh: available {r.Alias,-24} ({r.Host.Meta.User}@ tunnel {r.Host.TunnelId}){Notes(r)}");
-        }
+        foreach (var r in resolved) PrintHost(r.Alias, r.Host, quiet, Notes(r));
         if (!quiet)
             Console.WriteLine("\nTo set these up, run `dtssh discover` without --list. To check a host's key yourself" +
                 "\ninstead, get its fingerprint on the host (dtssh host-key), then run:" +
@@ -67,6 +71,20 @@ internal static class DiscoverCommand
     private static async Task<int> SetUpAsync(
         List<Discover.Resolved> resolved, string name, bool quiet, int problems, CancellationToken ct)
     {
+        // Bare IDs are valid, but never enough to replace a cluster-qualified route.
+        var bare = resolved.Where(r => !r.Host.TunnelId.Contains('.')).ToList();
+        if (bare.Count > 0)
+        {
+            var saved = SshConfigFile.List();
+            foreach (var r in bare)
+            {
+                if (saved.Any(e => e.TunnelId.Contains('.') &&
+                    (e.Alias.Equals(r.Alias, StringComparison.OrdinalIgnoreCase) ||
+                     e.TunnelId.StartsWith(r.Host.TunnelId + ".", StringComparison.OrdinalIgnoreCase))))
+                    throw new DtsshException($"incomplete tunnel ID for {r.Alias}: missing cluster; retry discovery");
+            }
+        }
+
         var client = await KeyStore.EnsureClientIdentityAsync(ct).ConfigureAwait(false);
         var clientKey = SshPublicKey.Parse(client.ReadPublicKey());
 
@@ -327,6 +345,9 @@ same way, if the key pinned for it is the one the host publishes. It never
 changes a pinned key. If a host's key changes, it says so and leaves the
 alias alone until you check the fingerprint on the host and run
 `dtssh pair --replace`.
+
+If the list is incomplete, --list shows the available records, but discovery
+won't change pairings. Retry when the account has a complete list.
 
 The first time, this trusts your devtunnel account for each host's key, as
 upstream dtssh does. It sets up only aliases that start with dt- and have no

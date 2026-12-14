@@ -78,6 +78,8 @@ internal static partial class SshConfigFile
             using var gate = Lock();
             var matches = List().Where(e => e.Alias.Equals(Alias, StringComparison.OrdinalIgnoreCase)).ToList();
             if (matches.Count > 1) throw new DtsshException("duplicate managed aliases; resolve them before pairing");
+            if (expectedPin is not null && !TunnelId.Contains('.') && matches.Any(e => e.TunnelId.Contains('.')))
+                throw new DtsshException("discovery cannot replace a saved tunnel with an ID missing its cluster");
             var (oldKey, pinned) = PinnedKey(Alias);
             if (expectedPin is not null && (!pinned || !SameHostKey(oldKey, expectedPin)))
                 throw new DtsshException("this alias's pinned host key changed while dtssh was updating it; nothing was changed, so run the command again");
