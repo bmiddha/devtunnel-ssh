@@ -63,8 +63,9 @@ whenever you add a host. Once paired, `scp`, `git`, and VS Code Remote-SSH work
 with the alias too.
 
 If a host gets a new tunnel, for example after the old one expires,
-`dtssh discover` moves the alias to it, as long as the host key is the same. It
-never changes a pinned host key or drops a saved cluster. On an incomplete
+`dtssh discover` moves the alias to it, as long as the host key is the same and
+the old tunnel is gone or offline. It never changes a pinned host key, drops a
+saved cluster, or moves a pairing whose tunnel is still listed. On an incomplete
 reply, `dtssh discover --list` shows the available records, but automatic
 pairing waits for a complete list. If a host's key changes, it says so and leaves
 the alias alone until you check the new fingerprint on the host

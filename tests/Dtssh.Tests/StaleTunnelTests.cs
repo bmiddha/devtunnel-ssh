@@ -137,6 +137,159 @@ public sealed class StaleTunnelTests
         Assert.Equal("bare", Assert.Single(SshConfigFile.List()).TunnelId);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OfflineBareTunnelCannotLetAnotherTunnelReplaceTheSavedRoute(bool bareFirst)
+    {
+        using var scope = new TestScope();
+        scope.AddHost("current.usw2", TestScope.Key(1));
+        (await scope.Run("client", "discover")).Succeeded();
+        var before = Snapshot(scope.Home("client"));
+        var bare = HostRow("current", 0);
+        var older = HostRow("older.usw2", 1);
+        var state = SimulationState.Load(scope.StatePath);
+        state.ListReply = bareFirst ? $"[{bare},{older}]" : $"[{older},{bare}]";
+        state.Save(scope.StatePath);
+        var calls = scope.Calls().Count;
+
+        var result = await scope.Run("client", "discover");
+        result.Failed();
+        Assert.Contains("cluster", result.Error);
+        Assert.Equal(before, Snapshot(scope.Home("client")));
+        Assert.Equal(new[] { "list" }, scope.Calls().Skip(calls));
+        var listed = await scope.Run("client", "discover", "--list");
+        listed.Failed();
+        Assert.Contains("missing cluster", listed.Error);
+        Assert.Contains("older.usw2", listed.Output);
+        Assert.DoesNotContain("To set these up", listed.Output);
+        Assert.Equal(before, Snapshot(scope.Home("client")));
+        scope.UseRole("client");
+        Assert.Equal("current.usw2", Assert.Single(SshConfigFile.List()).TunnelId);
+    }
+
+    // Saved pairings are matched by tunnel first, from one read before any write, so a renamed
+    // host keeps its pairing whichever record the list returns first.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ARenamedHostKeepsItsPairingWhenAnotherTunnelPublishesItsOldAlias(bool renamedFirst)
+    {
+        using var scope = new TestScope();
+        scope.AddHost("current.usw2", TestScope.Key(1), "dt-old");
+        (await scope.Run("client", "discover")).Succeeded();
+        scope.UseRole("client");
+        var config = File.ReadAllBytes(scope.Config("client"));
+        var pins = File.ReadAllBytes(SshConfigFile.KnownHostsPath());
+        var renamed = HostRow("current.usw2", null, alias: "dt-new");
+        var older = HostRow("older.usw2", null, alias: "dt-old");
+        var state = SimulationState.Load(scope.StatePath);
+        state.ListReply = renamedFirst ? $"[{renamed},{older}]" : $"[{older},{renamed}]";
+        state.Save(scope.StatePath);
+
+        var listed = await scope.Run("client", "discover", "--list");
+        listed.Failed();
+        Assert.Contains("NOT changed dt-old: tunnel older.usw2 publishes it, but its tunnel current.usw2 is still listed", listed.Error);
+        Assert.DoesNotContain("To set these up", listed.Output);
+        var result = await scope.Run("client", "discover");
+        result.Failed();
+        Assert.Contains("NOT changed dt-old: tunnel older.usw2 publishes it", result.Error);
+        Assert.Contains("ready    dt-old", result.Output);
+        Assert.Equal(config, File.ReadAllBytes(scope.Config("client")));
+        Assert.Equal(pins, File.ReadAllBytes(SshConfigFile.KnownHostsPath()));
+        var entry = Assert.Single(SshConfigFile.List());
+        Assert.Equal(("dt-old", "current.usw2"), (entry.Alias, entry.TunnelId));
+    }
+
+    // A tunnel paired exactly (here under a custom name, by a bare ID) is set up by that
+    // pairing; another saved route for the alias it publishes is not its destination.
+    [Theory]
+    [InlineData("offline-first")]
+    [InlineData("offline-last")]
+    [InlineData("absent")]
+    public async Task AnExactBarePairingIsNotBlockedByAnotherRouteForItsAlias(string listing)
+    {
+        using var scope = new TestScope();
+        scope.AddHost("first.usw2", TestScope.Key(1), "dt-lab");
+        (await scope.Run("client", "discover")).Succeeded();
+        scope.AddHost("second", TestScope.Key(2), "dt-lab");
+        (await scope.Run("client", "pair", "second", "--host-key", SshPublicKey.Parse(TestScope.Key(2)).Fingerprint,
+            "--alias", "spare")).Succeeded();
+        scope.UseRole("client");
+        var config = File.ReadAllBytes(scope.Config("client"));
+        var pins = File.ReadAllBytes(SshConfigFile.KnownHostsPath());
+        var first = HostRow("first.usw2", 0, alias: "dt-lab");
+        var second = HostRow("second", 1, alias: "dt-lab", key: 2);
+        var state = SimulationState.Load(scope.StatePath);
+        state.ListReply = listing switch
+        {
+            "offline-first" => $"[{first},{second}]",
+            "offline-last" => $"[{second},{first}]",
+            _ => $"[{second}]",
+        };
+        state.Save(scope.StatePath);
+
+        var listed = await scope.Run("client", "discover", "--list");
+        listed.Succeeded();
+        Assert.Contains("To set these up", listed.Output);
+        var result = await scope.Run("client", "discover");
+        result.Succeeded();
+        Assert.Contains("ready    spare", result.Output);
+        Assert.DoesNotContain("cluster", result.Error);
+        Assert.Equal(config, File.ReadAllBytes(scope.Config("client")));
+        Assert.Equal(pins, File.ReadAllBytes(SshConfigFile.KnownHostsPath()));
+    }
+
+    // A restarted host moves to its one live replacement once its old tunnel is gone or listed
+    // offline, even when another host publishing the same alias is already paired by name.
+    [Theory]
+    [InlineData("absent", true)]
+    [InlineData("absent", false)]
+    [InlineData("offline", true)]
+    [InlineData("offline", false)]
+    public async Task ARestartedHostMovesWhileAnotherHostSharesItsAlias(string old, bool replacementFirst)
+    {
+        using var scope = new TestScope();
+        scope.AddHost("old.usw2", TestScope.Key(1), "dt-build");
+        (await scope.Run("client", "discover")).Succeeded();
+        scope.AddHost("spare.usw2", TestScope.Key(2), "DT-BUILD");
+        (await scope.Run("client", "pair", "spare.usw2", "--host-key", SshPublicKey.Parse(TestScope.Key(2)).Fingerprint,
+            "--alias", "spare")).Succeeded();
+        scope.UseRole("client");
+        var pins = File.ReadAllBytes(SshConfigFile.KnownHostsPath());
+        var config = File.ReadAllBytes(scope.Config("client"));
+        var replacement = HostRow("new.usw2", 1, alias: "dt-build");
+        var spare = HostRow("spare.usw2", 1, alias: "DT-BUILD", key: 2);
+        var oldRow = old == "offline" ? "," + HostRow("old.usw2", 0, alias: "dt-build") : "";
+        var state = SimulationState.Load(scope.StatePath);
+
+        // While the old tunnel still counts as live, or two live tunnels publish its key, it waits.
+        foreach (var waiting in new[] { HostRow("old.usw2", 1, alias: "dt-build"), HostRow("twin.usw2", 1, alias: "dt-build") })
+        {
+            state.ListReply = $"[{replacement},{spare},{waiting}]";
+            state.Save(scope.StatePath);
+            var result = await scope.Run("client", "discover");
+            result.Failed();
+            Assert.Contains("not yet dt-build", result.Error);
+            Assert.Equal(config, File.ReadAllBytes(scope.Config("client")));
+            Assert.Equal(pins, File.ReadAllBytes(SshConfigFile.KnownHostsPath()));
+        }
+
+        state.ListReply = replacementFirst ? $"[{replacement},{spare}{oldRow}]" : $"[{spare}{oldRow},{replacement}]";
+        state.Save(scope.StatePath);
+        var moved = await scope.Run("client", "discover");
+        moved.Succeeded();
+        Assert.Contains("updated  dt-build", moved.Output);
+        Assert.Contains("ready    spare", moved.Output);
+        Assert.Equal(new[] { ("dt-build", "new.usw2"), ("spare", "spare.usw2") },
+            SshConfigFile.List().Select(e => (e.Alias, e.TunnelId)).Order());
+        Assert.Equal(TestScope.Key(1), SshConfigFile.PinnedKey("dt-build").key);
+        Assert.Equal(TestScope.Key(2), SshConfigFile.PinnedKey("spare").key);
+        (await scope.Run("client", "discover")).Succeeded();
+        Assert.Equal(new[] { ("dt-build", "new.usw2"), ("spare", "spare.usw2") },
+            SshConfigFile.List().Select(e => (e.Alias, e.TunnelId)).Order());
+    }
+
     [Fact]
     public async Task UnknownConnectionCountCannotSelectAnOlderLiveTunnel()
     {
@@ -198,9 +351,9 @@ public sealed class StaleTunnelTests
         Assert.Equal(new[] { "list", "list" }, scope.Calls());
     }
 
-    private static string HostRow(string id, int? connections, string? cluster = null)
+    private static string HostRow(string id, int? connections, string? cluster = null, string alias = "dt-test", byte key = 1)
     {
-        var description = new Discover.Meta("dt-test", 2222, "testuser", TestScope.Key(1), "test-host").Encode();
+        var description = new Discover.Meta(alias, 2222, "testuser", TestScope.Key(key), "test-host").Encode();
         var count = connections is null ? "" : $",\"hostConnections\":{connections}";
         var region = cluster is null ? "" : $",\"clusterId\":\"{cluster}\"";
         return $$"""{"tunnelId":"{{id}}","description":"{{JsonEncodedText.Encode(description)}}"{{count}}{{region}}}""";
