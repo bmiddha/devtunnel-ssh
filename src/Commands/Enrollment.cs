@@ -273,7 +273,7 @@ internal static class EnrollmentCommands
         return 0;
     }
 
-    public static async Task<int> PairAsync(string[] args)
+    public static async Task<int> PairAsync(string[] args, Func<CancellationToken, Task<string>>? ensureCli = null)
     {
         if (Help(args, """
             dtssh pair — set up `ssh <alias>` for one host
@@ -282,8 +282,9 @@ internal static class EnrollmentCommands
                 dtssh pair <tunnel-id> --host-key SHA256:... [--alias NAME] [--replace]
 
             Checks the host key published for that tunnel against the fingerprint
-            you give, then adds an alias to your SSH config and pins the key. If
-            they don't match, nothing changes. This is the stricter alternative to
+            you give, then adds an alias to your SSH config and pins the key.
+            Lookup installs the devtunnel CLI if missing. No SSH state is written
+            before name and fingerprint checks. This is the stricter alternative to
             `dtssh discover`, which pins the key your devtunnel account publishes.
 
             Get the tunnel ID from `dtssh discover --list` or the host's
@@ -309,7 +310,8 @@ internal static class EnrollmentCommands
         var expected = flags.Str("host-key");
         SshPublicKey.ValidateFingerprint(expected);
         if (flags.Has("alias")) SshInput.Alias(flags.Str("alias"));
-        var tunnel = await DevtunnelCli.ShowRequiredAsync(id).ConfigureAwait(false);
+        var binary = await (ensureCli ?? DevtunnelCli.EnsureBinaryAsync)(default).ConfigureAwait(false);
+        var tunnel = await DevtunnelCli.ShowRequiredAsync(id, binary: binary).ConfigureAwait(false);
         if (tunnel.Labels?.Contains(Discover.Label) != true ||
             !Discover.Meta.TryDecode(tunnel.Description, out var meta))
             throw new DtsshException("pair requires valid, seed-free version-2 host metadata; legacy pairing is not supported");

@@ -142,13 +142,14 @@ Approval takes effect for new logins right away.
 **4. On the client**, pair with the host and connect:
 
 ```bash
-dtssh discover --list    # lists hosts and their tunnel IDs; changes nothing
+dtssh discover --list    # lists hosts and their tunnel IDs without pairing
 dtssh pair <tunnel-id> --host-key SHA256:...
 ssh dt-<host>
 ```
 
 Read the fingerprint on the host (`dtssh host-key` or the startup banner).
-If it doesn't match, `pair` changes nothing. Only names starting with `dt-`
+`pair` installs the devtunnel CLI if missing, but leaves SSH state unchanged
+if verification fails or a name is rejected. Only names starting with `dt-`
 followed by letters, digits, `-` or `_` are used by default. For any other
 name, choose an unused SSH destination with `--alias NAME`.
 

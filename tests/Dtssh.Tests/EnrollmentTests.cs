@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Dtssh.Auth;
+using Dtssh.Commands;
 using Dtssh.Discovery;
 using Dtssh.Infra;
 using Dtssh.Json;
@@ -84,6 +85,51 @@ public sealed class EnrollmentTests
         Assert.Equal(TestScope.Key(1), SshConfigFile.PinnedKey(entry.Alias).key);
         Assert.True(File.Exists(KeyStore.ClientIdentityPath));
         HostKey.RequirePairing("host-one.usw2", 2222);
+    }
+
+    [Theory]
+    [InlineData("work.box")]
+    [InlineData("dt-test")]
+    public async Task PairBootstrapsTheLookupToolButNotPairingStateBeforeConsent(string alias)
+    {
+        using var scope = new TestScope();
+        using var cli = scope.InProcess("client");
+        const string id = "test-box.usw2";
+        scope.AddHost(id, TestScope.Key(1), alias);
+        var fingerprint = SshPublicKey.Parse(TestScope.Key(1)).Fingerprint;
+        var executable = DevtunnelCli.ManagedPath();
+        Task<string> InstallFake(CancellationToken _)
+        {
+            Assert.Empty(scope.Calls());
+            Directory.CreateDirectory(Paths.BinDir());
+            File.Copy(TestScope.FakeCli(), executable);
+            foreach (var extension in new[] { ".dll", ".deps.json", ".runtimeconfig.json" })
+            {
+                var file = Path.ChangeExtension(TestScope.FakeCli(), extension);
+                File.Copy(file, Path.Combine(Paths.BinDir(), Path.GetFileName(file)));
+            }
+            return Task.FromResult(executable);
+        }
+
+        string[] args = [id, "--host-key", fingerprint];
+        await Assert.ThrowsAsync<DtsshException>(() =>
+            EnrollmentCommands.PairAsync([.. args, "--alias", "bad name"], InstallFake));
+        Assert.False(Directory.Exists(scope.Home("client")));
+        if (alias == "work.box")
+        {
+            var rejected = await Assert.ThrowsAsync<DtsshException>(() => EnrollmentCommands.PairAsync(args, InstallFake));
+            Assert.Contains("--alias", rejected.Message);
+            Assert.False(Directory.Exists(Paths.ClientDir()));
+            Assert.False(File.Exists(Paths.SshConfigPath()));
+        }
+        else
+        {
+            Assert.Equal(0, await EnrollmentCommands.PairAsync(args, InstallFake));
+            Assert.Equal(alias, Assert.Single(SshConfigFile.List()).Alias);
+            Assert.Equal(TestScope.Key(1), SshConfigFile.PinnedKey(alias).key);
+        }
+        Assert.True(File.Exists(executable));
+        Assert.Equal(new[] { "show" }, scope.Calls());
     }
 
     [Fact]

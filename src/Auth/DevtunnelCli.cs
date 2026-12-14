@@ -217,10 +217,11 @@ internal static class DevtunnelCli
     public static async Task<bool> ExistsAsync(string tunnelId, CancellationToken ct = default)
         => tunnelId.Length > 0 && await ShowAsync(tunnelId, ct).ConfigureAwait(false) is not null;
 
-    public static async Task<CliTunnel> ShowRequiredAsync(string tunnelId, CancellationToken ct = default)
+    public static async Task<CliTunnel> ShowRequiredAsync(
+        string tunnelId, CancellationToken ct = default, string? binary = null)
     {
         SshInput.TunnelId(tunnelId);
-        var r = await Proc.RunAsync(Binary(), new[] { "show", tunnelId, "-j" }, ct).ConfigureAwait(false);
+        var r = await Proc.RunAsync(binary ?? Binary(), new[] { "show", tunnelId, "-j" }, ct).ConfigureAwait(false);
         if (!r.Ok) throw new DtsshException($"devtunnel show failed for {tunnelId}; check your account and connection");
         var tunnel = ParseTunnel(r.Stdout) ?? ParseSkippingText(r.Stdout, ParseTunnel, redact: true)
             ?? throw new DtsshException($"could not parse tunnel details for {tunnelId}");
