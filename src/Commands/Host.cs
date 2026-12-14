@@ -203,7 +203,7 @@ internal static class HostCommand
         try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
     }
 
-    private static void PrintBanner(string tunnelId, Discover.Meta meta, Approval approval)
+    internal static void PrintBanner(string tunnelId, Discover.Meta meta, Approval approval)
     {
         var line = new string('=', 72);
         Console.Write($"\n{line}\n");
@@ -211,21 +211,27 @@ internal static class HostCommand
         Console.Write($"{line}\n\n");
         var fingerprint = SshPublicKey.Parse(meta.HostPub).Fingerprint;
         Console.WriteLine($" Host fingerprint: {fingerprint}");
-        if (approval == Approval.Auto)
+        var defaultAlias = DiscoverCommand.IsDtsshAlias(meta.Alias);
+        if (approval == Approval.Auto && defaultAlias)
         {
             Console.WriteLine(" To set up a client signed in to this devtunnel account, run on it:");
             Console.WriteLine("     dtssh discover");
+        }
+        else
+        {
+            Console.WriteLine(" To pair a client, run this on it, copied from this screen:");
+            var aliasOption = defaultAlias ? "" : $" --alias {meta.Alias}";
+            Console.WriteLine($"     dtssh pair {tunnelId} --host-key {fingerprint}{aliasOption}");
+            Console.WriteLine(" On the client, also run `dtssh request`.");
+        }
+        if (approval == Approval.Auto)
+        {
             Console.WriteLine(" This host approves those clients automatically, within about a minute.");
             Console.WriteLine(" Anyone who can sign in to the devtunnel account can log in here. To");
             Console.WriteLine(" approve each client yourself, start the host with --approval manual.");
         }
         else
-        {
-            Console.WriteLine(" To pair a client, run this on it, copied from this screen:");
-            Console.WriteLine($"     dtssh pair {tunnelId} --host-key {fingerprint}");
-            Console.WriteLine(" Each client also needs approval here: run the dtssh approve command");
-            Console.WriteLine(" that its dtssh request printed.");
-        }
+            Console.WriteLine(" On this host, run the `dtssh approve` command printed by the client.");
         Console.Write($"{line}\n\n");
         Console.Error.WriteLine("dtssh: press Ctrl-C to stop hosting.");
     }
@@ -255,7 +261,7 @@ OPTIONS:
     --port N          loopback port for the dedicated sshd (default 2222)
     --user U          SSH login user (default: current user)
     --alias A         client-side host alias to suggest (default: dt-<hostname>);
-                      `dtssh discover` sets up only dt- names without dots
+                      other names need `dtssh pair --alias` on the client
     --tunnel ID       reuse an existing tunnel id (default: create one)
     --expiration D    tunnel expiration, e.g. 8h or 2d
     --persist         reuse a version-2 tunnel across restarts (services)

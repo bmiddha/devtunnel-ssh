@@ -1,3 +1,4 @@
+using Dtssh.Commands;
 using Dtssh.Discovery;
 using Dtssh.Infra;
 using Dtssh.Keys;
@@ -244,8 +245,72 @@ public sealed class DiscoverTests
 
         // An explicit, verified pairing can still use another name.
         (await scope.Run("client", "pair", "host-plain.usw2", "--host-key",
-            SshPublicKey.Parse(TestScope.Key(4)).Fingerprint)).Succeeded();
+            SshPublicKey.Parse(TestScope.Key(4)).Fingerprint, "--alias", "work-box")).Succeeded();
         Assert.Contains(SshConfigFile.List(), e => e.Alias == "work-box");
+    }
+
+    [Theory]
+    [InlineData("work-box")]
+    [InlineData("dt-")]
+    [InlineData("dt-box.lan")]
+    [InlineData("github.com")]
+    [InlineData("10.0.0.5")]
+    public async Task PairRequiresAnExplicitAliasOutsideTheDiscoveryNamespace(string suggested)
+    {
+        using var scope = new TestScope();
+        scope.AddHost("host-one.usw2", TestScope.Key(1), suggested);
+        var fingerprint = SshPublicKey.Parse(TestScope.Key(1)).Fingerprint;
+        var result = await scope.Run("client", "pair", "host-one.usw2", "--host-key", fingerprint, "--replace");
+        result.Failed();
+        Assert.Contains("--alias", result.Error);
+        Assert.False(Directory.Exists(scope.Home("client")));
+        Assert.Equal(new[] { "show" }, scope.Calls());
+    }
+
+    [Fact]
+    public void HostAdvertisesAnExplicitCustomAliasInBothModes()
+    {
+        var meta = new Discover.Meta("work.box", 2222, "user", TestScope.Key(1), "host");
+        var fingerprint = SshPublicKey.Parse(meta.HostPub).Fingerprint;
+        foreach (var mode in new[] { HostCommand.Approval.Manual, HostCommand.Approval.Auto })
+        {
+            var original = Console.Out;
+            using var text = new StringWriter();
+            Console.SetOut(text);
+            try { HostCommand.PrintBanner("host-one.usw2", meta, mode); }
+            finally { Console.SetOut(original); }
+            Assert.Contains($"dtssh pair host-one.usw2 --host-key {fingerprint} --alias work.box", text.ToString());
+            Assert.Contains("dtssh request", text.ToString());
+        }
+    }
+
+    [Fact]
+    public async Task PairKeepsCustomNamesExplicitWhenReplacingAPin()
+    {
+        using var scope = new TestScope();
+        const string id = "host-one.usw2";
+        scope.AddHost(id, TestScope.Key(1), "work.box");
+        var first = SshPublicKey.Parse(TestScope.Key(1)).Fingerprint;
+        var next = SshPublicKey.Parse(TestScope.Key(2)).Fingerprint;
+        (await scope.Run("client", "pair", id, "--alias", "work.box", "--host-key", next)).Failed();
+        Assert.False(Directory.Exists(scope.Home("client")));
+        (await scope.Run("client", "pair", id, "--alias", "work.box", "--host-key", first)).Succeeded();
+        scope.UseRole("client");
+        var config = File.ReadAllBytes(scope.Config("client"));
+        var pins = File.ReadAllBytes(SshConfigFile.KnownHostsPath());
+        var identity = File.ReadAllBytes(KeyStore.ClientIdentityPath);
+        scope.RemoveTunnel(id);
+        scope.AddHost(id, TestScope.Key(2), "work.box");
+        (await scope.Run("client", "pair", id, "--host-key", next, "--replace")).Failed();
+        (await scope.Run("client", "pair", id, "--host-key", next, "--alias", "work.box")).Failed();
+        Assert.Equal(config, File.ReadAllBytes(scope.Config("client")));
+        Assert.Equal(pins, File.ReadAllBytes(SshConfigFile.KnownHostsPath()));
+        Assert.Equal(identity, File.ReadAllBytes(KeyStore.ClientIdentityPath));
+        var discovery = await scope.Run("client", "discover");
+        discovery.Failed();
+        Assert.Contains("--alias work.box --replace", discovery.Error);
+        (await scope.Run("client", "pair", id, "--host-key", next, "--alias", "work.box", "--replace")).Succeeded();
+        Assert.Equal(TestScope.Key(2), SshConfigFile.PinnedKey("work.box").key);
     }
 
     [Fact]

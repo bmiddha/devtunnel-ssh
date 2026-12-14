@@ -146,9 +146,10 @@ dtssh pair <tunnel-id> --host-key SHA256:...
 ssh dt-<host>
 ```
 
-Copy the host fingerprint from the host's own screen: `dtssh host` prints it,
-along with the whole `pair` command, and so does `dtssh host-key`. If the key the
-host publishes doesn't match it, `pair` changes nothing.
+Read the fingerprint on the host (`dtssh host-key` or the startup banner).
+If it doesn't match, `pair` changes nothing. Only names starting with `dt-`
+followed by letters, digits, `-` or `_` are used by default. For any other
+name, choose an unused SSH destination with `--alias NAME`.
 
 Repeat step 3 on every host the client should reach, and step 4 on the client
 for each of those hosts. A client paired this way can still run
