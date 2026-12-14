@@ -295,8 +295,8 @@ internal static class EnrollmentCommands
 
             OPTIONS:
                 --host-key FP   the host's fingerprint, read on the host (required)
-                --alias NAME    the name to use with ssh (default: the one the host
-                                suggests, usually dt-<host name>)
+                --alias NAME    choose the SSH name; required unless the host suggests
+                                dt- followed by letters, digits, '-' or '_'
                 --replace       replace this alias's existing pairing, such as after
                                 the host's key or tunnel changed; check the new
                                 fingerprint on the host first
@@ -309,12 +309,13 @@ internal static class EnrollmentCommands
         var expected = flags.Str("host-key");
         SshPublicKey.ValidateFingerprint(expected);
         if (flags.Has("alias")) SshInput.Alias(flags.Str("alias"));
-        _ = await DevtunnelCli.EnsureBinaryAsync().ConfigureAwait(false);
         var tunnel = await DevtunnelCli.ShowRequiredAsync(id).ConfigureAwait(false);
         if (tunnel.Labels?.Contains(Discover.Label) != true ||
             !Discover.Meta.TryDecode(tunnel.Description, out var meta))
             throw new DtsshException("pair requires valid, seed-free version-2 host metadata; legacy pairing is not supported");
         SshPublicKey.Parse(meta.HostPub).RequireFingerprint(expected);
+        if (!flags.Has("alias") && !DiscoverCommand.IsDtsshAlias(meta.Alias))
+            throw new DtsshException("choose an SSH name with --alias NAME; only dt- names without dots can be used by default");
         var entry = new SshConfigFile.Entry
         {
             Alias = flags.Str("alias", meta.Alias),

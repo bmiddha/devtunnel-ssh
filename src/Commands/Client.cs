@@ -60,7 +60,7 @@ internal static class DiscoverCommand
         if (!quiet)
             Console.WriteLine("\nTo set these up, run `dtssh discover` without --list. To check a host's key yourself" +
                 "\ninstead, get its fingerprint on the host (dtssh host-key), then run:" +
-                "\n    dtssh pair <tunnel-id> --host-key SHA256:...");
+                "\n    dtssh pair <tunnel-id> --host-key SHA256:... --alias <chosen-name>");
         return skipped == 0 ? 0 : 1;
     }
 
@@ -301,7 +301,8 @@ internal static class DiscoverCommand
     }
 
     private static string AliasOption(Discover.Resolved r, string alias) =>
-        alias.Equals(r.Host.Meta.Alias, StringComparison.OrdinalIgnoreCase) ? "" : $" --alias {alias}";
+        IsDtsshAlias(alias) && alias.Equals(r.Host.Meta.Alias, StringComparison.OrdinalIgnoreCase)
+            ? "" : $" --alias {alias}";
 
     private static void Usage() => Console.Error.Write(
 """
