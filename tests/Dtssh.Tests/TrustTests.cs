@@ -154,6 +154,22 @@ public sealed class TrustTests
     }
 
     [Fact]
+    public void AutomaticUpdateCannotDropAClusterAddedAfterDiscovery()
+    {
+        using var scope = new TestScope();
+        var bare = scope.Entry() with { TunnelId = "sample-tunnel" };
+        bare.Install();
+        var expected = SshConfigFile.PinnedKey(bare.Alias).key;
+        scope.Entry().Install(replace: true);
+        var config = File.ReadAllBytes(Paths.SshConfigPath());
+        var pins = File.ReadAllBytes(SshConfigFile.KnownHostsPath());
+
+        Assert.Throws<DtsshException>(() => bare.Install(replace: true, expectedPin: expected));
+        Assert.Equal(config, File.ReadAllBytes(Paths.SshConfigPath()));
+        Assert.Equal(pins, File.ReadAllBytes(SshConfigFile.KnownHostsPath()));
+    }
+
+    [Fact]
     public void ReplacingTrustIsExplicitAndOrdinaryInstallIsIdempotent()
     {
         using var scope = new TestScope();

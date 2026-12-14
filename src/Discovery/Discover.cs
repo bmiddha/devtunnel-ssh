@@ -63,7 +63,7 @@ internal static class Discover
     }
 
     // A discovered, connectable dtssh tunnel.
-    public sealed record Host(string TunnelId, Meta Meta, int HostConnections)
+    public sealed record Host(string TunnelId, Meta Meta, int? HostConnections)
     {
         public bool Live => HostConnections > 0;
 
@@ -83,27 +83,34 @@ internal static class Discover
     public sealed record Resolved(string Alias, Host Host, bool Ambiguous, bool Unconfirmed);
 
     // Enumerates dtssh-labelled tunnels and decodes their pairing metadata.
-    public static async Task<(List<Host> hosts, int skipped)> ListAsync(CancellationToken ct = default)
+    public static async Task<(List<Host> hosts, int skipped, bool complete)> ListAsync(CancellationToken ct = default)
     {
-        var tuns = await DevtunnelCli.ListByLabelAsync(Label, ct).ConfigureAwait(false);
+        var listing = await DevtunnelCli.ListWithStatusAsync(Label, ct).ConfigureAwait(false);
+        var complete = listing.Complete;
         var hosts = new List<Host>();
         var skipped = 0;
-        foreach (var t in tuns)
+        foreach (var t in listing.Tunnels)
         {
-            if (string.IsNullOrWhiteSpace(t.Description))
-                throw new DtsshException("incomplete devtunnel list reply: missing host metadata; retry discovery");
             if (!Meta.TryDecode(t.Description, out var m))
             {
+                if (string.IsNullOrWhiteSpace(t.Description)) complete = false;
                 Console.Error.WriteLine(Skipped(t));
                 skipped++;
                 continue;
             }
             var id = DevtunnelCli.FullId(t);
-            SshInput.TunnelId(id);
+            try { SshInput.TunnelId(id); }
+            catch (DtsshException)
+            {
+                Console.Error.WriteLine("dtssh: skipped a host with an invalid tunnel ID.");
+                complete = false;
+                continue;
+            }
+            if (t.HostConnections < 0) complete = false;
             hosts.Add(new Host(id, m, t.HostConnections));
         }
         Log.Debugf("discover: found {0} dtssh host(s)", hosts.Count);
-        return (hosts, skipped);
+        return (hosts, skipped, complete);
     }
 
     // Diagnostics only. Never deserialize a legacy key or accept it for pairing.
@@ -155,17 +162,22 @@ internal static class Discover
     }
 
     // Deduplicates discovered hosts by alias so one alias maps to one tunnel.
-    // The service's hostConnections count lags a few seconds after a host
-    // connects, so a live tunnel may still report zero. Resolve never hides a
-    // candidate outright: confirmed-live tunnels drop their zero-count siblings;
-    // if no candidate is confirmed live, all are wired up but flagged Unconfirmed.
-    public static List<Resolved> Resolve(IReadOnlyList<Host> hosts)
+    // A live tunnel supersedes zero-count siblings, but a missing count is
+    // not zero. Without a clear choice, keep the list for diagnostics only.
+    public static (List<Resolved> resolved, bool complete) Resolve(IReadOnlyList<Host> hosts)
     {
         var (byAlias, order) = GroupByAlias(hosts);
         var resolved = new List<Resolved>();
+        var complete = true;
         foreach (var a in order)
         {
             var group = byAlias[a];
+            if (group.Count > 1 && group.Any(h => h.HostConnections is null))
+            {
+                Console.Error.WriteLine($"dtssh: cannot choose a tunnel for {a}: missing host connection count.");
+                complete = false;
+                continue;
+            }
             var live = group.Where(h => h.Live).ToList();
             var candidates = live;
             var unconfirmed = false;
@@ -179,7 +191,7 @@ internal static class Discover
             foreach (var h in candidates)
                 resolved.Add(new Resolved(a + "-" + h.ShortId(), h, true, unconfirmed));
         }
-        return resolved;
+        return (resolved, complete);
     }
 
     // Returns tunnels that are definitively dead leftovers (offline duplicates of
@@ -193,14 +205,14 @@ internal static class Discover
         {
             var group = byAlias[a];
             if (!group.Any(h => h.Live)) continue;
-            stale.AddRange(group.Where(h => !h.Live));
+            stale.AddRange(group.Where(h => h.HostConnections == 0));
         }
         return stale;
     }
 
     private static (Dictionary<string, List<Host>>, List<string>) GroupByAlias(IReadOnlyList<Host> hosts)
     {
-        var byAlias = new Dictionary<string, List<Host>>();
+        var byAlias = new Dictionary<string, List<Host>>(StringComparer.OrdinalIgnoreCase);
         var order = new List<string>();
         foreach (var h in hosts)
         {

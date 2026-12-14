@@ -3,6 +3,7 @@ using Dtssh.Auth;
 using Dtssh.Commands;
 using Dtssh.Discovery;
 using Dtssh.Keys;
+using Dtssh.Ssh;
 using FakeDevtunnel;
 
 namespace Dtssh.Tests;
@@ -92,6 +93,117 @@ public sealed class StaleTunnelTests
             Assert.Equal(id, File.ReadAllText(SavedRequest(scope)).Trim());
             Assert.Equal(1, scope.Calls().Count(c => c == "create"));
         }
+    }
+
+    [Fact]
+    public async Task DiscoveryNeverDropsASavedCluster()
+    {
+        using var scope = new TestScope();
+        scope.AddHost("current.usw2", TestScope.Key(1));
+        (await scope.Run("client", "discover")).Succeeded();
+        var before = Snapshot(scope.Home("client"));
+        var state = SimulationState.Load(scope.StatePath);
+        var calls = scope.Calls().Count;
+        foreach (var id in new[] { "current", "other" })
+        {
+            state.ListReply = $"[{HostRow(id, 1)}]";
+            state.Save(scope.StatePath);
+            var result = await scope.Run("client", "discover");
+            result.Failed();
+            Assert.Contains("cluster", result.Error);
+            Assert.Equal(before, Snapshot(scope.Home("client")));
+        }
+        Assert.Equal(new[] { "list", "list" }, scope.Calls().Skip(calls));
+
+        scope.UseRole("client");
+        state.ListReply = $"[{HostRow("current", null, "usw2")}]";
+        state.Save(scope.StatePath);
+        (await scope.Run("client", "discover")).Succeeded();
+        Assert.Equal(before, Snapshot(scope.Home("client")));
+        state.ListReply = $"[{HostRow("next", 1, "use2")}]";
+        state.Save(scope.StatePath);
+        (await scope.Run("client", "discover")).Succeeded();
+        Assert.Equal("next.use2", Assert.Single(SshConfigFile.List()).TunnelId);
+    }
+
+    [Fact]
+    public async Task SingleBareHostWithoutACountCanStillBePaired()
+    {
+        using var scope = new TestScope();
+        new SimulationState { ListReply = $"[{HostRow("bare", null)}]" }.Save(scope.StatePath);
+        (await scope.Run("client", "discover")).Succeeded();
+        (await scope.Run("client", "discover")).Succeeded();
+        scope.UseRole("client");
+        Assert.Equal("bare", Assert.Single(SshConfigFile.List()).TunnelId);
+    }
+
+    [Fact]
+    public async Task UnknownConnectionCountCannotSelectAnOlderLiveTunnel()
+    {
+        using var scope = new TestScope();
+        scope.AddHost("current.usw2", TestScope.Key(1));
+        (await scope.Run("client", "discover")).Succeeded();
+        var before = Snapshot(scope.Home("client"));
+        var state = SimulationState.Load(scope.StatePath);
+        var calls = scope.Calls().Count;
+        var current = HostRow("current.usw2", null);
+        var older = HostRow("older.usw2", 1);
+        foreach (var reply in new[] { $"[{current},{older}]", $"[{older},{current}]" })
+        {
+            state.ListReply = reply;
+            state.Save(scope.StatePath);
+            var result = await scope.Run("client", "discover");
+            result.Failed();
+            Assert.Contains("connection count", result.Error);
+            var list = await scope.Run("client", "discover", "--list");
+            list.Failed();
+            Assert.Contains("current.usw2", list.Output);
+            Assert.Contains("older.usw2", list.Output);
+            Assert.Equal(before, Snapshot(scope.Home("client")));
+        }
+        Assert.Equal(new[] { "list", "list", "list", "list" }, scope.Calls().Skip(calls));
+
+        state.ListReply = $"[{HostRow("current.usw2", 0)},{older}]";
+        state.Save(scope.StatePath);
+        (await scope.Run("client", "discover")).Succeeded();
+        scope.UseRole("client");
+        Assert.Equal("older.usw2", Assert.Single(SshConfigFile.List()).TunnelId);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PartialDiscoveryStillListsValidHostsAndWarnsAboutOldOnes(bool missingFirst)
+    {
+        using var scope = new TestScope();
+        var good = HostRow("good.usw2", 1);
+        var old = JsonSerializer.Serialize(OldTunnel("old.usw2"), FakeJson.Default.SimulatedTunnel);
+        const string missing = """{"tunnelId":"other.usw2"}""";
+        var reply = missingFirst ? $"[{missing},{good},{old}]" : $"[{old},{good},{missing}]";
+        new SimulationState { ListReply = reply }.Save(scope.StatePath);
+        var listed = await scope.Run("client", "discover", "--list");
+        listed.Failed();
+        Assert.Contains("available dt-test", listed.Output);
+        Assert.Contains("good.usw2", listed.Output);
+        Assert.Contains("incomplete", listed.Error);
+        Assert.Contains("old.usw2", listed.Error);
+        Assert.Contains("version-1", listed.Error);
+        AssertRedacted(listed);
+        var setup = await scope.Run("client", "discover");
+        setup.Failed();
+        Assert.Contains("incomplete", setup.Error);
+        Assert.Contains("version-1", setup.Error);
+        AssertRedacted(setup);
+        Assert.False(Directory.Exists(scope.Home("client")));
+        Assert.Equal(new[] { "list", "list" }, scope.Calls());
+    }
+
+    private static string HostRow(string id, int? connections, string? cluster = null)
+    {
+        var description = new Discover.Meta("dt-test", 2222, "testuser", TestScope.Key(1), "test-host").Encode();
+        var count = connections is null ? "" : $",\"hostConnections\":{connections}";
+        var region = cluster is null ? "" : $",\"clusterId\":\"{cluster}\"";
+        return $$"""{"tunnelId":"{{id}}","description":"{{JsonEncodedText.Encode(description)}}"{{count}}{{region}}}""";
     }
 
     [Fact]

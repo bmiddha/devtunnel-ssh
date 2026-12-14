@@ -19,7 +19,7 @@ internal sealed class CliTunnel
     [JsonPropertyName("clusterId")] public string? ClusterId { get; set; }
     [JsonPropertyName("labels")] public string[]? Labels { get; set; }
     [JsonPropertyName("description")] public string? Description { get; set; }
-    [JsonPropertyName("hostConnections")] public int HostConnections { get; set; }
+    [JsonPropertyName("hostConnections")] public int? HostConnections { get; set; }
 }
 
 // `devtunnel show <id> -j` wraps the tunnel under "tunnel".

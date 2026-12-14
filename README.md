@@ -64,7 +64,9 @@ with the alias too.
 
 If a host gets a new tunnel, for example after the old one expires,
 `dtssh discover` moves the alias to it, as long as the host key is the same. It
-never changes a pinned host key. If a host's key changes, it says so and leaves
+never changes a pinned host key or drops a saved cluster. On an incomplete
+reply, `dtssh discover --list` shows the available records, but automatic
+pairing waits for a complete list. If a host's key changes, it says so and leaves
 the alias alone until you check the new fingerprint on the host
 (`dtssh host-key`) and run
 `dtssh pair <tunnel-id> --host-key SHA256:... --alias <name> --replace`.
