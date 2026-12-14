@@ -82,6 +82,11 @@ public sealed class DiscoverTests
         newTunnel.Failed();
         Assert.Contains("NOT changed dt-test", newTunnel.Error);
         Assert.Contains("dtssh pair host-two.usw2 --host-key <fingerprint shown on the host> --replace", newTunnel.Error);
+        var listed = await scope.Run("client", "discover", "--list");
+        listed.Failed();
+        Assert.Contains("refused   dt-test", listed.Output);
+        Assert.Contains("dtssh pair host-two.usw2 --host-key <fingerprint shown on the host> --replace", listed.Error);
+        Assert.DoesNotContain("To set these up", listed.Output);
         Assert.Equal(config, File.ReadAllBytes(Paths.SshConfigPath()));
         Assert.Equal(pins, File.ReadAllBytes(SshConfigFile.KnownHostsPath()));
 

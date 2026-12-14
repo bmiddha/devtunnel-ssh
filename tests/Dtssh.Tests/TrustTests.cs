@@ -170,6 +170,24 @@ public sealed class TrustTests
     }
 
     [Fact]
+    public void AutomaticUpdateCannotUndoAMoveMadeMeanwhile()
+    {
+        using var scope = new TestScope();
+        var entry = scope.Entry();
+        entry.Install();
+        var pin = SshConfigFile.PinnedKey(entry.Alias).key;
+        (entry with { TunnelId = "moved.usw2" }).Install(replace: true, expectedPin: pin, expectedTunnel: entry.TunnelId);
+        var config = File.ReadAllBytes(Paths.SshConfigPath());
+        var pins = File.ReadAllBytes(SshConfigFile.KnownHostsPath());
+
+        Assert.Throws<DtsshException>(() =>
+            (entry with { Port = 2200 }).Install(replace: true, expectedPin: pin, expectedTunnel: entry.TunnelId));
+        Assert.Equal(config, File.ReadAllBytes(Paths.SshConfigPath()));
+        Assert.Equal(pins, File.ReadAllBytes(SshConfigFile.KnownHostsPath()));
+        Assert.Equal("moved.usw2", Assert.Single(SshConfigFile.List()).TunnelId);
+    }
+
+    [Fact]
     public void ReplacingTrustIsExplicitAndOrdinaryInstallIsIdempotent()
     {
         using var scope = new TestScope();

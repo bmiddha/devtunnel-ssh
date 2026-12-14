@@ -67,9 +67,10 @@ internal static partial class SshConfigFile
         }
 
         // Only explicit pairing may install or replace a trusted binding. With expectedPin, the
-        // alias's pin must still be that key once the lock is held: discover passes the pin it
-        // compared, so a `pair --replace` running meanwhile can't be undone by it.
-        public string Install(bool replace = false, string? expectedPin = null)
+        // alias's pin must still be that key once the lock is held, and with expectedTunnel, its
+        // saved tunnel must still be that one: discover passes what it planned from, so a
+        // `pair --replace` or another discover running meanwhile can't be undone by it.
+        public string Install(bool replace = false, string? expectedPin = null, string? expectedTunnel = null)
         {
             var block = Block();
             var cfgPath = Paths.SshConfigPath();
@@ -78,6 +79,9 @@ internal static partial class SshConfigFile
             using var gate = Lock();
             var matches = List().Where(e => e.Alias.Equals(Alias, StringComparison.OrdinalIgnoreCase)).ToList();
             if (matches.Count > 1) throw new DtsshException("duplicate managed aliases; resolve them before pairing");
+            if (expectedTunnel is not null &&
+                (matches.Count != 1 || !matches[0].TunnelId.Equals(expectedTunnel, StringComparison.OrdinalIgnoreCase)))
+                throw new DtsshException("this alias's pairing changed while dtssh was updating it; nothing was changed, so run the command again");
             if (expectedPin is not null && !TunnelId.Contains('.') && matches.Any(e => e.TunnelId.Contains('.')))
                 throw new DtsshException("discovery cannot replace a saved tunnel with an ID missing its cluster");
             var (oldKey, pinned) = PinnedKey(Alias);

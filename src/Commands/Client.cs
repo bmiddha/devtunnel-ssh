@@ -38,7 +38,13 @@ internal static class DiscoverCommand
         {
             Console.Error.WriteLine("dtssh: incomplete host list; no pairings changed. Retry discovery.");
             if (listOnly)
-                foreach (var host in hosts) PrintHost(host.Meta.Alias, host, quiet);
+            {
+                foreach (var host in hosts)
+                {
+                    if (quiet) Console.WriteLine(host.Meta.Alias);
+                    else PrintHost("available", host.Meta.Alias, host);
+                }
+            }
             return 1;
         }
         if (hosts.Count == 0)
@@ -49,39 +55,34 @@ internal static class DiscoverCommand
         }
 
         var plan = Plan(hosts, resolved);
-        if (plan.Any(p => p.Step == Step.Unknown))
+        if (listOnly) return List(plan, quiet, skipped);
+        var unknown = plan.Where(p => p.Step == Step.Unknown).Select(p => p.Reason).Distinct().ToList();
+        if (unknown.Count > 0)
         {
-            foreach (var p in plan.Where(p => p.Step == Step.Unknown)) Console.Error.WriteLine(p.Reason);
-            if (listOnly)
-                foreach (var p in plan) PrintHost(p.R.Alias, p.R.Host, quiet, Notes(p.R));
+            foreach (var reason in unknown) Console.Error.WriteLine(reason);
             return 1;
         }
-        if (listOnly) return List(plan, quiet, skipped);
         return await SetUpAsync(plan, name, quiet, skipped, ct).ConfigureAwait(false);
     }
 
     internal enum Step { SetUp, Offline, Wait, Conflict, Unknown }
 
     // A resolved host, the saved pairing it would update (null for a new one), and why not, if not.
+    // R.Alias is the alias it ends up with: a saved pairing keeps its own name.
     internal sealed record Planned(Discover.Resolved R, Step Step, SshConfigFile.ManagedEntry? Target, string Reason = "");
 
-    // Decides which saved pairing each listed host may update, from one read of the pairings and
-    // pins taken before anything is written, so setup and --list agree and list order doesn't
-    // matter. A host updates the pairing for its own tunnel. Otherwise it may take over the
-    // pairing for its alias only if that pairing's tunnel is gone or listed offline, and no other
-    // listed host is bound to it. An ID without its cluster never stands in for a saved one with.
-    internal static List<Planned> Plan(
-        IReadOnlyList<Discover.Host> hosts, IReadOnlyList<Discover.Resolved> resolved)
+    // Decides which saved pairing each listed host may update, from one read of the pairings taken
+    // before anything is written, so setup and --list agree and list order doesn't matter. A host
+    // updates the pairing for its own tunnel. Otherwise it may take over the pairing for its alias
+    // only if no other listed tunnel may still be using it: one is, unless it's shown offline
+    // (zero host connections). A tunnel shown offline then gives up its pairing to the host taking
+    // it over and is planned like any unpaired host. An ID without its cluster never stands in for
+    // a saved one with, and no pairing gets two updates.
+    internal static List<Planned> Plan(IReadOnlyList<Discover.Host> hosts, IReadOnlyList<Discover.Resolved> resolved)
     {
         const StringComparison ic = StringComparison.OrdinalIgnoreCase;
         var entries = SshConfigFile.List();
-        var pins = entries.Select(e => e.Alias).Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(a => a, SshConfigFile.PinnedKey, StringComparer.OrdinalIgnoreCase);
-        var active = resolved.Select(r => r.Host.TunnelId).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var plan = new List<Planned>();
-
-        static Planned Unknown(Discover.Resolved r) => new(r, Step.Unknown, null,
-            $"dtssh: incomplete tunnel ID for {r.Alias} (tunnel {r.Host.TunnelId}): missing cluster; no pairings changed. Retry discovery.");
+        var pins = new Dictionary<string, (string key, bool ok)>(StringComparer.OrdinalIgnoreCase);
 
         static string Name(string id) => id.Split('.')[0];
         static bool Bare(string id) => !id.Contains('.');
@@ -89,40 +90,52 @@ internal static class DiscoverCommand
         static bool SameTunnel(string saved, string listed) => saved.Equals(listed, ic) ||
             ((Bare(saved) || Bare(listed)) && Name(saved).Equals(Name(listed), ic));
         static bool Uncertain(string saved, string listed) => !Bare(saved) && Bare(listed);
-        bool PinMatches(SshConfigFile.ManagedEntry e, Discover.Host h) =>
-            pins[e.Alias].ok && SshConfigFile.SameHostKey(pins[e.Alias].key, h.Meta.HostPub);
+        // Pins are read only for the pairings consulted, so a saved block dtssh can't read (with an
+        // invalid alias, say) doesn't stop discovery of other hosts. Its pin counts as no pin.
+        bool PinMatches(SshConfigFile.ManagedEntry e, Discover.Host h)
+        {
+            if (!pins.TryGetValue(e.Alias, out var pin))
+            {
+                try { pin = SshConfigFile.PinnedKey(e.Alias); }
+                catch (DtsshException) { pin = ("", false); }
+                pins[e.Alias] = pin;
+            }
+            try { return pin.ok && SshConfigFile.SameHostKey(pin.key, h.Meta.HostPub); }
+            catch (DtsshException) { return false; }
+        }
         SshConfigFile.ManagedEntry? Bound(string id) =>
             entries.FirstOrDefault(e => e.TunnelId.Equals(id, ic)) ??
             entries.FirstOrDefault(e => SameTunnel(e.TunnelId, id));
-        // Whether a saved pairing is free to follow another tunnel: "" if so, else the listed
-        // tunnel still bound to it, or null when a missing cluster makes that unknowable.
-        string? Holder(SshConfigFile.ManagedEntry e, Discover.Host h)
+        // Updating a saved pairing keeps its name, which may differ from the published one.
+        static Planned Set(Discover.Resolved r, SshConfigFile.ManagedEntry target) => new(
+            r with { Alias = target.Alias, Ambiguous = r.Ambiguous && target.Alias.Equals(r.Alias, ic) }, Step.SetUp, target);
+        static Planned Unknown(Discover.Resolved r, Discover.Host incomplete, SshConfigFile.ManagedEntry saved) =>
+            new(r, Step.Unknown, saved,
+                $"dtssh: incomplete tunnel ID {incomplete.TunnelId} for {incomplete.Meta.Alias}: missing cluster, so " +
+                $"{saved.Alias} (tunnel {saved.TunnelId}) is left as it is; no pairings changed. Retry discovery.");
+        // Another listed tunnel, not shown offline, that may still use saved pairing e; or a listed
+        // ID that, missing its cluster, may be its tunnel. The second wins, whatever the order.
+        (Discover.Host? holder, Discover.Host? incomplete) Holder(SshConfigFile.ManagedEntry e, Discover.Host h)
         {
-            if (Bare(h.TunnelId) && !Bare(e.TunnelId)) return null;
+            if (Bare(h.TunnelId) && !Bare(e.TunnelId)) return (null, h);
+            Discover.Host? holder = null;
             foreach (var other in hosts)
             {
                 if (ReferenceEquals(other, h) || !SameTunnel(e.TunnelId, other.TunnelId)) continue;
-                if (Uncertain(e.TunnelId, other.TunnelId)) return null;
-                if (active.Contains(other.TunnelId)) return other.TunnelId;
+                if (Uncertain(e.TunnelId, other.TunnelId)) return (null, other);
+                if (other.HostConnections != 0) holder ??= other;
             }
-            return "";
+            return (holder, null);
         }
 
-        foreach (var r in resolved)
+        Planned Decide(Discover.Resolved r, bool released)
         {
             var h = r.Host;
             var id = h.TunnelId;
             if (r.Ambiguous && r.Unconfirmed)
-            {
-                plan.Add(new Planned(r, Step.Offline, entries.FirstOrDefault(e => e.TunnelId.Equals(id, ic))));
-                continue;
-            }
-            if (Bound(id) is { } own)
-            {
-                if (Uncertain(own.TunnelId, id)) plan.Add(Unknown(r));
-                else plan.Add(new Planned(r, Step.SetUp, own));
-                continue;
-            }
+                return new(r, Step.Offline, released ? null : entries.FirstOrDefault(e => e.TunnelId.Equals(id, ic)));
+            if (!released && Bound(id) is { } own)
+                return Uncertain(own.TunnelId, id) ? Unknown(r, h, own) : Set(r, own);
             var target = entries.FirstOrDefault(e => e.Alias.Equals(r.Alias, ic));
             if (target is null && r.Ambiguous)
             {
@@ -130,67 +143,107 @@ internal static class DiscoverCommand
                 // second host, so it takes the plain alias rather than a suffixed one, once its
                 // old tunnel is gone or offline and no other live tunnel publishes that key.
                 var plain = entries.FirstOrDefault(e => e.Alias.Equals(h.Meta.Alias, ic));
-                if (plain is null || !PinMatches(plain, h))
-                {
-                    plan.Add(new Planned(r, Step.SetUp, null));
-                    continue;
-                }
-                var holder = Holder(plain, h);
+                if (plain is null || !PinMatches(plain, h)) return new(r, Step.SetUp, null);
+                var (holder, incomplete) = Holder(plain, h);
+                if (incomplete is not null) return Unknown(r, incomplete, plain);
                 var keyed = resolved.Count(o => o.Ambiguous && !o.Unconfirmed &&
                     o.Host.Meta.Alias.Equals(h.Meta.Alias, ic) && Bound(o.Host.TunnelId) is null && PinMatches(plain, o.Host));
-                if (holder is null) plan.Add(Unknown(r));
-                else if (holder.Length == 0 && keyed == 1)
-                    plan.Add(new Planned(r with { Alias = plain.Alias, Ambiguous = false }, Step.SetUp, plain));
-                else
-                    plan.Add(new Planned(r, Step.Wait, plain, holder.Length > 0
-                        ? $"dtssh: not yet {plain.Alias}: tunnel {id} has the host key pinned for it, and its tunnel " +
-                          $"{holder} is also still listed as live. If the host just moved to a new tunnel, run `dtssh discover` " +
-                          "again in a moment."
-                        : $"dtssh: not yet {plain.Alias}: {keyed} live tunnels publish the host key pinned for it. Once only " +
-                          "one is left, run `dtssh discover` again."));
-                continue;
+                if (holder is null && keyed == 1) return Set(r, plain);
+                return new(r, Step.Wait, plain, holder is not null
+                    ? $"dtssh: not yet {plain.Alias}: tunnel {id} has the host key pinned for it, and its tunnel " +
+                      $"{holder.TunnelId} is still listed and not shown offline. If the host just moved to a new tunnel, " +
+                      "run `dtssh discover` again in a moment."
+                    : $"dtssh: not yet {plain.Alias}: {keyed} live tunnels publish the host key pinned for it. Once only " +
+                      "one is left, run `dtssh discover` again.");
             }
-            if (target is null)
+            if (target is null) return new(r, Step.SetUp, null);
+            var (holds, partial) = Holder(target, h);
+            if (partial is not null) return Unknown(r, partial, target);
+            if (holds is null) return Set(r, target);
+            return new(r, Step.Conflict, target,
+                $"dtssh: NOT changed {target.Alias}: tunnel {id} publishes it, but its tunnel {holds.TunnelId} is still listed " +
+                $"and not shown offline. To use tunnel {id}, check its fingerprint on the host (dtssh host-key), then run:\n" +
+                $"           dtssh pair {id} --host-key <fingerprint shown on the host> --alias dt-<name>");
+        }
+
+        var plan = resolved.Select(r => Decide(r, released: false)).ToList();
+        var released = new bool[plan.Count];
+        for (var changed = true; changed;)
+        {
+            changed = false;
+            var taken = plan.Where(p => p.Step == Step.SetUp && p.Target is { } t && !ReferenceEquals(Bound(p.R.Host.TunnelId), t))
+                .Select(p => (object)p.Target!).ToHashSet(ReferenceEqualityComparer.Instance);
+            for (var i = 0; i < plan.Count; i++)
             {
-                plan.Add(new Planned(r, Step.SetUp, null));
-                continue;
+                if (released[i] || plan[i].Target is not { } t || !taken.Contains(t) ||
+                    !ReferenceEquals(Bound(resolved[i].Host.TunnelId), t)) continue;
+                released[i] = changed = true;
+                plan[i] = Decide(resolved[i], released: true);
             }
-            switch (Holder(target, h))
-            {
-                case null: plan.Add(Unknown(r)); break;
-                case "": plan.Add(new Planned(r, Step.SetUp, target)); break;
-                case var holder:
-                    plan.Add(new Planned(r, Step.Conflict, target,
-                        $"dtssh: NOT changed {target.Alias}: tunnel {id} publishes it, but its tunnel {holder} is still listed. " +
-                        $"To use tunnel {id}, check its fingerprint on the host (dtssh host-key), then run:\n" +
-                        $"           dtssh pair {id} --host-key <fingerprint shown on the host> --alias dt-<name>"));
-                    break;
-            }
+        }
+
+        // If several tunnels would update one saved pairing, none does.
+        foreach (var group in plan.Select((p, i) => (p, i))
+                     .Where(x => x.p.Step == Step.SetUp && x.p.Target is not null)
+                     .GroupBy(x => (object)x.p.Target!, ReferenceEqualityComparer.Instance)
+                     .Where(g => g.Count() > 1).ToList())
+        {
+            var ids = string.Join(", ", group.Select(x => x.p.R.Host.TunnelId));
+            foreach (var (p, i) in group)
+                plan[i] = p with
+                {
+                    Step = Step.Conflict,
+                    Reason = $"dtssh: NOT changed {p.Target!.Alias}: tunnels {ids} would each update it. Check the host's " +
+                        "fingerprint on the host (dtssh host-key), then pair the right tunnel with `dtssh pair`.",
+                };
         }
         return plan;
     }
 
-    private static void PrintHost(string alias, Discover.Host host, bool quiet, string notes = "")
+    private static void PrintHost(string verb, string alias, Discover.Host host, string notes = "") =>
+        Console.WriteLine($"dtssh: {verb,-9} {alias,-24} ({host.Meta.User}@ tunnel {host.TunnelId}){notes}");
+
+    // What --list shows for a planned host: the alias it has or would get, and why setup refuses
+    // it, if it does. Setup decisions are previewed by SetUpHost itself, without writing.
+    private static (string verb, string alias, string? reason) Preview(Planned p)
     {
-        if (quiet) Console.WriteLine(alias);
-        else Console.WriteLine($"dtssh: available {alias,-24} ({host.Meta.User}@ tunnel {host.TunnelId}){notes}");
+        var r = p.R;
+        switch (p.Step)
+        {
+            case Step.Offline: return ("offline", p.Target?.Alias ?? r.Host.Meta.Alias, null);
+            case Step.Wait: return ("waiting", p.Target?.Alias ?? r.Alias, p.Reason);
+            case Step.Conflict: return ("refused", p.Target?.Alias ?? r.Alias, p.Reason);
+            case Step.Unknown: return ("unknown", p.Target?.Alias ?? r.Host.Meta.Alias, p.Reason);
+        }
+        try
+        {
+            var outcome = SetUpHost(r, p.Target, dryRun: true);
+            return Refusal(outcome, r) is { } refusal ? ("refused", outcome.Alias, refusal) : ("available", outcome.Alias, null);
+        }
+        catch (DtsshException e) { return ("refused", r.Alias, $"dtssh: skipped {r.Alias} (tunnel {r.Host.TunnelId}): {e.Message}"); }
     }
 
     private static int List(List<Planned> plan, bool quiet, int skipped)
     {
-        var refused = 0;
+        var problems = 0;
+        var reported = new HashSet<string>(StringComparer.Ordinal);
         foreach (var p in plan)
         {
-            PrintHost(p.R.Alias, p.R.Host, quiet, Notes(p.R));
-            if (p.Step is not (Step.Wait or Step.Conflict)) continue;
-            refused++;
-            Console.Error.WriteLine(p.Reason);
+            var (verb, alias, reason) = Preview(p);
+            if (!quiet)
+                PrintHost(verb, alias, p.R.Host,
+                    Notes(p.R with { Alias = alias, Ambiguous = p.R.Ambiguous && alias.Equals(p.R.Alias, StringComparison.OrdinalIgnoreCase) }));
+            else if (verb == "available" || (verb == "offline" && p.Target is not null))
+                Console.WriteLine(alias);
+            if (reason is null) continue;
+            problems++;
+            if (reported.Add(reason)) Console.Error.WriteLine(reason);
         }
-        if (!quiet && refused == 0)
+        if (!quiet && problems == 0)
             Console.WriteLine("\nTo set these up, run `dtssh discover` without --list. To check a host's key yourself" +
                 "\ninstead, get its fingerprint on the host (dtssh host-key), then run:" +
                 "\n    dtssh pair <tunnel-id> --host-key SHA256:... --alias <chosen-name>");
-        return skipped + refused == 0 ? 0 : 1;
+        return skipped + problems == 0 ? 0 : 1;
     }
 
     private static async Task<int> SetUpAsync(
@@ -252,27 +305,9 @@ internal static class DiscoverCommand
                     usable.Add(r with { Alias = alias });
                     if (!quiet) Console.WriteLine($"dtssh: updated  {alias,-24} from an older dtssh: now uses tunnel {id} and this client's own key (same host key){Notes(r)}");
                     break;
-                case SetUpResult.KeyChanged:
+                default:
                     problems++;
-                    Console.Error.WriteLine(
-                        $"dtssh: NOT changed {alias}: tunnel {id} publishes host key {hostKey}, not the key pinned for it.\n" +
-                        "       If that host's key really changed, check its fingerprint on the host (dtssh host-key), then run:\n" +
-                        $"           dtssh pair {id} --host-key <fingerprint shown on the host>{AliasOption(r, alias)} --replace");
-                    break;
-                case SetUpResult.Unverified:
-                    problems++;
-                    Console.Error.WriteLine(
-                        $"dtssh: NOT changed {alias}: it has no pinned host key to compare with.\n" +
-                        "       Check the host's fingerprint on the host (dtssh host-key), then run:\n" +
-                        $"           dtssh pair {id} --host-key <fingerprint shown on the host>{AliasOption(r, alias)} --replace");
-                    break;
-                case SetUpResult.NotDtsshAlias:
-                    problems++;
-                    Console.Error.WriteLine(
-                        $"dtssh: skipped {alias} (tunnel {id}): discover sets up only aliases that start with dt- and\n" +
-                        "       have no dots, so a published name can't take over another SSH destination. To use this\n" +
-                        "       host, check its fingerprint on the host (dtssh host-key), then run:\n" +
-                        $"           dtssh pair {id} --host-key <fingerprint shown on the host> --alias dt-<name>");
+                    Console.Error.WriteLine(Refusal(outcome, r));
                     break;
             }
             if (quiet && outcome.Result is SetUpResult.Paired or SetUpResult.Ready or SetUpResult.Moved or SetUpResult.Upgraded)
@@ -320,15 +355,39 @@ internal static class DiscoverCommand
 
     internal sealed record SetUp(SetUpResult Result, string Alias);
 
-    // Sets up one discovered host against the pairing the plan chose for it (null: a new one).
-    // A new alias pins the host key the account publishes. An existing pairing is only ever
-    // re-routed: when the published key is the pinned key, its tunnel, port and user may follow
-    // the host, since
-    // ssh still checks the host against the same pin. A different key is never pinned here;
+    // Why setup refuses a host, or null when it doesn't.
+    private static string? Refusal(SetUp outcome, Discover.Resolved r)
+    {
+        var id = r.Host.TunnelId;
+        var alias = outcome.Alias;
+        return outcome.Result switch
+        {
+            SetUpResult.KeyChanged =>
+                $"dtssh: NOT changed {alias}: tunnel {id} publishes host key {SshPublicKey.Parse(r.Host.Meta.HostPub).Fingerprint}, not the key pinned for it.\n" +
+                "       If that host's key really changed, check its fingerprint on the host (dtssh host-key), then run:\n" +
+                $"           dtssh pair {id} --host-key <fingerprint shown on the host>{AliasOption(r, alias)} --replace",
+            SetUpResult.Unverified =>
+                $"dtssh: NOT changed {alias}: it has no pinned host key to compare with.\n" +
+                "       Check the host's fingerprint on the host (dtssh host-key), then run:\n" +
+                $"           dtssh pair {id} --host-key <fingerprint shown on the host>{AliasOption(r, alias)} --replace",
+            SetUpResult.NotDtsshAlias =>
+                $"dtssh: skipped {alias} (tunnel {id}): discover sets up only aliases that start with dt- and\n" +
+                "       have no dots, so a published name can't take over another SSH destination. To use this\n" +
+                "       host, check its fingerprint on the host (dtssh host-key), then run:\n" +
+                $"           dtssh pair {id} --host-key <fingerprint shown on the host> --alias dt-<name>",
+            _ => null,
+        };
+    }
+
+    // Sets up one discovered host against the pairing the plan chose for it (null: a new one),
+    // or with dryRun, only says what it would do. A new alias pins the host key the account
+    // publishes. An existing pairing is only ever re-routed: when the published key is the pinned
+    // key, its tunnel, port and user may follow the host, since ssh still checks the host against
+    // the same pin. A different key is never pinned here;
     // replacing one needs `dtssh pair --host-key ... --replace` with the fingerprint read on
     // the host. Don't relax that to "refresh the pin when the alias matches": metadata comes
     // from anyone who can manage the account, and a silent refresh is what v0.2.2 did.
-    internal static SetUp SetUpHost(Discover.Resolved r, SshConfigFile.ManagedEntry? existing)
+    internal static SetUp SetUpHost(Discover.Resolved r, SshConfigFile.ManagedEntry? existing, bool dryRun = false)
     {
         var host = r.Host;
         var entry = new SshConfigFile.Entry
@@ -346,7 +405,7 @@ internal static class DiscoverCommand
         {
             if (!IsDtsshAlias(entry.Alias))
                 return new SetUp(SetUpResult.NotDtsshAlias, entry.Alias);
-            entry.Install(replace: false);
+            if (!dryRun) entry.Install(replace: false);
             return new SetUp(SetUpResult.Paired, entry.Alias);
         }
 
@@ -363,7 +422,7 @@ internal static class DiscoverCommand
             existing.User == host.Meta.User && existing.IdentityFile.Length > 0 &&
             SshConfigFile.SamePath(existing.IdentityFile, KeyStore.ClientIdentityPath))
             return new SetUp(SetUpResult.Ready, existing.Alias);
-        entry.Install(replace: true, expectedPin: pinnedKey);
+        if (!dryRun) entry.Install(replace: true, expectedPin: pinnedKey, expectedTunnel: existing.TunnelId);
         return new SetUp(legacy ? SetUpResult.Upgraded : SetUpResult.Moved, existing.Alias);
     }
 
@@ -402,6 +461,8 @@ internal static class DiscoverCommand
     {
         var note = "";
         if (r.Ambiguous) note = "  (alias collided; suffixed with tunnel id)";
+        else if (!r.Alias.Equals(r.Host.Meta.Alias, StringComparison.OrdinalIgnoreCase))
+            note = $"  (published as {r.Host.Meta.Alias})";
         if (r.Unconfirmed) note += "  (host connection unconfirmed — connecting will fail if stale)";
         return note;
     }
@@ -427,7 +488,8 @@ request within about a minute; a host started with --approval manual needs
 `dtssh approve`.
 
 Run it again at any time: it pairs new hosts, and when a host's tunnel
-changes but its key doesn't, it moves the alias to the new tunnel. An alias
+changes but its key doesn't, it moves the alias to the new tunnel once the old
+one is gone or shown offline. An alias
 set up by an older, seed-based dtssh moves to this client's own key the
 same way, if the key pinned for it is the one the host publishes. It never
 changes a pinned key. If a host's key changes, it says so and leaves the
@@ -446,7 +508,8 @@ fingerprint yourself instead, use --list and `dtssh pair --host-key`.
 OPTIONS:
     --name NAME   the name hosts see for this client's request (default: this
                   computer's host name)
-    --list        only list the hosts; change nothing
+    --list        only list the hosts, with the alias each has or would get and
+                  why discovery would leave one alone; change nothing
     -q            print only the aliases
 
 """);
