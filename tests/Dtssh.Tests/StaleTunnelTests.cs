@@ -155,12 +155,14 @@ public sealed class StaleTunnelTests
 
         var result = await scope.Run("client", "discover");
         result.Failed();
-        Assert.Contains("cluster", result.Error);
+        Assert.Contains("incomplete tunnel ID current for dt-test: missing cluster", result.Error);
+        Assert.DoesNotContain("older.usw2", result.Error);
         Assert.Equal(before, Snapshot(scope.Home("client")));
         Assert.Equal(new[] { "list" }, scope.Calls().Skip(calls));
         var listed = await scope.Run("client", "discover", "--list");
         listed.Failed();
-        Assert.Contains("missing cluster", listed.Error);
+        Assert.Contains("incomplete tunnel ID current for dt-test: missing cluster", listed.Error);
+        Assert.DoesNotContain("older.usw2", listed.Error);
         Assert.Contains("older.usw2", listed.Output);
         Assert.DoesNotContain("To set these up", listed.Output);
         Assert.Equal(before, Snapshot(scope.Home("client")));
@@ -268,6 +270,9 @@ public sealed class StaleTunnelTests
         {
             state.ListReply = $"[{replacement},{spare},{waiting}]";
             state.Save(scope.StatePath);
+            var listed = await scope.Run("client", "discover", "--list");
+            listed.Failed();
+            Assert.Contains("not yet dt-build", listed.Error);
             var result = await scope.Run("client", "discover");
             result.Failed();
             Assert.Contains("not yet dt-build", result.Error);
@@ -277,6 +282,12 @@ public sealed class StaleTunnelTests
 
         state.ListReply = replacementFirst ? $"[{replacement},{spare}{oldRow}]" : $"[{spare}{oldRow},{replacement}]";
         state.Save(scope.StatePath);
+        var preview = await scope.Run("client", "discover", "--list");
+        preview.Succeeded();
+        AssertListed(preview, "dt-build", "new.usw2");
+        AssertListed(preview, "spare", "spare.usw2");
+        Assert.Contains("published as DT-BUILD", preview.Output);
+        Assert.DoesNotContain("dt-build-", preview.Output);
         var moved = await scope.Run("client", "discover");
         moved.Succeeded();
         Assert.Contains("updated  dt-build", moved.Output);
@@ -288,7 +299,112 @@ public sealed class StaleTunnelTests
         (await scope.Run("client", "discover")).Succeeded();
         Assert.Equal(new[] { ("dt-build", "new.usw2"), ("spare", "spare.usw2") },
             SshConfigFile.List().Select(e => (e.Alias, e.TunnelId)).Order());
+        var relisted = await scope.Run("client", "discover", "--list");
+        relisted.Succeeded();
+        AssertListed(relisted, "dt-build", "new.usw2");
+        AssertListed(relisted, "spare", "spare.usw2");
+        Assert.DoesNotContain("dt-build-", relisted.Output);
     }
+
+    // The saved tunnel, now listed offline under another name, doesn't hold its pairing back
+    // from the host's one live replacement. It's then set up like any other single host.
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public async Task AnOfflineSavedTunnelCannotHoldBackItsHostsMove(bool withSpare, bool newFirst)
+    {
+        using var scope = new TestScope();
+        scope.AddHost("old.usw2", TestScope.Key(1), "dt-build");
+        (await scope.Run("client", "discover")).Succeeded();
+        var rows = new List<string> { HostRow("new.usw2", 1, alias: "dt-build") };
+        if (withSpare)
+        {
+            scope.AddHost("spare.usw2", TestScope.Key(2), "DT-BUILD");
+            (await scope.Run("client", "pair", "spare.usw2", "--host-key", SshPublicKey.Parse(TestScope.Key(2)).Fingerprint,
+                "--alias", "spare")).Succeeded();
+            rows.Add(HostRow("spare.usw2", 1, alias: "DT-BUILD", key: 2));
+        }
+        scope.UseRole("client");
+        var config = File.ReadAllBytes(scope.Config("client"));
+        var pins = File.ReadAllBytes(SshConfigFile.KnownHostsPath());
+        var state = SimulationState.Load(scope.StatePath);
+        void Reply(int? oldCount)
+        {
+            var old = HostRow("old.usw2", oldCount, alias: "dt-box");
+            state.ListReply = "[" + string.Join(",", newFirst ? rows.Append(old) : rows.Prepend(old)) + "]";
+            state.Save(scope.StatePath);
+        }
+
+        // Until the old tunnel is shown offline, it may still be the host, so nothing moves.
+        foreach (var count in new int?[] { null, 1 })
+        {
+            Reply(count);
+            var listed = await scope.Run("client", "discover", "--list");
+            listed.Failed();
+            Assert.Contains("old.usw2", listed.Error);
+            var waiting = await scope.Run("client", "discover");
+            waiting.Failed();
+            Assert.Contains("old.usw2", waiting.Error);
+            Assert.Contains("ready    dt-build", waiting.Output);
+            Assert.Equal(config, File.ReadAllBytes(scope.Config("client")));
+            Assert.Equal(pins, File.ReadAllBytes(SshConfigFile.KnownHostsPath()));
+        }
+
+        Reply(0);
+        var preview = await scope.Run("client", "discover", "--list");
+        preview.Succeeded();
+        AssertListed(preview, "dt-build", "new.usw2");
+        AssertListed(preview, "dt-box", "old.usw2");
+        if (withSpare) AssertListed(preview, "spare", "spare.usw2");
+        Assert.DoesNotContain("dt-build-", preview.Output);
+        Assert.Equal(config, File.ReadAllBytes(scope.Config("client")));
+        var moved = await scope.Run("client", "discover");
+        moved.Succeeded();
+        Assert.Contains("updated  dt-build", moved.Output);
+        Assert.Contains("now uses tunnel new.usw2", moved.Output);
+        Assert.DoesNotContain("ready    dt-build", moved.Output);
+        var expected = new List<(string, string)> { ("dt-box", "old.usw2"), ("dt-build", "new.usw2") };
+        if (withSpare) expected.Add(("spare", "spare.usw2"));
+        Assert.Equal(expected, SshConfigFile.List().Select(e => (e.Alias, e.TunnelId)).Order());
+        Assert.Equal(TestScope.Key(1), SshConfigFile.PinnedKey("dt-build").key);
+        var after = File.ReadAllBytes(scope.Config("client"));
+        var afterPins = File.ReadAllBytes(SshConfigFile.KnownHostsPath());
+        (await scope.Run("client", "discover")).Succeeded();
+        var relisted = await scope.Run("client", "discover", "--list");
+        relisted.Succeeded();
+        AssertListed(relisted, "dt-build", "new.usw2");
+        AssertListed(relisted, "dt-box", "old.usw2");
+        Assert.DoesNotContain("dt-build-", relisted.Output);
+        Assert.Equal(after, File.ReadAllBytes(scope.Config("client")));
+        Assert.Equal(afterPins, File.ReadAllBytes(SshConfigFile.KnownHostsPath()));
+    }
+
+    // A saved block dtssh can't read is left exactly as it is, and doesn't stop other hosts.
+    [Fact]
+    public async Task AnUnreadableSavedBlockDoesNotStopDiscovery()
+    {
+        using var scope = new TestScope();
+        scope.AddHost("new-host.usw2", TestScope.Key(1));
+        const string malformed = "# >>> dtssh malformed! >>>\nHost malformed!\n# <<< dtssh malformed! <<<\n";
+        Directory.CreateDirectory(scope.Home("client"));
+        File.WriteAllText(scope.Config("client"), malformed);
+
+        var listed = await scope.Run("client", "discover", "--list");
+        listed.Succeeded();
+        AssertListed(listed, "dt-test", "new-host.usw2");
+        Assert.Equal(malformed, File.ReadAllText(scope.Config("client")));
+        (await scope.Run("client", "discover")).Succeeded();
+        (await scope.Run("client", "discover")).Succeeded();
+        Assert.Contains(malformed, File.ReadAllText(scope.Config("client")));
+        scope.UseRole("client");
+        Assert.Equal(new[] { ("dt-test", "new-host.usw2"), ("malformed!", "") },
+            SshConfigFile.List().Select(e => (e.Alias, e.TunnelId)).Order());
+    }
+
+    private static void AssertListed(ProcessResult result, string alias, string tunnel) =>
+        Assert.Contains(result.Output.Split('\n'), l => l.Contains($"available {alias} ") && l.Contains($"tunnel {tunnel})"));
 
     [Fact]
     public async Task UnknownConnectionCountCannotSelectAnOlderLiveTunnel()
