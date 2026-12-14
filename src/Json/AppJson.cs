@@ -53,7 +53,6 @@ internal sealed class ClientRequestMeta
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 [JsonSerializable(typeof(DevtunnelTokenResult))]
 [JsonSerializable(typeof(CliTunnel))]
-[JsonSerializable(typeof(CliTunnel[]))]
 [JsonSerializable(typeof(CliShowResult))]
 [JsonSerializable(typeof(PairingMeta))]
 [JsonSerializable(typeof(ClientRequestMeta))]

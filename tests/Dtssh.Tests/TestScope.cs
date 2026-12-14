@@ -77,7 +77,8 @@ internal sealed class TestScope : IDisposable
         {
             ["DTSSH_HOME"] = Home(role),
             ["DTSSH_SSH_CONFIG"] = Config(role),
-            [OperatingSystem.IsWindows() ? "USERPROFILE" : "HOME"] = Profile(role),
+            ["DTSSH_SSH_AUTHORIZED_KEYS"] = Path.Combine(Profile(role), ".ssh", "authorized_keys"),
+            [OperatingSystem.IsWindows() ? "USERPROFILE" : "HOME"] = Home(role),
             ["DTSSH_DEVTUNNEL"] = FakeCli(),
             ["DTSSH_FAKE_STATE"] = StatePath,
             ["DTSSH_FAKE_LOG"] = LogPath,

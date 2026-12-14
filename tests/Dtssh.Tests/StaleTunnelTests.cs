@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Dtssh.Auth;
 using Dtssh.Commands;
 using Dtssh.Discovery;
@@ -61,6 +62,78 @@ public sealed class StaleTunnelTests
         Assert.Equal(old, Assert.Single(SimulationState.Load(scope.StatePath).Tunnels).TunnelId);
         Assert.Equal(old, File.ReadAllText(SavedRequest(scope)).Trim());
         Assert.Equal(1, scope.Calls().Count(c => c == "create"));
+    }
+
+    [Fact]
+    public async Task MissingClusterNeverConfirmsThatASavedRequestIsGone()
+    {
+        using var scope = new TestScope();
+        (await scope.Run("client", "request")).Succeeded();
+        var state = SimulationState.Load(scope.StatePath);
+        var id = Assert.Single(state.Tunnels).TunnelId;
+        var name = id.Split('.')[0];
+        scope.FailOperations = "show";
+        foreach (var (reply, exact) in new[]
+        {
+            ($$"""[{"tunnelId":"{{id}}"}]""", true),
+            ($$"""[{"tunnelId":"{{name}}","clusterId":"usw2"}]""", true),
+            ($$"""[{"tunnelId":"{{name}}"}]""", false),
+            ("[null]", false),
+        })
+        {
+            state.ListReply = reply;
+            state.Save(scope.StatePath);
+            var doctor = await scope.Run("client", "doctor");
+            doctor.Succeeded();
+            Assert.DoesNotContain("is missing", doctor.Output);
+            Assert.Contains(exact ? $"[ok] request {id}" : "[--]", doctor.Output);
+            var request = await scope.Run("client", "request");
+            request.Failed();
+            Assert.Equal(id, File.ReadAllText(SavedRequest(scope)).Trim());
+            Assert.Equal(1, scope.Calls().Count(c => c == "create"));
+        }
+    }
+
+    [Fact]
+    public async Task PartialHostListCannotMoveAPairingToAnOfflineTunnel()
+    {
+        using var scope = new TestScope();
+        scope.AddHost("current.usw2", TestScope.Key(1));
+        (await scope.Run("client", "discover")).Succeeded();
+        var before = Snapshot(scope.Home("client"));
+        var state = SimulationState.Load(scope.StatePath);
+        var description = state.Tunnels.Single(t => t.TunnelId == "current.usw2").Description;
+        var offline = JsonSerializer.Serialize(new SimulatedTunnel
+        {
+            TunnelId = "old.usw2", Description = description, Labels = [Discover.Label],
+        }, FakeJson.Default.SimulatedTunnel);
+        var calls = scope.Calls().Count;
+        foreach (var reply in new[] { $"[{offline},null]", $$"""[{{offline}},{"tunnelId":"current.usw2"}]""",
+                     $$"""{"tunnels":[{{offline}}],"nextLink":"more"}""" })
+        {
+            state.ListReply = reply;
+            state.Save(scope.StatePath);
+            var result = await scope.Run("client", "discover");
+            result.Failed();
+            Assert.Contains("incomplete", result.Error, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(before, Snapshot(scope.Home("client")));
+        }
+        Assert.Equal(new[] { "list", "list", "list" }, scope.Calls().Skip(calls));
+    }
+
+    [Theory]
+    [InlineData("discover")]
+    [InlineData("requests")]
+    public async Task IncompleteListsAreNotReportedAsEmpty(string command)
+    {
+        using var scope = new TestScope();
+        new SimulationState { ListReply = "[null]" }.Save(scope.StatePath);
+        var result = await scope.Run("client", command);
+        result.Failed();
+        Assert.Contains("incomplete", result.Error, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("no discoverable hosts", result.Output);
+        Assert.DoesNotContain("no public-key requests", result.Output);
+        Assert.False(Directory.Exists(scope.Home("client")));
     }
 
     [Fact]
@@ -151,6 +224,77 @@ public sealed class StaleTunnelTests
         offline.Succeeded();
         Assert.Contains("[--] not checked", offline.Output);
         Assert.DoesNotContain("is missing", offline.Output);
+    }
+
+    [Fact]
+    public async Task DoctorHelpDoesNotInspectTheAccountOrLocalFiles()
+    {
+        using var scope = new TestScope();
+        var result = await scope.Run("client", "doctor", "--help");
+        result.Succeeded();
+        Assert.Contains("USAGE:", result.Output);
+        Assert.Contains("dtssh doctor", result.Output);
+        Assert.DoesNotContain("This client:", result.Output);
+        Assert.Empty(scope.Calls());
+        Assert.False(Directory.Exists(scope.Home("client")));
+    }
+
+    [Fact]
+    public async Task DoctorDistinguishesUnknownMetadataAndKeepsPositiveFindings()
+    {
+        using var scope = new TestScope();
+        const string unknown = """{"tunnelId":"unknown.usw2"}""";
+        var state = new SimulationState { ListReply = $"[{unknown}]" };
+        state.Save(scope.StatePath);
+        var result = await scope.Run("client", "doctor");
+        result.Succeeded();
+        Assert.DoesNotContain("No version-1 tunnels", result.Output);
+        Assert.Contains("unknown.usw2", result.Output);
+        Assert.Contains("unknown version", result.Output);
+
+        var dir = Directory.CreateDirectory(Path.Combine(scope.Home("client"), "host")).FullName;
+        File.WriteAllText(Path.Combine(dir, "service-v2-dt-test.tunnel"), "unknown.usw2\n");
+        var old = JsonSerializer.Serialize(OldTunnel("old.usw2"), FakeJson.Default.SimulatedTunnel);
+        state.ListReply = $"[{unknown},null,{old}]";
+        state.Save(scope.StatePath);
+        var mixed = await scope.Run("client", "doctor");
+        mixed.Succeeded();
+        Assert.Contains("version-1 tunnel old.usw2", mixed.Output);
+        Assert.Contains("unknown version", mixed.Output);
+        Assert.DoesNotContain("[ok] service tunnel unknown.usw2", mixed.Output);
+        Assert.DoesNotContain("is missing", mixed.Output);
+        AssertRedacted(mixed);
+    }
+
+    [Fact]
+    public async Task DoctorReportsPossibleOldFilesWithoutReadingThemOrFlaggingCurrentFiles()
+    {
+        using var scope = new TestScope();
+        var home = scope.Home("client");
+        var client = Directory.CreateDirectory(Path.Combine(home, "client")).FullName;
+        var host = Directory.CreateDirectory(Path.Combine(home, "host")).FullName;
+        File.WriteAllText(Path.Combine(client, "id_ed25519"), "PRIVATE_SENTINEL");
+        File.WriteAllText(Path.Combine(client, "known_hosts"), "PRIVATE_SENTINEL");
+        File.WriteAllText(Path.Combine(host, "approved_keys"), TestScope.Key(1));
+        var key = Path.Combine(client, "work.box.key");
+        var old = Path.Combine(host, "authorized_keys");
+        File.WriteAllText(key, "PRIVATE_SENTINEL");
+        File.WriteAllText(old, "PRIVATE_SENTINEL");
+        var before = Snapshot(home);
+        ProcessResult result;
+        using (File.Open(key, FileMode.Open, FileAccess.Read, FileShare.None))
+        using (File.Open(old, FileMode.Open, FileAccess.Read, FileShare.None))
+            result = await scope.Run("client", "doctor");
+        result.Succeeded();
+        Assert.Contains("possible legacy", result.Output);
+        Assert.Contains("client/work.box.key", result.Output);
+        Assert.Contains("host/authorized_keys", result.Output);
+        Assert.DoesNotContain("system SSH grant", result.Output);
+        Assert.DoesNotContain("approved_keys", result.Output);
+        Assert.DoesNotContain("id_ed25519", result.Output);
+        Assert.DoesNotContain("known_hosts", result.Output);
+        AssertRedacted(result);
+        Assert.Equal(before, Snapshot(home));
     }
 
     [Fact]

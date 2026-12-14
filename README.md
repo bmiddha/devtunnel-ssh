@@ -286,8 +286,8 @@ it never removes them.
 3. Start `dtssh host` or reinstall with `dtssh service install`, without
    the old `--tunnel`. Version 2 uses `host/service-v2-<alias>.tunnel`.
    Remove old `host/service-<alias>.tunnel` and `host/service-<alias>.seed`
-   files, `host/authorized_keys` and old client keys only after verifying
-   nothing still uses them.
+   files, the dedicated `host/authorized_keys` and `client/<alias>.key`
+   only after verifying their origin and that nothing still uses them.
 4. Run `dtssh discover` on each client to migrate aliases with matching pins.
    Otherwise check `dtssh host-key` on the host and run `dtssh pair <new-id>
    --host-key <fingerprint> --alias <name> --replace`. For manual approval,
@@ -304,9 +304,10 @@ CLI, and isolated SSH configuration. They do not log in to the service, create l
 tunnels, install services, or open SSH listeners. OpenSSH is used for key generation
 and parsing validated temporary configuration, not for remote login.
 
-`DTSSH_HOME` selects dtssh state; `DTSSH_SSH_CONFIG` independently selects the SSH
-configuration file. Set **both** for isolated experiments. `DTSSH_HOME` alone does
-not redirect the normal SSH configuration. `DTSSH_TEST_BINARY` lets the CLI tests
+`DTSSH_HOME` selects dtssh state; `DTSSH_SSH_CONFIG` selects the SSH configuration
+file. `DTSSH_SSH_AUTHORIZED_KEYS` selects the absolute file `doctor` checks for
+old system grants (default: the OS profile's `.ssh/authorized_keys`). Set all
+three for isolated experiments. `DTSSH_TEST_BINARY` lets the CLI tests
 run against a locally built NativeAOT binary instead of the managed apphost.
 
 Run the dependency-free host shutdown regression checks with the .NET 10 SDK:
