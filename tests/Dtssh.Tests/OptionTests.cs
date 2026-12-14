@@ -96,6 +96,9 @@ public sealed class OptionTests
         Assert.DoesNotContain("fake line", result.Error);
         Assert.DoesNotContain("bad_id!", result.Error);
         Assert.DoesNotContain("c2VlZA", result.Error);
+        Assert.Contains("dtssh doctor", result.Error);
+        Assert.Contains("retire", result.Error);
+        Assert.DoesNotContain(TestScope.Key(2).Split(' ')[1], result.Error);
         Assert.Contains("paired   dt-new", result.Output);
     }
 }

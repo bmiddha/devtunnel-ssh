@@ -468,6 +468,7 @@ internal static class DoctorCommand
         Console.WriteLine($"  cache dir: {Paths.CacheRoot()}");
 
         var saved = ShowLocalState();
+        CheckSystemGrants();
         await CheckSavedTunnelsAsync(saved, devtunnel is not null).ConfigureAwait(false);
         return 0;
     }
@@ -501,10 +502,26 @@ internal static class DoctorCommand
             if (pairings.Count == 0) Console.WriteLine("  pairings:  none");
             foreach (var p in pairings)
             {
+                try
+                {
+                    SshInput.Alias(p.Alias);
+                    if (p.TunnelId.Length > 0) SshInput.TunnelId(p.TunnelId);
+                }
+                catch (DtsshException)
+                {
+                    Console.WriteLine("  [!!] Invalid managed alias or tunnel ID; review your SSH config.");
+                    continue;
+                }
+                if (p.PairingVersion != 2)
+                {
+                    Console.WriteLine($"  [!!] legacy pairing {p.Alias} (tunnel {(p.TunnelId.Length > 0 ? p.TunnelId : "unknown")}); " +
+                        "after the host upgrades, run `dtssh discover` or verify the host fingerprint and re-pair with --replace.");
+                    continue;
+                }
                 Console.WriteLine($"  pairing:   {p.Alias} -> {(p.TunnelId.Length > 0 ? p.TunnelId : "(no tunnel)")}");
                 if (p.TunnelId.Length > 0)
                     saved.Add(new SavedTunnel(p.TunnelId, Discover.Label, $"pairing {p.Alias} (tunnel {p.TunnelId})",
-                        $"if the host has a new tunnel, run `dtssh discover`, which moves the alias when the host key is unchanged (if the key changed, check it on the host and run `dtssh pair <new-tunnel-id> --host-key <fingerprint shown on the host> --replace`); otherwise `dtssh remove {p.Alias}`"));
+                        $"verify the account and host, then run `dtssh discover` or `dtssh pair <new-tunnel-id> --host-key <verified-fingerprint> --alias {p.Alias} --replace`; for a retired host, `dtssh remove {p.Alias}`"));
             }
         }
         catch (Exception e) { Console.WriteLine($"  pairings:  could not read {Paths.SshConfigPath()}: {e.Message}"); }
@@ -514,55 +531,150 @@ internal static class DoctorCommand
         Console.WriteLine($"  key:       {Fingerprint(Path.Combine(hostDir, "ssh_host_ed25519_key.pub"), "none yet (dtssh host creates one)")}");
         Console.WriteLine($"  approvals: {Approvals()}");
         var services = Directory.Exists(hostDir)
-            ? Directory.EnumerateFiles(hostDir, "service-v2-*.tunnel").Order(StringComparer.Ordinal).ToList()
-            : new List<string>();
-        if (services.Count == 0) Console.WriteLine("  service:   no saved service tunnel");
+            ? Directory.EnumerateFiles(hostDir, "service-*").Order(StringComparer.Ordinal)
+            : Enumerable.Empty<string>();
+        var legacy = false;
+        var found = false;
         foreach (var file in services)
         {
+            var name = Path.GetFileName(file);
+            var extension = Path.GetExtension(name);
+            if (extension is not (".tunnel" or ".seed")) continue;
+            var current = extension == ".tunnel" && name.StartsWith("service-v2-", StringComparison.Ordinal);
+            var stem = name["service-".Length..^extension.Length];
+            // Older services used a sanitized filename, not a validated SSH alias.
+            if (current ? !ValidAlias(stem["v2-".Length..]) : Cli.SanitizeAlias(stem) != stem)
+            {
+                Console.WriteLine("  [!!] Invalid saved service filename; review the host directory.");
+                continue;
+            }
+            found = true;
+            if (!current)
+            {
+                legacy = true;
+                var suffix = extension == ".seed" ? "" : $" (tunnel {ReadId(file) ?? "unreadable"})";
+                Console.WriteLine($"  [!!] obsolete service file host/{name}{suffix}");
+                continue;
+            }
             var id = ReadId(file);
-            Console.WriteLine($"  service:   {id ?? "(unreadable)"}, saved in {file}");
-            if (id is not null)
-                saved.Add(new SavedTunnel(id, Discover.Label, $"service tunnel {id}",
-                    $"delete {file} and start the host again; each client then needs to pair with the new tunnel"));
+            if (id is null)
+            {
+                Console.WriteLine($"  [!!] Unreadable service reference host/{name}; verify the saved tunnel ID.");
+                continue;
+            }
+            Console.WriteLine($"  service:   {id}, saved in {file}");
+            saved.Add(new SavedTunnel(id, Discover.Label, $"service tunnel {id}",
+                $"delete {file} only after confirming the account and that the stopped service no longer needs it; restart and re-pair"));
         }
+        if (!found) Console.WriteLine("  service:   no saved service tunnel");
+        if (legacy)
+            Console.WriteLine("       Verify the old service, run `dtssh service uninstall`, then `dtssh service install` with the new build and no old --tunnel. Remove only confirmed obsolete files.");
         return saved;
+    }
+
+    private static bool ValidAlias(string alias)
+    {
+        try { SshInput.Alias(alias); return true; }
+        catch (DtsshException) { return false; }
+    }
+
+    private static void CheckSystemGrants()
+    {
+        // v0.2.4 wrote to the user's .ssh directory, independently of DTSSH_HOME.
+        var profile = Environment.GetEnvironmentVariable(OperatingSystem.IsWindows() ? "USERPROFILE" : "HOME");
+        if (string.IsNullOrEmpty(profile)) profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!Path.IsPathFullyQualified(profile))
+        {
+            Console.WriteLine("  [--] Cannot locate ~/.ssh/authorized_keys; review it manually.");
+            return;
+        }
+        var file = Path.Combine(profile, ".ssh", "authorized_keys");
+        try
+        {
+            PrivateFiles.RejectLink(file);
+            var number = 0;
+            var found = false;
+            foreach (var line in File.ReadLines(file))
+            {
+                number++;
+                if (!line.Contains("dtssh-client-", StringComparison.Ordinal)) continue;
+                SshPublicKey key;
+                try { key = SshPublicKey.Parse(line.Replace('\t', ' ')); }
+                catch (DtsshException) { continue; }
+                if (!key.Comment.StartsWith("dtssh-client-", StringComparison.Ordinal)) continue;
+                found = true;
+                Console.WriteLine($"  [!!] possible legacy system SSH grant ~/.ssh/authorized_keys:{number} {key.Fingerprint}");
+            }
+            if (found)
+                Console.WriteLine("       A comment is not proof. Verify each fingerprint against your records; remove only confirmed obsolete lines. Deleting a tunnel does not revoke SSH access.");
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or DtsshException)
+        {
+            Console.WriteLine("  [--] Could not check ~/.ssh/authorized_keys; review possible old --system-sshd grants manually.");
+        }
     }
 
     private static async Task CheckSavedTunnelsAsync(List<SavedTunnel> saved, bool haveCli)
     {
-        Console.WriteLine("\nSaved tunnels on the signed-in devtunnel account:");
-        if (saved.Count == 0) { Console.WriteLine("  nothing saved to check"); return; }
+        Console.WriteLine("\nTunnels on the signed-in devtunnel account:");
         if (!haveCli) { Console.WriteLine("  [--] not checked: the devtunnel CLI wasn't found"); return; }
         Console.WriteLine("  checking (each devtunnel call can take several seconds)...");
 
         // Each list call can take ~10 s (measured on Windows ARM64, where the CLI is
         // emulated x64), so give each its own limit rather than sharing one.
         const int seconds = 45;
-        var present = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
-        try
+        var missing = false;
+        var legacy = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var label in saved.Select(s => s.Label).Prepend(Discover.Label).Distinct())
         {
-            foreach (var label in saved.Select(s => s.Label).Distinct())
+            DevtunnelCli.Listing listing;
+            try
             {
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
-                present[label] = (await DevtunnelCli.ListByLabelAsync(label, timeout.Token).ConfigureAwait(false))
-                    .Select(DevtunnelCli.FullId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                listing = await DevtunnelCli.ListWithStatusAsync(label, timeout.Token).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is DtsshException or OperationCanceledException or System.ComponentModel.Win32Exception)
+            {
+                Console.WriteLine($"  [--] not checked: could not list {label} tunnels. Check your connection and `dtssh login`.");
+                continue;
+            }
+            var present = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var tunnel in listing.Tunnels)
+            {
+                var id = DevtunnelCli.FullId(tunnel);
+                present.Add(id);
+                if (label != Discover.Label) continue;
+                var (old, hasSeed, _) = Discover.Inspect(tunnel.Description);
+                if (!old) continue;
+                legacy.Add(id);
+                try { SshInput.TunnelId(id); } catch (DtsshException) { id = "(invalid ID)"; }
+                Console.WriteLine($"  [!!] version-1 tunnel {id}: " +
+                    (hasSeed ? "contains a shared SSH seed." : "obsolete pairing format."));
+            }
+            if (!listing.Complete)
+                Console.WriteLine($"  [--] Incomplete {label} listing; cannot confirm missing tunnels.");
+            else if (label == Discover.Label && legacy.Count == 0 && saved.Count == 0)
+                Console.WriteLine("  [ok] No version-1 tunnels found.");
+            foreach (var s in saved.Where(s => s.Label == label))
+            {
+                if (legacy.Contains(s.Id))
+                {
+                    Console.WriteLine($"  [!!] {s.What} points to an obsolete tunnel.");
+                    Console.WriteLine($"       After upgrading: {s.Fix}.");
+                }
+                else if (present.Contains(s.Id))
+                    Console.WriteLine($"  [ok] {s.What}");
+                else if (listing.Complete)
+                {
+                    missing = true;
+                    Console.WriteLine($"  [!!] {s.What} is missing");
+                    Console.WriteLine($"       Fix: {s.Fix}.");
+                }
             }
         }
-        catch (Exception e) when (e is DtsshException or OperationCanceledException)
-        {
-            var reason = e is OperationCanceledException ? $"the devtunnel CLI didn't answer in {seconds} seconds" : e.Message;
-            Console.WriteLine($"  [--] not checked: {reason}");
-            return;
-        }
-
-        var missing = false;
-        foreach (var s in saved)
-        {
-            if (present[s.Label].Contains(s.Id)) { Console.WriteLine($"  [ok] {s.What}"); continue; }
-            missing = true;
-            Console.WriteLine($"  [!!] {s.What} is missing");
-            Console.WriteLine($"       Fix: {s.Fix}.");
-        }
+        if (legacy.Count > 0)
+            Console.WriteLine("       Stop old hosts and services. Verify each tunnel ID before retiring it with `devtunnel delete <tunnel-id>`. Start a fresh host and re-pair.");
         if (missing)
             Console.WriteLine("  A missing tunnel has expired or been deleted, or belongs to a different devtunnel account.");
     }

@@ -154,13 +154,161 @@ public sealed class StaleTunnelTests
     }
 
     [Fact]
-    public async Task DoctorNamesTheFileForAMissingServiceTunnel()
+    public async Task DoctorChecksForOldTunnelsWithoutAnyLocalState()
+    {
+        using var scope = new TestScope();
+        var state = SimulationState.Load(scope.StatePath);
+        state.Tunnels.Add(OldTunnel("old-host.usw2"));
+        state.Tunnels.Add(OldTunnel("invalid\nid"));
+        state.Save(scope.StatePath);
+        var before = File.ReadAllBytes(scope.StatePath);
+
+        var doctor = await scope.Run("new", "doctor");
+        doctor.Succeeded();
+        Assert.Contains("version-1 tunnel old-host.usw2", doctor.Output);
+        Assert.Contains("devtunnel delete <tunnel-id>", doctor.Output);
+        Assert.Contains("invalid ID", doctor.Output);
+        Assert.DoesNotContain("invalid\nid", doctor.Output);
+        AssertRedacted(doctor);
+        Assert.Equal(new[] { "list" }, scope.Calls());
+        Assert.Equal(before, File.ReadAllBytes(scope.StatePath));
+        Assert.False(Directory.Exists(scope.Home("new")));
+    }
+
+    [Fact]
+    public async Task DoctorDistinguishesOldServicesPairingsAndSystemGrantsFromCurrentState()
+    {
+        using var scope = new TestScope();
+        scope.AddHost("new-host.usw2", TestScope.Key(1));
+        var state = SimulationState.Load(scope.StatePath);
+        state.Tunnels.Add(OldTunnel("old-host.usw2"));
+        state.Save(scope.StatePath);
+        var home = scope.Home("mixed");
+        var dir = Directory.CreateDirectory(Path.Combine(home, "host")).FullName;
+        File.WriteAllText(Path.Combine(dir, "service-dt-old.tunnel"), "old-host.usw2\n");
+        File.WriteAllText(Path.Combine(dir, "service-dt-old.seed"), "PRIVATE_SENTINEL");
+        File.WriteAllText(Path.Combine(dir, "service-dt-gone.tunnel"), "gone-host.usw2\n");
+        File.WriteAllText(Path.Combine(dir, "service-v2-dt-current.tunnel"), "new-host.usw2\n");
+        File.WriteAllText(Path.Combine(dir, "service-v2-dt-stale.tunnel"), "old-host.usw2\n");
+        File.WriteAllText(Path.Combine(dir, "service-dt-invalid.tunnel"), "invalid\nPRIVATE_SENTINEL");
+        File.WriteAllText(scope.Config("mixed"),
+            "# >>> dtssh dt-old >>>\nHost dt-old\n    ProxyCommand dtssh proxy old-host.usw2 --port 2222\n# <<< dtssh dt-old <<<\n" +
+            "# >>> dtssh malformed! >>>\nHost malformed!\n# <<< dtssh malformed! <<<\n");
+        var ssh = Directory.CreateDirectory(Path.Combine(scope.Profile("mixed"), ".ssh")).FullName;
+        File.WriteAllText(Path.Combine(ssh, "authorized_keys"),
+            $"{TestScope.Key(2)} unrelated\n# {TestScope.Key(3)} dtssh-client-dt-old\n" +
+            $"not-a-key dtssh-client-example\n{TestScope.Key(4)} dtssh-client-dt-old\n");
+        var before = Snapshot(home);
+        var account = File.ReadAllBytes(scope.StatePath);
+
+        var doctor = await scope.Run("mixed", "doctor");
+        doctor.Succeeded();
+        Assert.Contains("legacy pairing dt-old", doctor.Output);
+        Assert.Contains("service-dt-old.tunnel", doctor.Output);
+        Assert.Contains("service-dt-gone.tunnel", doctor.Output);
+        Assert.Contains("gone-host.usw2", doctor.Output);
+        Assert.Contains("service-dt-old.seed", doctor.Output);
+        Assert.Contains("dtssh service uninstall", doctor.Output);
+        Assert.Contains("dtssh service install", doctor.Output);
+        Assert.Contains("[ok] service tunnel new-host.usw2", doctor.Output);
+        Assert.DoesNotContain("[ok] service tunnel old-host.usw2", doctor.Output);
+        Assert.DoesNotContain("[ok] pairing dt-old", doctor.Output);
+        Assert.DoesNotContain("malformed!", doctor.Output);
+        Assert.Contains("possible", doctor.Output);
+        Assert.Contains("authorized_keys:4", doctor.Output);
+        Assert.Contains(SshPublicKey.Parse(TestScope.Key(4)).Fingerprint, doctor.Output);
+        Assert.DoesNotContain(SshPublicKey.Parse(TestScope.Key(2)).Fingerprint, doctor.Output);
+        Assert.DoesNotContain(SshPublicKey.Parse(TestScope.Key(3)).Fingerprint, doctor.Output);
+        Assert.Contains("verify", doctor.Output, StringComparison.OrdinalIgnoreCase);
+        AssertRedacted(doctor);
+        Assert.Equal(before, Snapshot(home));
+        Assert.Equal(account, File.ReadAllBytes(scope.StatePath));
+        Assert.Equal(new[] { "list" }, scope.Calls());
+
+        scope.FailOperations = "list";
+        var offline = await scope.Run("mixed", "doctor");
+        offline.Succeeded();
+        Assert.Contains("service-dt-old.tunnel", offline.Output);
+        Assert.Contains("authorized_keys:4", offline.Output);
+        Assert.Contains("[--] not checked", offline.Output);
+        Assert.DoesNotContain("is missing", offline.Output);
+        AssertRedacted(offline);
+        Assert.Equal(before, Snapshot(home));
+    }
+
+    [Fact]
+    public async Task DoctorDoesNotRecommendCleanupOnAnUncertainList()
+    {
+        using var scope = new TestScope();
+        var dir = Directory.CreateDirectory(Path.Combine(scope.Home("host"), "host")).FullName;
+        File.WriteAllText(Path.Combine(dir, "service-v2-dt-test.tunnel"), "current.usw2\n");
+        var before = Snapshot(scope.Home("host"));
+        foreach (var reply in new[] { "", "null", "{}", "{\"tunnels\":[null]}", "{\"value\":[{\"tunnelId\":\"bad!\"}]}",
+                     "{\"tunnels\":[],\"nextLink\":\"more\"}", "PRIVATE_SENTINEL\n{\"tunnels\":[]}" })
+        {
+            new SimulationState { ListReply = reply }.Save(scope.StatePath);
+            var result = await scope.Run("host", "doctor");
+            result.Succeeded();
+            Assert.Contains("[--]", result.Output);
+            Assert.DoesNotContain("is missing", result.Output);
+            Assert.DoesNotContain("Fix: delete", result.Output);
+            AssertRedacted(result);
+        }
+        Assert.Equal(before, Snapshot(scope.Home("host")));
+    }
+
+    [Fact]
+    public async Task DoctorDoesNotFlagCurrentStateOrUnrelatedGrants()
+    {
+        using var scope = new TestScope();
+        scope.AddHost("new-host.usw2", TestScope.Key(1));
+        var home = scope.Home("current");
+        var dir = Directory.CreateDirectory(Path.Combine(home, "host")).FullName;
+        File.WriteAllText(Path.Combine(dir, "service-v2-dt-test.tunnel"), "new-host.usw2\n");
+        var ssh = Directory.CreateDirectory(Path.Combine(scope.Profile("current"), ".ssh")).FullName;
+        File.WriteAllText(Path.Combine(ssh, "authorized_keys"),
+            $"# {TestScope.Key(3)} dtssh-client-dt-old\n{TestScope.Key(4)} my other dtssh-client-dt-old\n");
+        var before = Snapshot(home);
+        var doctor = await scope.Run("current", "doctor");
+        doctor.Succeeded();
+        Assert.Contains("[ok] service tunnel new-host.usw2", doctor.Output);
+        Assert.DoesNotContain("legacy", doctor.Output, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("version-1", doctor.Output);
+        Assert.DoesNotContain("authorized_keys", doctor.Output);
+        AssertRedacted(doctor);
+        Assert.Equal(before, Snapshot(home));
+    }
+
+    private static SimulatedTunnel OldTunnel(string id) => new()
+    {
+        TunnelId = id,
+        Labels = new[] { Discover.Label },
+        Description = "{\"v\":1,\"a\":\"dt-old\",\"p\":2222,\"u\":\"user\",\"h\":\"" + TestScope.Key(3) +
+            "\",\"k\":\"PRIVATE_SENTINEL\",\"c\":\"description-sentinel\"}",
+    };
+
+    private static void AssertRedacted(ProcessResult result)
+    {
+        var text = result.Output + result.Error;
+        Assert.DoesNotContain("PRIVATE_SENTINEL", text);
+        Assert.DoesNotContain("description-sentinel", text);
+        foreach (byte n in new byte[] { 1, 2, 3, 4 })
+            Assert.DoesNotContain(TestScope.Key(n).Split(' ')[1], text);
+    }
+
+    [Theory]
+    [InlineData("{\"warning\":\"No tunnels found.\"}")]
+    [InlineData("{\"tunnels\":[]}")]
+    [InlineData("{\"value\":[]}")]
+    [InlineData("[]")]
+    public async Task DoctorNamesTheFileForAMissingServiceTunnel(string reply)
     {
         using var scope = new TestScope();
         var hostDir = Path.Combine(scope.Home("host"), "host");
         Directory.CreateDirectory(hostDir);
         var saved = Path.Combine(hostDir, "service-v2-dt-test.tunnel");
         File.WriteAllText(saved, "gone-tunnel.usw2\n");
+        new SimulationState { ListReply = reply }.Save(scope.StatePath);
 
         var result = await scope.Run("host", "doctor");
         result.Succeeded();

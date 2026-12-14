@@ -221,8 +221,8 @@ internal static class DevtunnelCli
     {
         SshInput.TunnelId(tunnelId);
         var r = await Proc.RunAsync(Binary(), new[] { "show", tunnelId, "-j" }, ct).ConfigureAwait(false);
-        if (!r.Ok) throw new DtsshException($"devtunnel show failed: {r.StderrTrim}");
-        var tunnel = ParseTunnel(r.Stdout) ?? ParseSkippingText(r.Stdout, ParseTunnel)
+        if (!r.Ok) throw new DtsshException($"devtunnel show failed for {tunnelId}; check your account and connection");
+        var tunnel = ParseTunnel(r.Stdout) ?? ParseSkippingText(r.Stdout, ParseTunnel, redact: true)
             ?? throw new DtsshException($"could not parse tunnel details for {tunnelId}");
         SshInput.TunnelId(FullId(tunnel));
         return tunnel;
@@ -235,31 +235,57 @@ internal static class DevtunnelCli
     }
 
     // Lists tunnels carrying the given label, decoding the terse `-j` output.
-    public static async Task<IReadOnlyList<CliTunnel>> ListByLabelAsync(string label, CancellationToken ct = default)
+    public static async Task<IReadOnlyList<CliTunnel>> ListByLabelAsync(string label, CancellationToken ct = default) =>
+        (await ListWithStatusAsync(label, ct).ConfigureAwait(false)).Tunnels;
+
+    internal sealed record Listing(IReadOnlyList<CliTunnel> Tunnels, bool Complete);
+
+    internal static async Task<Listing> ListWithStatusAsync(string label, CancellationToken ct)
     {
         var r = await Proc.RunAsync(Binary(),
             new[] { "list", "--labels", label, "-j" }, ct).ConfigureAwait(false);
         if (!r.Ok)
-            throw new DtsshException(
-                $"devtunnel list failed (are you logged in? run `dtssh login`): {r.StderrTrim}");
+            throw new DtsshException("devtunnel list failed (are you logged in? run `dtssh login`)");
         var trimmed = r.StdoutTrim;
-        if (trimmed.Length == 0) return Array.Empty<CliTunnel>();
+        if (trimmed.Length == 0) return new Listing([], false);
         try { return ParseList(trimmed); }
-        catch (JsonException e)
+        catch (JsonException)
         {
-            return ParseSkippingText(r.Stdout, ParseList)
-                ?? throw new DtsshException($"parse devtunnel list output: {e.Message}");
+            var reply = ParseSkippingText(r.Stdout, ParseList, redact: true)
+                ?? throw new DtsshException("parse devtunnel list output: invalid JSON");
+            // A recovered fragment can confirm a match, never an absence.
+            return reply with { Complete = false };
         }
     }
 
-    private static IReadOnlyList<CliTunnel> ParseList(string json)
+    private static Listing ParseList(string json)
     {
-        var trimmed = json.Trim();
-        if (trimmed.StartsWith('['))
-            return JsonSerializer.Deserialize(trimmed, AppJsonContext.Default.CliTunnelArray)
-                ?? Array.Empty<CliTunnel>();
-        var obj = JsonSerializer.Deserialize(trimmed, AppJsonContext.Default.CliListResult);
-        return (IReadOnlyList<CliTunnel>?)obj?.Tunnels ?? obj?.Value ?? Array.Empty<CliTunnel>();
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        var complete = true;
+        if (root.ValueKind == JsonValueKind.Object)
+        {
+            var fields = root.EnumerateObject().ToArray();
+            if (fields.Length == 1 && root.TryGetProperty("warning", out var warning) &&
+                warning.ValueKind == JsonValueKind.String && warning.ValueEquals("No tunnels found."))
+                return new Listing([], true);
+            if ((!root.TryGetProperty("tunnels", out var items) || items.ValueKind == JsonValueKind.Null) &&
+                !root.TryGetProperty("value", out items))
+                return new Listing([], false);
+            complete = fields.Count(p => p.Name is "tunnels" or "value") == 1 &&
+                fields.All(p => p.Name is "tunnels" or "value" || (p.Name == "nextLink" && p.Value.ValueKind == JsonValueKind.Null));
+            root = items;
+        }
+        if (root.ValueKind == JsonValueKind.Null) return new Listing([], false);
+        if (root.ValueKind != JsonValueKind.Array) throw new JsonException();
+        var tunnels = root.Deserialize(AppJsonContext.Default.CliTunnelArray)!;
+        foreach (var tunnel in tunnels)
+        {
+            if (tunnel is null) { complete = false; continue; }
+            try { SshInput.TunnelId(FullId(tunnel)); }
+            catch (DtsshException) { complete = false; }
+        }
+        return new Listing(tunnels.Where(t => t is not null).ToArray(), complete);
     }
 
     // True only when the account's list succeeds without the tunnel. A failed list (not
@@ -267,10 +293,10 @@ internal static class DevtunnelCli
     public static async Task<bool> IsConfirmedMissingAsync(
         string tunnelId, string label, CancellationToken ct = default)
     {
-        IReadOnlyList<CliTunnel> tunnels;
-        try { tunnels = await ListByLabelAsync(label, ct).ConfigureAwait(false); }
+        Listing listing;
+        try { listing = await ListWithStatusAsync(label, ct).ConfigureAwait(false); }
         catch (DtsshException) { return false; }
-        return !tunnels.Any(t => FullId(t).Equals(tunnelId, StringComparison.OrdinalIgnoreCase));
+        return listing.Complete && !listing.Tunnels.Any(t => FullId(t).Equals(tunnelId, StringComparison.OrdinalIgnoreCase));
     }
 
     // Creates a new tunnel with the given port, labels and description, returning
@@ -353,7 +379,7 @@ internal static class DevtunnelCli
     // that opens an object or array, until one parses, and warn about the lines skipped
     // before and after it. The warning never quotes the JSON, which in a token reply is an
     // access token.
-    private static T? ParseSkippingText<T>(string stdout, Func<string, T?> parse) where T : class
+    private static T? ParseSkippingText<T>(string stdout, Func<string, T?> parse, bool redact = false) where T : class
     {
         var lines = stdout.Split('\n');
         for (var start = 0; start < lines.Length; start++)
@@ -381,7 +407,8 @@ internal static class DevtunnelCli
             if (skipped.Count > 0)
                 Console.Error.WriteLine(
                     $"dtssh: warning: skipped {skipped.Count} {(skipped.Count == 1 ? "line" : "lines")} " +
-                    $"that devtunnel printed with its JSON reply, starting \"{skipped[0]}\"");
+                    "that devtunnel printed with its JSON reply" +
+                    (redact && skipped[0] != "Welcome to dev tunnels!" ? "" : $", starting \"{skipped[0]}\""));
             return parsed;
         }
         return null;
