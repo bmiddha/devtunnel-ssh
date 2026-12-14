@@ -235,10 +235,33 @@ internal static class DevtunnelCli
     }
 
     // Lists tunnels carrying the given label, decoding the terse `-j` output.
-    public static async Task<IReadOnlyList<CliTunnel>> ListByLabelAsync(string label, CancellationToken ct = default) =>
-        (await ListWithStatusAsync(label, ct).ConfigureAwait(false)).Tunnels;
+    public static async Task<IReadOnlyList<CliTunnel>> ListByLabelAsync(string label, CancellationToken ct = default)
+    {
+        var listing = await ListWithStatusAsync(label, ct).ConfigureAwait(false);
+        if (!listing.Complete)
+            throw new DtsshException("incomplete devtunnel list reply; retry before relying on the results");
+        return listing.Tunnels;
+    }
 
-    internal sealed record Listing(IReadOnlyList<CliTunnel> Tunnels, bool Complete);
+    internal sealed record Listing(IReadOnlyList<CliTunnel> Tunnels, bool Complete)
+    {
+        public bool ConfirmsMissing(string id)
+        {
+            if (!Complete) return false;
+            foreach (var tunnel in Tunnels)
+            {
+                var listed = FullId(tunnel);
+                try { SshInput.TunnelId(listed); }
+                catch (DtsshException) { return false; }
+                // A bare name could refer to that name in any cluster.
+                if (listed.Equals(id, StringComparison.OrdinalIgnoreCase) ||
+                    listed.StartsWith(id + ".", StringComparison.OrdinalIgnoreCase) ||
+                    id.StartsWith(listed + ".", StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+            return true;
+        }
+    }
 
     internal static async Task<Listing> ListWithStatusAsync(string label, CancellationToken ct)
     {
@@ -248,10 +271,18 @@ internal static class DevtunnelCli
             throw new DtsshException("devtunnel list failed (are you logged in? run `dtssh login`)");
         var trimmed = r.StdoutTrim;
         if (trimmed.Length == 0) return new Listing([], false);
+        // A normal first-run banner precedes a whole reply, not a recovered fragment.
+        var start = trimmed.IndexOfAny(['{', '[']);
+        if (start > 0 && trimmed.StartsWith("Welcome to dev tunnels!", StringComparison.Ordinal) &&
+            trimmed[..start].TrimEnd().EndsWith("https://aka.ms/devtunnels/docs", StringComparison.Ordinal))
+        {
+            WarnSkipped(trimmed[..start].Split('\n'), redact: true);
+            trimmed = trimmed[start..];
+        }
         try { return ParseList(trimmed); }
         catch (JsonException)
         {
-            var reply = ParseSkippingText(r.Stdout, ParseList, redact: true)
+            var reply = ParseSkippingText(trimmed, ParseList, redact: true)
                 ?? throw new DtsshException("parse devtunnel list output: invalid JSON");
             // A recovered fragment can confirm a match, never an absence.
             return reply with { Complete = false };
@@ -278,14 +309,17 @@ internal static class DevtunnelCli
         }
         if (root.ValueKind == JsonValueKind.Null) return new Listing([], false);
         if (root.ValueKind != JsonValueKind.Array) throw new JsonException();
-        var tunnels = root.Deserialize(AppJsonContext.Default.CliTunnelArray)!;
-        foreach (var tunnel in tunnels)
+        var tunnels = new List<CliTunnel>();
+        foreach (var item in root.EnumerateArray())
         {
+            CliTunnel? tunnel;
+            try { tunnel = item.Deserialize(AppJsonContext.Default.CliTunnel); }
+            catch (JsonException) { complete = false; continue; }
             if (tunnel is null) { complete = false; continue; }
-            try { SshInput.TunnelId(FullId(tunnel)); }
-            catch (DtsshException) { complete = false; }
+            if (string.IsNullOrWhiteSpace(tunnel.TunnelId)) complete = false;
+            tunnels.Add(tunnel);
         }
-        return new Listing(tunnels.Where(t => t is not null).ToArray(), complete);
+        return new Listing(tunnels, complete);
     }
 
     // True only when the account's list succeeds without the tunnel. A failed list (not
@@ -296,7 +330,7 @@ internal static class DevtunnelCli
         Listing listing;
         try { listing = await ListWithStatusAsync(label, ct).ConfigureAwait(false); }
         catch (DtsshException) { return false; }
-        return listing.Complete && !listing.Tunnels.Any(t => FullId(t).Equals(tunnelId, StringComparison.OrdinalIgnoreCase));
+        return listing.ConfirmsMissing(tunnelId);
     }
 
     // Creates a new tunnel with the given port, labels and description, returning
@@ -402,16 +436,20 @@ internal static class DevtunnelCli
             if (parsed is null) continue;
 
             var after = Encoding.UTF8.GetString(text, end, text.Length - end).Split('\n');
-            var skipped = lines[..start].Concat(after)
-                .Select(l => l.Trim()).Where(l => l.Length > 0).ToList();
-            if (skipped.Count > 0)
-                Console.Error.WriteLine(
-                    $"dtssh: warning: skipped {skipped.Count} {(skipped.Count == 1 ? "line" : "lines")} " +
-                    "that devtunnel printed with its JSON reply" +
-                    (redact && skipped[0] != "Welcome to dev tunnels!" ? "" : $", starting \"{skipped[0]}\""));
+            WarnSkipped(lines[..start].Concat(after), redact);
             return parsed;
         }
         return null;
+    }
+
+    private static void WarnSkipped(IEnumerable<string> lines, bool redact)
+    {
+        var skipped = lines.Select(l => l.Trim()).Where(l => l.Length > 0).ToList();
+        if (skipped.Count > 0)
+            Console.Error.WriteLine(
+                $"dtssh: warning: skipped {skipped.Count} {(skipped.Count == 1 ? "line" : "lines")} " +
+                "that devtunnel printed with its JSON reply" +
+                (redact && skipped[0] != "Welcome to dev tunnels!" ? "" : $", starting \"{skipped[0]}\""));
     }
 }
 

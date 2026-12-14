@@ -90,6 +90,8 @@ internal static class Discover
         var skipped = 0;
         foreach (var t in tuns)
         {
+            if (string.IsNullOrWhiteSpace(t.Description))
+                throw new DtsshException("incomplete devtunnel list reply: missing host metadata; retry discovery");
             if (!Meta.TryDecode(t.Description, out var m))
             {
                 Console.Error.WriteLine(Skipped(t));

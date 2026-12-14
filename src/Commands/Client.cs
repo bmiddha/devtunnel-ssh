@@ -445,6 +445,18 @@ internal static class DoctorCommand
 {
     public static async Task<int> RunAsync(string[] args)
     {
+        if (args.Any(a => a is "-h" or "--help" or "help"))
+        {
+            Console.WriteLine("""
+                USAGE: dtssh doctor
+
+                Check local tools, saved pairings, service files and possible legacy
+                SSH grants. List tunnels on the signed-in account if the devtunnel
+                CLI is installed. This command makes no changes.
+                """);
+            return 0;
+        }
+
         const string ok = "  [ok] ";
         const string bad = "  [!!] ";
         Console.WriteLine("dtssh doctor:");
@@ -468,6 +480,7 @@ internal static class DoctorCommand
         Console.WriteLine($"  cache dir: {Paths.CacheRoot()}");
 
         var saved = ShowLocalState();
+        CheckLegacyFiles();
         CheckSystemGrants();
         await CheckSavedTunnelsAsync(saved, devtunnel is not null).ConfigureAwait(false);
         return 0;
@@ -578,17 +591,43 @@ internal static class DoctorCommand
         catch (DtsshException) { return false; }
     }
 
+    private static void CheckLegacyFiles()
+    {
+        var found = File.Exists(Path.Combine(Paths.HostDir(), "authorized_keys"));
+        if (found)
+            Console.WriteLine("  [!!] possible legacy dedicated host file: host/authorized_keys (not used by version 2).");
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(Paths.ClientDir(), "*.key").Order(StringComparer.Ordinal))
+            {
+                found = true;
+                var name = ValidAlias(Path.GetFileNameWithoutExtension(file)) ? Path.GetFileName(file) : "<alias>.key";
+                Console.WriteLine($"  [!!] possible legacy client key: client/{name}");
+            }
+        }
+        catch (DirectoryNotFoundException) { }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Console.WriteLine("  [--] Could not list old client keys; review client/*.key manually.");
+        }
+        if (found)
+            Console.WriteLine("       Verify ownership and use. Remove only confirmed obsolete files.");
+    }
+
     private static void CheckSystemGrants()
     {
-        // v0.2.4 wrote to the user's .ssh directory, independently of DTSSH_HOME.
-        var profile = Environment.GetEnvironmentVariable(OperatingSystem.IsWindows() ? "USERPROFILE" : "HOME");
-        if (string.IsNullOrEmpty(profile)) profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        if (!Path.IsPathFullyQualified(profile))
+        var file = Environment.GetEnvironmentVariable("DTSSH_SSH_AUTHORIZED_KEYS");
+        if (string.IsNullOrEmpty(file))
+        {
+            // v0.2.4 used the OS profile, independently of DTSSH_HOME and USERPROFILE.
+            var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            file = Path.Combine(profile, ".ssh", "authorized_keys");
+        }
+        if (!Path.IsPathFullyQualified(file))
         {
             Console.WriteLine("  [--] Cannot locate ~/.ssh/authorized_keys; review it manually.");
             return;
         }
-        var file = Path.Combine(profile, ".ssh", "authorized_keys");
         try
         {
             PrivateFiles.RejectLink(file);
@@ -603,7 +642,7 @@ internal static class DoctorCommand
                 catch (DtsshException) { continue; }
                 if (!key.Comment.StartsWith("dtssh-client-", StringComparison.Ordinal)) continue;
                 found = true;
-                Console.WriteLine($"  [!!] possible legacy system SSH grant ~/.ssh/authorized_keys:{number} {key.Fingerprint}");
+                Console.WriteLine($"  [!!] possible legacy system SSH grant {file}:{number} {key.Fingerprint}");
             }
             if (found)
                 Console.WriteLine("       A comment is not proof. Verify each fingerprint against your records; remove only confirmed obsolete lines. Deleting a tunnel does not revoke SSH access.");
@@ -640,37 +679,45 @@ internal static class DoctorCommand
                 continue;
             }
             var present = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var unknown = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var tunnel in listing.Tunnels)
             {
                 var id = DevtunnelCli.FullId(tunnel);
                 present.Add(id);
-                if (label != Discover.Label) continue;
+                if (label != Discover.Label || Discover.Meta.TryDecode(tunnel.Description, out _)) continue;
                 var (old, hasSeed, _) = Discover.Inspect(tunnel.Description);
-                if (!old) continue;
-                legacy.Add(id);
+                if (old) legacy.Add(id);
+                else unknown.Add(id);
                 try { SshInput.TunnelId(id); } catch (DtsshException) { id = "(invalid ID)"; }
-                Console.WriteLine($"  [!!] version-1 tunnel {id}: " +
-                    (hasSeed ? "contains a shared SSH seed." : "obsolete pairing format."));
+                if (old)
+                    Console.WriteLine($"  [!!] version-1 tunnel {id}: " +
+                        (hasSeed ? "contains a shared SSH seed." : "obsolete pairing format."));
+                else
+                    Console.WriteLine($"  [--] tunnel {id}: unknown version; missing or unsupported host metadata.");
             }
             if (!listing.Complete)
                 Console.WriteLine($"  [--] Incomplete {label} listing; cannot confirm missing tunnels.");
-            else if (label == Discover.Label && legacy.Count == 0 && saved.Count == 0)
+            else if (label == Discover.Label && legacy.Count == 0 && unknown.Count == 0 && saved.Count == 0)
                 Console.WriteLine("  [ok] No version-1 tunnels found.");
             foreach (var s in saved.Where(s => s.Label == label))
             {
-                if (legacy.Contains(s.Id))
+                if (label == Discover.Label && legacy.Contains(s.Id))
                 {
                     Console.WriteLine($"  [!!] {s.What} points to an obsolete tunnel.");
                     Console.WriteLine($"       After upgrading: {s.Fix}.");
                 }
+                else if (unknown.Contains(s.Id))
+                    Console.WriteLine($"  [--] Cannot verify {s.What} without current host metadata.");
                 else if (present.Contains(s.Id))
                     Console.WriteLine($"  [ok] {s.What}");
-                else if (listing.Complete)
+                else if (listing.ConfirmsMissing(s.Id))
                 {
                     missing = true;
                     Console.WriteLine($"  [!!] {s.What} is missing");
                     Console.WriteLine($"       Fix: {s.Fix}.");
                 }
+                else
+                    Console.WriteLine($"  [--] Cannot confirm {s.What}; check the full tunnel ID and cluster.");
             }
         }
         if (legacy.Count > 0)
