@@ -406,6 +406,154 @@ public sealed class StaleTunnelTests
     private static void AssertListed(ProcessResult result, string alias, string tunnel) =>
         Assert.Contains(result.Output.Split('\n'), l => l.Contains($"available {alias} ") && l.Contains($"tunnel {tunnel})"));
 
+    // The verb and alias --list or setup shows for a tunnel.
+    private static (string verb, string alias) Shown(ProcessResult result, string tunnel)
+    {
+        var words = Assert.Single(result.Output.Split('\n'), l => l.Contains($"tunnel {tunnel})"))
+            .Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        return (words[1], words[2]);
+    }
+
+    private static List<(string, string)> Pairings() =>
+        SshConfigFile.List().Select(e => (e.Alias, e.TunnelId)).Order().ToList();
+
+    // A claim that would be refused (another key, or no pin to compare) never releases the
+    // pairing it claims, so the offline tunnel keeps its one pairing and gets no second one.
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public async Task ARefusedClaimCannotReleaseAnOfflineTunnelsPairing(bool missingPin, bool newFirst)
+    {
+        using var scope = new TestScope();
+        scope.AddHost("old.usw2", TestScope.Key(1), "dt-box");
+        (await scope.Run("client", "pair", "old.usw2", "--host-key", SshPublicKey.Parse(TestScope.Key(1)).Fingerprint,
+            "--alias", "dt-build")).Succeeded();
+        scope.UseRole("client");
+        if (missingPin) File.WriteAllText(SshConfigFile.KnownHostsPath(), "");
+        var config = File.ReadAllBytes(scope.Config("client"));
+        var pins = File.ReadAllBytes(SshConfigFile.KnownHostsPath());
+        var old = HostRow("old.usw2", 0, alias: "dt-box");
+        var next = HostRow("new.usw2", 1, alias: "dt-build", key: 2);
+        var state = SimulationState.Load(scope.StatePath);
+        state.ListReply = newFirst ? $"[{next},{old}]" : $"[{old},{next}]";
+        state.Save(scope.StatePath);
+
+        for (var run = 0; run < 2; run++)
+        {
+            var listed = await scope.Run("client", "discover", "--list");
+            listed.Failed();
+            Assert.Equal(("refused", "dt-build"), Shown(listed, "new.usw2"));
+            Assert.Equal((missingPin ? "refused" : "available", "dt-build"), Shown(listed, "old.usw2"));
+            Assert.Contains("NOT changed dt-build", listed.Error);
+            var result = await scope.Run("client", "discover");
+            result.Failed();
+            Assert.Contains("NOT changed dt-build", result.Error);
+            Assert.Contains("dtssh pair new.usw2 --host-key", result.Error);
+            Assert.DoesNotContain("dt-box ", result.Output);
+            if (!missingPin) Assert.Contains("ready    dt-build", result.Output);
+            Assert.Equal(config, File.ReadAllBytes(scope.Config("client")));
+            Assert.Equal(pins, File.ReadAllBytes(SshConfigFile.KnownHostsPath()));
+            Assert.Equal(new[] { ("dt-build", "old.usw2") }, Pairings());
+        }
+        if (!missingPin) (await scope.Run("client", "config", "old.usw2")).Succeeded();
+    }
+
+    // Two live hosts publish dt-build in either case. The one already paired as spare doesn't
+    // compete for that name, so the other gets plain dt-build, and keeps it when it restarts.
+    // A third host publishing dt-build-one gets its own name.
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task ATunnelPairedUnderACustomNameDoesNotCompeteForItsPublishedAlias(bool spareFirst, bool literal)
+    {
+        using var scope = new TestScope();
+        scope.AddHost("spare.usw2", TestScope.Key(2), "DT-BUILD");
+        (await scope.Run("client", "pair", "spare.usw2", "--host-key", SshPublicKey.Parse(TestScope.Key(2)).Fingerprint,
+            "--alias", "spare")).Succeeded();
+        scope.UseRole("client");
+        var spare = HostRow("spare.usw2", 1, alias: "DT-BUILD", key: 2);
+        var lit = literal ? "," + HostRow("lit.usw2", 1, alias: "dt-build-one", key: 4) : "";
+        var state = SimulationState.Load(scope.StatePath);
+        void Reply(params string[] rows)
+        {
+            state.ListReply = spareFirst ? $"[{spare},{string.Join(",", rows)}{lit}]" : $"[{string.Join(",", rows)}{lit},{spare}]";
+            state.Save(scope.StatePath);
+        }
+        var expected = new List<(string, string)> { ("dt-build", "host-one.usw2"), ("spare", "spare.usw2") };
+        if (literal) expected.Add(("dt-build-one", "lit.usw2"));
+
+        Reply(HostRow("host-one.usw2", 1, alias: "dt-build", key: 3));
+        var listed = await scope.Run("client", "discover", "--list");
+        listed.Succeeded();
+        Assert.Equal(("available", "dt-build"), Shown(listed, "host-one.usw2"));
+        Assert.Equal(("available", "spare"), Shown(listed, "spare.usw2"));
+        if (literal) Assert.Equal(("available", "dt-build-one"), Shown(listed, "lit.usw2"));
+        var paired = await scope.Run("client", "discover");
+        paired.Succeeded();
+        Assert.Contains("paired   dt-build ", paired.Output);
+        Assert.Contains("ready    spare", paired.Output);
+        Assert.Equal(expected.Order(), Pairings());
+
+        Reply(HostRow("host-two.usw2", 1, alias: "dt-build", key: 3), HostRow("host-one.usw2", 0, alias: "dt-build", key: 3));
+        listed = await scope.Run("client", "discover", "--list");
+        listed.Succeeded();
+        Assert.Equal(("available", "dt-build"), Shown(listed, "host-two.usw2"));
+        var moved = await scope.Run("client", "discover");
+        moved.Succeeded();
+        Assert.Contains("updated  dt-build", moved.Output);
+        Assert.Contains("now uses tunnel host-two.usw2", moved.Output);
+        expected[0] = ("dt-build", "host-two.usw2");
+        Assert.Equal(expected.Order(), Pairings());
+        var config = File.ReadAllBytes(scope.Config("client"));
+        var pins = File.ReadAllBytes(SshConfigFile.KnownHostsPath());
+        (await scope.Run("client", "discover")).Succeeded();
+        Assert.Equal(config, File.ReadAllBytes(scope.Config("client")));
+        Assert.Equal(pins, File.ReadAllBytes(SshConfigFile.KnownHostsPath()));
+        Assert.DoesNotContain(Pairings(), p => p.Item1.StartsWith("dt-build-", StringComparison.OrdinalIgnoreCase) && p.Item2 != "lit.usw2");
+    }
+
+    // A suffixed name can't take a name another host publishes or a saved pairing uses: every
+    // tunnel that would get it is refused, before anything is written, and the others go ahead.
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task NoTwoTunnelsGetTheSameAlias(bool literalFirst, bool literalPaired)
+    {
+        using var scope = new TestScope();
+        var lit = HostRow("lit.usw2", 1, alias: "dt-build-one", key: 4);
+        var rows = new[] { HostRow("one.usw2", 1, alias: "dt-build", key: 3), HostRow("two.usw2", 1, alias: "DT-BUILD", key: 5) };
+        var state = new SimulationState { ListReply = $"[{lit}]" };
+        state.Save(scope.StatePath);
+        if (literalPaired) (await scope.Run("client", "discover")).Succeeded();
+        state.ListReply = literalFirst ? $"[{lit},{string.Join(",", rows)}]" : $"[{string.Join(",", rows)},{lit}]";
+        state.Save(scope.StatePath);
+
+        for (var run = 0; run < 2; run++)
+        {
+            var listed = await scope.Run("client", "discover", "--list");
+            listed.Failed();
+            Assert.Equal(("refused", "dt-build-one"), Shown(listed, "one.usw2"));
+            Assert.Equal((literalPaired ? "available" : "refused", "dt-build-one"), Shown(listed, "lit.usw2"));
+            Assert.Equal(("available", "DT-BUILD-two"), Shown(listed, "two.usw2"));
+            Assert.DoesNotContain("To set these up", listed.Output);
+            var result = await scope.Run("client", "discover");
+            result.Failed();
+            Assert.Contains("dt-build-one", result.Error);
+            Assert.Contains("one.usw2", result.Error);
+            scope.UseRole("client");
+            var expected = new List<(string, string)> { ("DT-BUILD-two", "two.usw2") };
+            if (literalPaired) expected.Add(("dt-build-one", "lit.usw2"));
+            Assert.Equal(expected.Order(), Pairings());
+            if (!literalPaired) Assert.False(SshConfigFile.PinnedKey("dt-build-one").ok);
+        }
+    }
+
     [Fact]
     public async Task UnknownConnectionCountCannotSelectAnOlderLiveTunnel()
     {
