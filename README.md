@@ -6,31 +6,30 @@
 
 `dtssh` lets you `ssh` into any machine through a
 [Microsoft Dev Tunnel](https://learn.microsoft.com/azure/developer/dev-tunnels/) —
-across NAT and firewalls. In this **local-only variant**, no private key is ever
-published: each client keeps its own key and publishes only its public key,
-which hosts approve automatically (the default) or one at a time. Once paired,
-plain `ssh`, `scp`, `git`, and **VS Code Remote-SSH** use the alias.
-
-This is not an upstream release. Build from this checkout; the existing release
-installers download upstream binaries and do not provide this enrollment model.
-Do not push or publish this local work.
+across NAT and firewalls. Each client keeps its private key and publishes only
+its public key. Hosts approve clients automatically (the default) or one at a
+time. Once paired, plain `ssh`, `scp`, `git`, and **VS Code Remote-SSH** use
+the alias.
 
 Both machines sign in to the same devtunnel account. By default, dtssh trusts
-that account, as upstream dtssh does; see [Trust model](#trust-model). Hosts
+that account, as in dtssh 0.2.x; see [Trust model](#trust-model). Hosts
 that shouldn't trust it can approve each client themselves instead.
 
-## Build locally
+## Install
 
-Requires the [.NET 10 SDK](https://dotnet.microsoft.com/download) and a NativeAOT
-toolchain. For Windows ARM64:
-
-```powershell
-dotnet publish -c Release -r win-arm64 -p:PublishAot=true
+```bash
+# Linux / macOS
+curl -fsSL https://raw.githubusercontent.com/bmiddha/devtunnel-ssh/main/scripts/install-release.sh | bash
 ```
 
-The binary is in `bin/Release/net10.0/win-arm64/publish/`. This command builds a
-local artifact; it does not upload or release anything. Use the appropriate RID
-for another platform. OpenSSH `ssh` and `ssh-keygen` are required. Linux/macOS
+```powershell
+# Windows, or anywhere with PowerShell 7+ (also macOS/Linux)
+irm https://raw.githubusercontent.com/bmiddha/devtunnel-ssh/main/scripts/install-release.ps1 | iex
+```
+
+Both installers download a prebuilt binary from the latest
+[GitHub Release](https://github.com/bmiddha/devtunnel-ssh/releases).
+OpenSSH `ssh` and `ssh-keygen` are required. Linux/macOS
 hosts also need `sshd`; Windows hosts use the pinned portable OpenSSH download.
 The `devtunnel` CLI is auto-downloaded if no installed copy is available.
 
@@ -93,20 +92,19 @@ lists them). To let a revoked key in again, approve it explicitly with
 
 ### Trust model
 
-Automatic approval trusts your devtunnel account, as upstream dtssh does.
+Automatic approval trusts your devtunnel account.
 Anyone who can manage the account's tunnels, including any machine signed in to
 it, can publish a request that hosts approve, and can supply the host key a
 client pins the first time it pairs. That trust covers dtssh's own `dt-`
 aliases only: `dtssh discover` won't install a published name that could stand
 for another SSH destination.
 
-What this variant changes is what the account publishes. Tunnel descriptions
-hold only public keys, names and connection details, so someone who can only
-connect to a tunnel or read it (through an access token, an anonymous grant, or
-a grant to another tenant) gets nothing that lets them log in. Upstream's
-descriptions held the seed of a login key. dtssh also validates every
-description before using it, so a description can't inject SSH configuration,
-and skips any that fails, saying why.
+In dtssh 0.2.x, tunnel descriptions held the seed of a login key. Starting
+with 0.3.0, they hold only public keys, names and connection details.
+Someone who can only connect to a tunnel or read it (through an access token,
+an anonymous grant, or a grant to another tenant) gets nothing that lets them
+log in. dtssh validates every description before using it, so a description
+can't inject SSH configuration, and skips any that fails, saying why.
 
 Hosts find requests with `devtunnel list`. In testing with devtunnel CLI
 1.0.2115, a tunnel shared with the account through a tenant grant didn't appear
@@ -303,6 +301,18 @@ it never removes them.
    Otherwise check `dtssh host-key` on the host and run `dtssh pair <new-id>
    --host-key <fingerprint> --alias <name> --replace`. For manual approval,
    [request and approve](#use-it) each client too.
+
+## Build from source
+
+Requires the [.NET 10 SDK](https://dotnet.microsoft.com/download) and a NativeAOT
+toolchain. For Windows ARM64:
+
+```powershell
+dotnet publish -c Release -r win-arm64 -p:PublishAot=true
+```
+
+The binary is in `bin/Release/net10.0/win-arm64/publish/`. Use the appropriate
+RID for another platform.
 
 ## Local regression checks
 

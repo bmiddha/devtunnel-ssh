@@ -1,9 +1,9 @@
 # Copilot instructions for dtssh
 
-This local-only variant makes `ssh <alias>` work through a Microsoft Dev Tunnel
+`dtssh` makes `ssh <alias>` work through a Microsoft Dev Tunnel
 without publishing private keys: clients publish only public keys, which hosts
 approve automatically or explicitly. It's a single **.NET 10 NativeAOT** CLI
-(single self-contained binary). Do not push or publish these changes.
+(single self-contained binary).
 
 ## Project layout
 - `Dtssh.csproj` — `<Version>` (line ~16) is the **single source of truth** for the
