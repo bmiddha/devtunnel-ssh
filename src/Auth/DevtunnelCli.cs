@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -284,7 +285,7 @@ internal static class DevtunnelCli
         var r = await Proc.RunAsync(binary, new[] { "token", tunnelId, "--scopes", scope, "-j" }, ct)
             .ConfigureAwait(false);
         if (!r.Ok)
-            throw new DtsshException($"issue {scope} token for {tunnelId}: {r.StderrTrim}");
+            throw new DtsshException($"issue {scope} token for {tunnelId}{Detail(r)}");
 
         try
         {
@@ -326,7 +327,7 @@ internal static class DevtunnelCli
     {
         SshInput.TunnelId(tunnelId);
         var r = await Proc.RunAsync(binary ?? Binary(), new[] { "show", tunnelId, "-j" }, ct).ConfigureAwait(false);
-        if (!r.Ok) throw new DtsshException($"devtunnel show failed for {tunnelId}; check your account and connection");
+        if (!r.Ok) throw new DtsshException($"devtunnel show failed for {tunnelId}{Detail(r)}; check your account and connection");
         var tunnel = ParseTunnel(r.Stdout) ?? ParseSkippingText(r.Stdout, ParseTunnel, redact: true)
             ?? throw new DtsshException($"could not parse tunnel details for {tunnelId}");
         SshInput.TunnelId(FullId(tunnel));
@@ -336,7 +337,7 @@ internal static class DevtunnelCli
     {
         SshInput.TunnelId(tunnelId);
         var r = await Proc.RunAsync(Binary(), new[] { "delete", tunnelId, "-f" }, ct).ConfigureAwait(false);
-        if (!r.Ok) throw new DtsshException($"devtunnel delete {tunnelId}: {r.StderrTrim}");
+        if (!r.Ok) throw new DtsshException($"devtunnel delete {tunnelId}{Detail(r)}");
     }
 
     // Lists tunnels carrying the given label, decoding the terse `-j` output.
@@ -373,7 +374,7 @@ internal static class DevtunnelCli
         var r = await Proc.RunAsync(Binary(),
             new[] { "list", "--labels", label, "-j" }, ct).ConfigureAwait(false);
         if (!r.Ok)
-            throw new DtsshException("devtunnel list failed (are you logged in? run `dtssh login`)");
+            throw new DtsshException($"devtunnel list failed{Detail(r)} (are you logged in? run `dtssh login`)");
         var trimmed = r.StdoutTrim;
         if (trimmed.Length == 0) return new Listing([], false);
         // A normal first-run banner precedes a whole reply, not a recovered fragment.
@@ -475,7 +476,7 @@ internal static class DevtunnelCli
         if (!string.IsNullOrEmpty(description)) { args.Add("--description"); args.Add(description!); }
 
         var r = await Proc.RunAsync(Binary(), args, ct).ConfigureAwait(false);
-        if (!r.Ok) throw new DtsshException($"devtunnel create: {r.StderrTrim}");
+        if (!r.Ok) throw new DtsshException($"devtunnel create{Detail(r)}");
         var t = ParseTunnel(r.Stdout) ?? ParseSkippingText(r.Stdout, ParseTunnel)
             ?? throw new DtsshException("could not parse created tunnel id");
         var id = FullId(t);
@@ -489,7 +490,7 @@ internal static class DevtunnelCli
         SshInput.TunnelId(tunnelId);
         var result = await Proc.RunAsync(Binary(),
             new[] { "update", tunnelId, "--description", description, "-j" }, ct).ConfigureAwait(false);
-        if (!result.Ok) throw new DtsshException($"devtunnel update failed: {result.StderrTrim}");
+        if (!result.Ok) throw new DtsshException($"devtunnel update failed{Detail(result)}");
     }
 
     // Adds a TCP port to an existing tunnel.
@@ -500,7 +501,7 @@ internal static class DevtunnelCli
         var r = await Proc.RunAsync(Binary(),
             new[] { "port", "create", tunnelId, "-p", port.ToString(), "--protocol", "auto" }, ct)
             .ConfigureAwait(false);
-        if (!r.Ok) throw new DtsshException($"devtunnel port create {tunnelId} :{port}: {r.StderrTrim}");
+        if (!r.Ok) throw new DtsshException($"devtunnel port create {tunnelId} :{port}{Detail(r)}");
     }
 
     // The full tunnel id, joining name + cluster when the CLI reports them apart.
@@ -568,6 +569,29 @@ internal static class DevtunnelCli
                 $"dtssh: warning: skipped {skipped.Count} {(skipped.Count == 1 ? "line" : "lines")} " +
                 "that devtunnel printed with its JSON reply" +
                 (redact && skipped[0] != "Welcome to dev tunnels!" ? "" : $", starting \"{skipped[0]}\""));
+    }
+
+    // What the CLI said about a failed call, such as the service's rate limit, as ": <text>", or
+    // "" when it said nothing. The text comes from the CLI and the service rather than from dtssh,
+    // so it's kept to one line without control or format characters, and cut to 500 characters.
+    // That limit is arbitrary: the CLI's errors run to about 50 characters, such as
+    // "Tunnel not found: <id>", and 500 leaves room for longer ones while keeping a crash's
+    // stack trace from flooding a host's log.
+    internal static string Detail(ProcResult r)
+    {
+        const int max = 500;
+        var text = new StringBuilder();
+        foreach (var c in r.Stderr)
+        {
+            if (char.IsWhiteSpace(c) || char.GetUnicodeCategory(c) is UnicodeCategory.Control or UnicodeCategory.Format)
+            {
+                if (text.Length > 0 && text[^1] != ' ') text.Append(' ');
+            }
+            else text.Append(c);
+        }
+        var line = text.ToString().TrimEnd();
+        if (line.Length > max) line = line[..(char.IsHighSurrogate(line[max - 1]) ? max - 1 : max)] + "...";
+        return line.Length == 0 ? "" : ": " + line;
     }
 }
 

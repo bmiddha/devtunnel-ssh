@@ -2,6 +2,7 @@ using System.Text.Json;
 using Dtssh.Auth;
 using Dtssh.Commands;
 using Dtssh.Discovery;
+using Dtssh.Infra;
 using Dtssh.Keys;
 using Dtssh.Ssh;
 using FakeDevtunnel;
@@ -63,6 +64,33 @@ public sealed class StaleTunnelTests
         Assert.Equal(old, Assert.Single(SimulationState.Load(scope.StatePath).Tunnels).TunnelId);
         Assert.Equal(old, File.ReadAllText(SavedRequest(scope)).Trim());
         Assert.Equal(1, scope.Calls().Count(c => c == "create"));
+    }
+
+    [Fact]
+    public async Task FailedCallsSayWhatTheCliReported()
+    {
+        using var scope = new TestScope();
+        scope.AddHost("host-one.usw2", TestScope.Key(1));
+        scope.FailOperations = "list,show";
+
+        var requests = await scope.Run("host", "requests");
+        requests.Failed();
+        Assert.Contains("devtunnel list failed: simulated failure: list (are you logged in?", requests.Error);
+        var pair = await scope.Run("client", "pair", "host-one.usw2", "--host-key",
+            SshPublicKey.Parse(TestScope.Key(1)).Fingerprint);
+        pair.Failed();
+        Assert.Contains("devtunnel show failed for host-one.usw2: simulated failure: show;", pair.Error);
+    }
+
+    [Fact]
+    public void CliFailureTextIsOnePrintableLine()
+    {
+        Assert.Equal("", DevtunnelCli.Detail(new ProcResult(1, "", " \r\n\u0007")));
+        Assert.Equal(": [31mRate limit exceeded. [0m Please wait a minute.", DevtunnelCli.Detail(new ProcResult(1, "",
+            "\u001b[31mRate limit exceeded.\u001b[0m\r\nPlease wait\u202e a minute.\u0007\n")));
+        // Cut at 500 characters, never between the two halves of an emoji.
+        Assert.Equal(": " + new string('x', 499) + "...",
+            DevtunnelCli.Detail(new ProcResult(1, "", new string('x', 499) + "\U0001F60A and more")));
     }
 
     [Fact]
