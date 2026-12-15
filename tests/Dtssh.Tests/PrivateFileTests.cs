@@ -683,7 +683,7 @@ public sealed class PrivateFileTests
             return Task.CompletedTask;
         }));
         if (failure is "empty" or "mismatch") Assert.Contains("SHA-256 mismatch", error.Message);
-        Assert.Contains("DTSSH_DEVTUNNEL", error.Message);
+        Assert.Contains("install it from https://aka.ms/devtunnels or set DTSSH_DEVTUNNEL", error.Message);
         Assert.Equal("original", File.ReadAllText(managed));
         Assert.Empty(Directory.GetFiles(Paths.BinDir(), "devtunnel-dl-*"));
     }
