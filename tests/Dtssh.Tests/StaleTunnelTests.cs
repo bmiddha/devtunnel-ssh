@@ -892,7 +892,7 @@ public sealed class StaleTunnelTests
         result.Failed();
         Assert.Contains("incomplete", result.Error, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("no discoverable hosts", result.Output);
-        Assert.DoesNotContain("no public-key requests", result.Output);
+        Assert.DoesNotContain("no requests found", result.Output);
         Assert.False(Directory.Exists(scope.Home("client")));
     }
 

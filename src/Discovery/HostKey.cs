@@ -24,6 +24,6 @@ internal static class HostKey
                 return;
             }
         }
-        throw new DtsshException("no verified version-2 pairing for this tunnel and port; run dtssh pair with the host's verified fingerprint");
+        throw new DtsshException("no verified pairing for this tunnel and port; run `dtssh pair` with the host's fingerprint");
     }
 }

@@ -10,8 +10,8 @@ namespace Dtssh.Commands;
 internal static class ProxyCommand
 {
     private const string StaleTunnelHint =
-        "If the host now uses a new tunnel, run `dtssh discover`: it moves this alias there when the " +
-        "host key is unchanged. If the key changed too, check it on the host (`dtssh host-key`), then run " +
+        "If the host moved to a new tunnel, run `dtssh discover`; it moves this alias if the host key is " +
+        "unchanged. If the key changed too, check it on the host (`dtssh host-key`), then run " +
         "`dtssh pair <new-tunnel-id> --host-key <fingerprint shown on the host> --alias <alias> --replace`. " +
         "`dtssh doctor` shows which saved tunnels still exist.";
 
@@ -81,7 +81,7 @@ internal static class ProxyCommand
             await client.WaitForForwardedPortAsync(port, ct).ConfigureAwait(false);
 
             var stream = await client.ConnectToForwardedPortAsync(port, ct).ConfigureAwait(false)
-                ?? throw new DtsshException($"forwarded port {port} not available on tunnel {tunnelId}");
+                ?? throw new DtsshException($"port {port} is not forwarded on tunnel {tunnelId}");
 
             Log.Debugf("proxy: bridging stdio to forwarded port {0}", port);
             await using (stream)
@@ -97,7 +97,7 @@ internal static class ProxyCommand
         catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
         {
             throw new DtsshException(
-                $"timed out preparing tunnel {tunnelId} port {port} after 60 seconds");
+                $"timed out after 60 seconds connecting to tunnel {tunnelId} port {port}");
         }
     }
 
