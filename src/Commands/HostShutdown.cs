@@ -26,6 +26,7 @@ internal static class HostShutdown
         {
             Console.CancelKeyPress += onCancelKeyPress;
             AppDomain.CurrentDomain.ProcessExit += OnSignal;
+            using var external = requested.Token.Register(() => OnSignal(null, EventArgs.Empty));
 
             try { await wait(done.Task, cts.Token).ConfigureAwait(false); }
             catch (OperationCanceledException) { }
@@ -39,4 +40,9 @@ internal static class HostShutdown
         }
         return stopping;
     }
+
+    private static readonly CancellationTokenSource requested = new();
+
+    // Stops a host as Ctrl+C does, from outside the console (a Windows task's conhost exiting).
+    internal static void RequestStop() => requested.Cancel();
 }

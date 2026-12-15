@@ -1,6 +1,13 @@
+using System.Buffers;
+using System.Buffers.Text;
+using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using Dtssh.Auth;
+using Dtssh.Commands;
 using Dtssh.Infra;
 
 namespace Dtssh.Service;
@@ -23,6 +30,7 @@ internal interface IServiceManager
     void Uninstall();
     void Start();
     void Stop();
+    void Restart();
     void Status();
     void Logs();
     string UnitPath();
@@ -44,11 +52,15 @@ internal static class ServiceManager
     // redirection (macOS, Windows). systemd uses journald instead.
     public static string LogPath() => Path.Combine(Paths.LogsDir(), Name + ".log");
 
+    // Set for the host by every installed service.
+    private const string SupervisedVariable = "DTSSH_SERVICE";
+    internal const string SupervisedEnv = SupervisedVariable + "=1";
+
     // Captures the current interactive PATH so the installed service can locate
     // the devtunnel/ssh tooling that was resolvable at install time.
     public static IReadOnlyList<string> DefaultEnv()
     {
-        var env = new List<string> { "DTSSH_SERVICE=1" };
+        var env = new List<string> { SupervisedEnv };
         void Add(string k) { var v = Environment.GetEnvironmentVariable(k); if (!string.IsNullOrEmpty(v)) env.Add($"{k}={v}"); }
         Add("PATH");
         Add("DTSSH_HOME");
@@ -60,19 +72,23 @@ internal static class ServiceManager
 // Shared process helpers for the service managers.
 internal static class Svc
 {
+    // Runs supervisor commands; offline checks stand in a fake supervisor here.
+    internal static Func<string, string[], ProcResult> Exec { get; set; } =
+        (name, args) => Proc.RunAsync(name, args).GetAwaiter().GetResult();
+
     // Runs a command, streaming output to the user's stderr; throws on failure.
     public static void Run(string name, params string[] args)
     {
-        var r = Proc.RunAsync(name, args).GetAwaiter().GetResult();
+        var r = Exec(name, args);
         if (r.Stdout.Length > 0) Console.Error.Write(r.Stdout);
         if (r.Stderr.Length > 0) Console.Error.Write(r.Stderr);
-        if (!r.Ok) throw new DtsshException($"{name} {string.Join(' ', args)}: exit {r.ExitCode}");
+        if (!r.Ok) throw new DtsshException($"{name} {args.FirstOrDefault()}: exit {r.ExitCode}");
     }
 
     // Runs a best-effort command, returning success and discarding output.
     public static bool TryRun(string name, params string[] args)
     {
-        try { return Proc.RunAsync(name, args).GetAwaiter().GetResult().Ok; }
+        try { return Exec(name, args).Ok; }
         catch { return false; }
     }
 
@@ -93,19 +109,66 @@ internal static class Svc
         // The running service keeps the log open for writing, so share read+write
         // to avoid a sharing violation on Windows ("used by another process").
         byte[] bytes;
+        bool partial;
         using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read,
                    FileShare.ReadWrite | FileShare.Delete))
         {
             const int max = 16 * 1024;
-            if (fs.Length > max) fs.Seek(-max, SeekOrigin.End);
+            partial = fs.Length > max;
+            if (partial) fs.Seek(-max, SeekOrigin.End);
             using var ms = new MemoryStream();
             fs.CopyTo(ms);
             bytes = ms.ToArray();
         }
+        var text = DecodeLog(bytes, partial);
         Console.Error.WriteLine($"==> {path} <==");
-        Console.Error.Write(Encoding.UTF8.GetString(bytes));
-        if (bytes.Length > 0 && bytes[^1] != (byte)'\n') Console.Error.WriteLine();
+        Console.Error.Write(text);
+        if (text.Length > 0 && text[^1] != '\n') Console.Error.WriteLine();
     }
+
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+
+    // Logs are UTF-8 now; older Windows logs hold UTF-16LE (PowerShell `>>`) or
+    // console code page (cmd `>>`) lines, so each line is decoded on its own.
+    internal static string DecodeLog(ReadOnlySpan<byte> bytes, bool partial)
+    {
+        if (partial && bytes.IndexOf((byte)'\n') is var cut and >= 0) bytes = bytes[(cut + 1)..];
+        var text = new StringBuilder();
+        while (!bytes.IsEmpty)
+        {
+            var nl = bytes.IndexOf((byte)'\n');
+            var line = nl < 0 ? bytes : bytes[..(nl + 1)];
+            bytes = bytes[line.Length..];
+            text.Append(DecodeLine(line));
+        }
+        return text.Replace("\uFEFF", "").ToString();
+    }
+
+    private static string DecodeLine(ReadOnlySpan<byte> line)
+    {
+        // A UTF-16LE line starts after the 0x00 high byte of the previous '\n'.
+        var wide = line.StartsWith((byte)0) ? line[1..] : line;
+        if (wide.Contains((byte)0))
+        {
+            var newline = wide.Length % 2 == 1 && wide[^1] == (byte)'\n';
+            return Encoding.Unicode.GetString(wide[..(wide.Length & ~1)]) + (newline ? "\n" : "");
+        }
+        try { return StrictUtf8.GetString(wide); }
+        catch (DecoderFallbackException) { return LegacyText(wide); }
+    }
+
+    private static string LegacyText(ReadOnlySpan<byte> line)
+    {
+        if (!OperatingSystem.IsWindows()) return Encoding.UTF8.GetString(line);
+        const uint OemCodePage = 1;
+        var bytes = line.ToArray();
+        var chars = new ushort[bytes.Length];
+        var n = MultiByteToWideChar(OemCodePage, 0, bytes, bytes.Length, chars, chars.Length);
+        return n > 0 ? new string(MemoryMarshal.Cast<ushort, char>(chars.AsSpan(0, n))) : Encoding.UTF8.GetString(line);
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern int MultiByteToWideChar(uint codePage, uint flags, byte[] source, int sourceLength, ushort[] destination, int destinationLength);
 
     public static string HomeDir() => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 }
@@ -160,6 +223,7 @@ internal sealed class SystemdManager : IServiceManager
 
     public void Start() => Svc.Run("systemctl", "--user", "start", Unit);
     public void Stop() => Svc.Run("systemctl", "--user", "stop", Unit);
+    public void Restart() => Svc.Run("systemctl", "--user", "restart", Unit);
     public void Status() => Svc.Run("systemctl", "--user", "--no-pager", "status", Unit);
     public void Logs() => Svc.Run("journalctl", "--user", "-u", Unit, "-n", "200", "--no-pager");
 
@@ -172,15 +236,38 @@ internal sealed class SystemdManager : IServiceManager
 internal sealed class LaunchdManager : IServiceManager
 {
     private const string Label = "com.bmiddha.dtssh-host";
+    private readonly uint _uid;
+    private readonly string _home;
 
     [DllImport("libc", SetLastError = false)]
     private static extern uint getuid();
 
-    public string UnitPath() =>
-        Path.Combine(Svc.HomeDir(), "Library", "LaunchAgents", Label + ".plist");
+    public LaunchdManager() : this(getuid(), Svc.HomeDir()) { }
 
-    private static string Domain() => "gui/" + getuid();
-    private static string Target() => Domain() + "/" + Label;
+    internal LaunchdManager(uint uid, string home) { _uid = uid; _home = home; }
+
+    public string UnitPath() =>
+        Path.Combine(_home, "Library", "LaunchAgents", Label + ".plist");
+
+    private string Domain() => "gui/" + _uid;
+    private string Target() => Domain() + "/" + Label;
+
+    // launchctl's exit code for "Could not find service".
+    internal const int NotFound = 113;
+    private const int NoGuiDomain = 112;
+
+    // Only a "not found" answer means unloaded; any other failure is an unknown state.
+    private bool Loaded()
+    {
+        ProcResult r;
+        try { r = Svc.Exec("launchctl", ["print", Target()]); }
+        catch (Exception e) { throw new DtsshException($"could not tell whether {Label} is loaded: {e.Message}"); }
+        if (r.Ok) return true;
+        if (r.ExitCode == NotFound) return false;
+        // Agents load only into gui/<uid>. Only a missing domain proves this one isn't loaded.
+        if (r.ExitCode == NoGuiDomain && Svc.Exec("launchctl", ["print", Domain()]).ExitCode == NoGuiDomain) return false;
+        throw new DtsshException($"could not tell whether {Label} is loaded: launchctl print exit {r.ExitCode}");
+    }
 
     public void Install(ServiceConfig cfg)
     {
@@ -189,9 +276,10 @@ internal sealed class LaunchdManager : IServiceManager
         Directory.CreateDirectory(Path.GetDirectoryName(ServiceManager.LogPath())!);
         File.WriteAllText(path, Render(cfg));
         Svc.TryRun("launchctl", "bootout", Target());
+        // An interrupted uninstall can leave the label disabled, which blocks bootstrap.
+        Svc.TryRun("launchctl", "enable", Target());
         if (!Svc.TryRun("launchctl", "bootstrap", Domain(), path))
             Svc.Run("launchctl", "load", "-w", path);
-        Svc.TryRun("launchctl", "enable", Target());
         Svc.TryRun("launchctl", "kickstart", "-k", Target());
     }
 
@@ -229,48 +317,329 @@ internal sealed class LaunchdManager : IServiceManager
 
     public void Uninstall()
     {
-        if (!Svc.TryRun("launchctl", "bootout", Target()))
-            Svc.TryRun("launchctl", "unload", "-w", UnitPath());
+        // A stopped agent isn't loaded; `unload -w` would leave it disabled for a reinstall.
+        if (Loaded())
+        {
+            // bootout ends the caller when it runs over the host's SSH; disabled, the agent won't load at login.
+            Svc.TryRun("launchctl", "disable", Target());
+            if (!Svc.TryRun("launchctl", "bootout", Target()))
+                Svc.Run("launchctl", "unload", "-w", UnitPath());
+            if (Loaded())
+            {
+                Svc.TryRun("launchctl", "enable", Target());
+                throw new DtsshException("launchctl left the service loaded; its plist was retained");
+            }
+        }
         try { if (File.Exists(UnitPath())) File.Delete(UnitPath()); } catch (Exception e) { throw new DtsshException(e.Message); }
+        // Clears the override so a later install can load the label.
+        Svc.TryRun("launchctl", "enable", Target());
     }
 
-    public void Start() => Svc.Run("launchctl", "kickstart", "-k", Target());
-    public void Stop() => Svc.Run("launchctl", "kill", "SIGTERM", Target());
-    public void Status() => Svc.Run("launchctl", "print", Target());
+    // A stopped agent is unloaded, so `start` loads it again (RunAtLoad starts the host).
+    public void Start()
+    {
+        if (Loaded()) { Svc.Run("launchctl", "kickstart", "-k", Target()); return; }
+        var path = UnitPath();
+        if (!File.Exists(path))
+            throw new DtsshException($"service is not installed ({path}); run `dtssh service install`");
+        Svc.TryRun("launchctl", "enable", Target());
+        // launchd may still be tearing down a just-booted-out agent ("Bootstrap failed: 5").
+        for (var attempt = 1; attempt < BootstrapAttempts; attempt++)
+        {
+            if (Svc.TryRun("launchctl", "bootstrap", Domain(), path) || Loaded()) return;
+            BootstrapBackoff(TimeSpan.FromMilliseconds(250 << (attempt - 1)));
+        }
+        Svc.Run("launchctl", "bootstrap", Domain(), path);
+    }
+
+    internal const int BootstrapAttempts = 4;
+    internal static Action<TimeSpan> BootstrapBackoff { get; set; } = Thread.Sleep;
+
+    // Start already kickstarts loaded agents. Never boot out the caller's SSH session first.
+    public void Restart() => Start();
+
+    // KeepAlive relaunches a signalled host, so unload the agent instead.
+    public void Stop()
+    {
+        if (Loaded()) Svc.Run("launchctl", "bootout", Target());
+    }
+
+    public void Status()
+    {
+        if (!Loaded())
+            throw new DtsshException(File.Exists(UnitPath())
+                ? "service is stopped; start it with `dtssh service start`"
+                : $"service is not installed ({UnitPath()})");
+        Svc.Run("launchctl", "print", Target());
+    }
+
     public void Logs() => Svc.TailFile(ServiceManager.LogPath());
 }
 
-// --- Windows: Task Scheduler ---
-internal sealed class SchtasksManager : IServiceManager
+// `dtssh __service-run <data>`: the Windows task's fixed launcher. data is base64url
+// JSON {"v":1,"log":...,"env":["K=V"],"args":[...]}; it is never run as script.
+internal static class ServiceTask
 {
-    private const string TaskName = "\\dtssh-host";
+    public const string Verb = "__service-run";
 
-    public string UnitPath() => Path.Combine(Path.GetTempPath(), ServiceManager.Name + ".xml");
+    // The host stops gracefully when the task's conhost ends; it is killed after this.
+    internal static TimeSpan StopGrace { get; set; } = TimeSpan.FromSeconds(15);
+    internal static TimeSpan LockWait { get; set; } = TimeSpan.FromSeconds(30);
+
+    // stateRoot is the host's Paths.StateRoot(); callers outside the host derive it from the task.
+    internal static string LockPath(string? stateRoot = null) => Path.Combine(stateRoot ?? Paths.StateRoot(), "service", "host.lock");
+    private static string PidPath(string? stateRoot = null) => Path.Combine(stateRoot ?? Paths.StateRoot(), "service", "host.pid");
+
+    // The state root of a host launched with this environment, as Paths computes it on Windows.
+    internal static string StateRoot(Launch launch) =>
+        launch.Env.LastOrDefault(e => e.Key == "DTSSH_HOME").Value is { Length: > 0 } home ? home
+            : Environment.GetEnvironmentVariable("LOCALAPPDATA") is { Length: > 0 } local ? Path.Combine(local, "dtssh")
+            : Path.Combine(Svc.HomeDir(), "AppData", "Local", "dtssh");
+
+    internal sealed record Launch(string Log, IReadOnlyList<(string Key, string Value)> Env, IReadOnlyList<string> Args);
+
+    public static string Encode(IEnumerable<string> env, IEnumerable<string> args, string log)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var w = new Utf8JsonWriter(buffer))
+        {
+            w.WriteStartObject();
+            w.WriteNumber("v", 1);
+            w.WriteString("log", log);
+            w.WriteStartArray("env");
+            foreach (var e in env) w.WriteStringValue(e);
+            w.WriteEndArray();
+            w.WriteStartArray("args");
+            foreach (var a in args) w.WriteStringValue(a);
+            w.WriteEndArray();
+            w.WriteEndObject();
+        }
+        return Base64Url.EncodeToString(buffer.WrittenSpan);
+    }
+
+    public static Launch Decode(string data)
+    {
+        var bad = new DtsshException("invalid service task; reinstall it with `dtssh service install`");
+        try
+        {
+            using var doc = JsonDocument.Parse(Base64Url.DecodeFromChars(data));
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) throw bad;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            int? version = null;
+            string? log = null;
+            List<(string, string)>? env = null;
+            List<string>? args = null;
+            foreach (var p in doc.RootElement.EnumerateObject())
+            {
+                if (!seen.Add(p.Name)) throw bad;
+                switch (p.Name)
+                {
+                    case "v": version = p.Value.GetInt32(); break;
+                    case "log": log = Text(p.Value); break;
+                    case "env":
+                        env = Texts(p.Value).Select(e => e.IndexOf('=') is var i and > 0 ? (e[..i], e[(i + 1)..]) : throw bad).ToList();
+                        break;
+                    case "args": args = Texts(p.Value); break;
+                    default: throw bad;
+                }
+            }
+            if (version != 1 || log is null || !Path.IsPathFullyQualified(log) || env is null || args is null) throw bad;
+            return new Launch(log, env, args);
+        }
+        catch (Exception e) when (e is FormatException or JsonException or InvalidOperationException) { throw bad; }
+
+        string Text(JsonElement v) => v.GetString() is { } s && !s.Contains('\0') ? s : throw bad;
+        List<string> Texts(JsonElement v) => v.ValueKind == JsonValueKind.Array ? v.EnumerateArray().Select(Text).ToList() : throw bad;
+    }
+
+    // Applies the task's environment, appends all output to its log as UTF-8, then runs host.
+    public static async Task<int> RunAsync(string[] args, Func<string[], Task<int>> host)
+    {
+        Launch launch;
+        try { launch = args.Length == 1 ? Decode(args[0]) : throw new DtsshException($"usage: dtssh {Verb} <data>"); }
+        catch (DtsshException e)
+        {
+            Console.Error.WriteLine($"dtssh: {e.Message}");
+            try { File.AppendAllText(ServiceManager.LogPath(), $"dtssh: {e.Message}{Environment.NewLine}"); } catch { }
+            return 2;
+        }
+        foreach (var (key, value) in launch.Env) Environment.SetEnvironmentVariable(key, value);
+        FileStream file;
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(launch.Log)!);
+            file = new FileStream(launch.Log, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"dtssh: cannot open {launch.Log}: {e.Message}");
+            return 1;
+        }
+        var log = TextWriter.Synchronized(new StreamWriter(file, new UTF8Encoding(false)) { AutoFlush = true });
+        Console.SetOut(log);
+        Console.SetError(log);
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => log.WriteLine($"dtssh: {e.ExceptionObject}");
+
+        using var instance = await LockAsync().ConfigureAwait(false);
+        if (instance is null)
+        {
+            log.WriteLine($"dtssh: another service host still holds {LockPath()}; not starting a second one");
+            return 1;
+        }
+        using (var self = Process.GetCurrentProcess())
+            PrivateFiles.WriteAllText(PidPath(), Owner(self), protectDirectory: false);
+        // Never closed: closing a kill-on-close job ends this process too. Exit closes it.
+        var job = OperatingSystem.IsWindows() ? HostJob.Join(log) : 0;
+        using var parent = OperatingSystem.IsWindows() ? ParentExitMonitor.Start() : null;
+        using var stop = parent?.Token.Register(() =>
+        {
+            log.WriteLine("dtssh: service task ended; stopping the host");
+            HostShutdown.RequestStop();
+            _ = Task.Delay(StopGrace).ContinueWith(_ =>
+            {
+                // Startup and relay teardown can ignore RequestStop; this frees the lock for the next host.
+                log.WriteLine("dtssh: host did not stop in time; ending it and its processes");
+                HostJob.EndAll(job, log);
+            }, TaskScheduler.Default);
+        });
+        try { return await host([.. launch.Args]).ConfigureAwait(false); }
+        finally
+        {
+            try { File.Delete(PidPath()); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    private static async Task<FileStream?> LockAsync()
+    {
+        PrivateFiles.EnsureDirectory(Path.GetDirectoryName(LockPath())!);
+        var clock = Stopwatch.StartNew();
+        while (true)
+        {
+            try { return PrivateFiles.Lock(LockPath()); }
+            catch (IOException) when (clock.Elapsed < LockWait) { await Task.Delay(250).ConfigureAwait(false); }
+            catch (IOException) { return null; }
+        }
+    }
+
+    private static string Owner(Process p) => string.Create(CultureInfo.InvariantCulture,
+        $"{p.Id} {p.StartTime.ToUniversalTime().Ticks}");
+
+    // Windows start times are exact; Unix ones are derived from boot time and drift by milliseconds between processes.
+    private static bool SameStart(Process p, long ticks)
+    {
+        var diff = Math.Abs(p.StartTime.ToUniversalTime().Ticks - ticks);
+        return OperatingSystem.IsWindows() ? diff == 0 : diff <= TimeSpan.TicksPerSecond;
+    }
+
+    // Whether no service host holds the lock. Never creates it.
+    internal static bool Stopped(string? stateRoot = null)
+    {
+        var lockPath = LockPath(stateRoot);
+        PrivateFiles.RejectLink(lockPath);
+        try
+        {
+            using var probe = new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            return true;
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return true; }
+        catch (IOException) { return false; }
+    }
+
+    // Waits for the host to release its lock, then kills the recorded host if it hasn't.
+    internal static void ConfirmStopped(TimeSpan timeout, string? stateRoot = null)
+    {
+        if (WaitStopped(timeout, stateRoot)) return;
+        Process? p = null;
+        try
+        {
+            var owner = PrivateFiles.ReadAllText(PidPath(stateRoot)).Trim().Split(' ');
+            p = Process.GetProcessById(int.Parse(owner[0], CultureInfo.InvariantCulture));
+            if (owner.Length == 2 && SameStart(p, long.Parse(owner[1], CultureInfo.InvariantCulture)))
+            {
+                Console.Error.WriteLine($"dtssh: service host {p.Id} did not stop; killing it");
+                p.Kill(entireProcessTree: true);
+                p.WaitForExit(5000);
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException
+            or FormatException or OverflowException or InvalidOperationException
+            or System.ComponentModel.Win32Exception) { }
+        finally { p?.Dispose(); }
+        if (!WaitStopped(TimeSpan.FromSeconds(5), stateRoot))
+            throw new DtsshException($"the service host is still running; it holds {LockPath(stateRoot)}");
+    }
+
+    private static bool WaitStopped(TimeSpan timeout, string? stateRoot)
+    {
+        var clock = Stopwatch.StartNew();
+        while (!Stopped(stateRoot))
+        {
+            if (clock.Elapsed >= timeout) return false;
+            Thread.Sleep(200);
+        }
+        return true;
+    }
+}
+
+// --- Windows: Task Scheduler ---
+internal sealed class SchtasksManager(Func<string, string?>? readTask = null) : IServiceManager
+{
+    // Live probes use throwaway names; never the real task.
+    internal static string TaskName { get; set; } = "\\dtssh-host";
+
+    internal static TimeSpan StopTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
+    public string UnitPath() => TaskName;
 
     public void Install(ServiceConfig cfg)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(ServiceManager.LogPath())!);
-        var xmlPath = UnitPath();
+        var dir = Path.Combine(Paths.StateRoot(), "tasks");
+        PrivateFiles.EnsureDirectory(dir);
+        var xmlPath = Path.Combine(dir, Path.GetRandomFileName() + ".xml");
         WriteXml(xmlPath, cfg);
         try
         {
+            if (ReadTask() is { } existing)
+                EndLegacy(existing, () => Svc.Run("schtasks", "/Change", "/TN", TaskName, "/DISABLE"));
             Svc.Run("schtasks", "/Create", "/TN", TaskName, "/XML", xmlPath, "/F");
             Svc.Run("schtasks", "/Run", "/TN", TaskName);
         }
-        finally { try { File.Delete(xmlPath); } catch { } }
+        finally
+        {
+            try { File.Delete(xmlPath); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            { Console.Error.WriteLine($"dtssh: could not remove {xmlPath}: {e.Message}"); }
+        }
     }
 
-    internal static void WriteXml(string path, ServiceConfig cfg) =>
-        File.WriteAllText(path, Render(cfg), Encoding.Unicode /*UTF-16*/);
+    internal static void WriteXml(string path, ServiceConfig cfg)
+    {
+        var xml = Render(cfg);
+        var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        try
+        {
+            using (file)
+            using (var writer = new StreamWriter(file, Encoding.Unicode))
+                writer.Write(xml);
+        }
+        catch
+        {
+            File.Delete(path);
+            throw;
+        }
+    }
 
     private static string Render(ServiceConfig cfg)
     {
-        var argv = new List<string> { cfg.Exe, "host" };
-        argv.AddRange(cfg.HostArgs);
-        var command = argv[0];
-        var arguments = string.Join(' ', argv.Skip(1).Select(QuoteIfSpace));
-        var logFile = ServiceManager.LogPath();
-        var wrapped = $"/d /s /c \"{QuoteIfSpace(command)} {arguments} >> \"{logFile}\" 2>&1\"";
+        // Task Scheduler expands %VAR% in arguments.
+        if (cfg.Exe.IndexOfAny(['%', '"']) >= 0)
+            throw new DtsshException($"cannot install the service from a path containing % or \": {cfg.Exe}");
+        var data = ServiceTask.Encode(
+            cfg.Env.Where(e => e != ServiceManager.SupervisedEnv).Append(ServiceManager.SupervisedEnv),
+            cfg.HostArgs, ServiceManager.LogPath());
+        _ = ServiceTask.Decode(data);
         var conhost = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.Windows),
             "System32",
@@ -292,7 +661,7 @@ internal sealed class SchtasksManager : IServiceManager
         b.Append("    </Principal>\n");
         b.Append("  </Principals>\n");
         b.Append("  <Settings>\n");
-        b.Append("    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n");
+        b.Append("    <MultipleInstancesPolicy>StopExisting</MultipleInstancesPolicy>\n");
         b.Append("    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n");
         b.Append("    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n");
         b.Append("    <AllowHardTerminate>true</AllowHardTerminate>\n");
@@ -308,7 +677,7 @@ internal sealed class SchtasksManager : IServiceManager
         b.Append("  <Actions Context=\"Author\">\n");
         b.Append("    <Exec>\n");
         b.Append($"      <Command>{Svc.XmlEsc(conhost)}</Command>\n");
-        b.Append($"      <Arguments>{Svc.XmlEsc("--headless cmd.exe " + wrapped)}</Arguments>\n");
+        b.Append($"      <Arguments>{Svc.XmlEsc($"--headless \"{cfg.Exe}\" {ServiceTask.Verb} {data}")}</Arguments>\n");
         b.Append("    </Exec>\n");
         b.Append("  </Actions>\n");
         b.Append("</Task>\n");
@@ -317,14 +686,101 @@ internal sealed class SchtasksManager : IServiceManager
 
     public void Uninstall()
     {
+        // Stopping the host can end this process when it runs over the host's SSH; disable autostart first.
+        var xml = Definition();
+        var arguments = Arguments(xml);
+        Svc.Run("schtasks", "/Change", "/TN", TaskName, "/DISABLE");
+        EndLegacy(xml);
         Svc.TryRun("schtasks", "/End", "/TN", TaskName);
+        ServiceTask.ConfirmStopped(StopTimeout, StateRoot(arguments));
         Svc.Run("schtasks", "/Delete", "/TN", TaskName, "/F");
     }
 
-    public void Start() => Svc.Run("schtasks", "/Run", "/TN", TaskName);
-    public void Stop() => Svc.Run("schtasks", "/End", "/TN", TaskName);
-    public void Status() => Svc.Run("schtasks", "/Query", "/TN", TaskName, "/V", "/FO", "LIST");
+    private string? ReadTask() => (readTask ?? RegisteredTask.ReadXml)(TaskName);
+
+    private string Definition()
+    {
+        var xml = ReadTask() ?? throw new DtsshException("Windows task not found; run `dtssh service install`");
+        if (LegacyShape(xml) is not null)
+            Console.Error.WriteLine("dtssh: old Windows launcher; reinstall with `dtssh service install`");
+        return xml;
+    }
+
+    private static string Arguments(string xml)
+    {
+        var m = Regex.Match(xml, "<Arguments>(.*?)</Arguments>", RegexOptions.Singleline);
+        var args = System.Net.WebUtility.HtmlDecode(m.Groups[1].Value).Trim();
+        if (!m.Success || args.Length == 0 || args.Contains('\uFFFD'))
+            throw new DtsshException("cannot read the Windows task arguments safely; disable the task, then sign out or restart Windows before removing it");
+        return args;
+    }
+
+    // Older tasks ran `dtssh host ... >> log` under cmd.exe: v0.1.0-v0.2.1 as the task's command,
+    // v0.2.2-v0.3.0 inside `conhost --headless cmd.exe /d /s /c "..."`.
+    private const string LegacyPrefix = "--headless cmd.exe ";
+
+    private static (string? Conhost, string Cmd)? LegacyShape(string xml)
+    {
+        var arguments = Arguments(xml);
+        var command = Regex.Match(xml, "<Command>(.*?)</Command>", RegexOptions.Singleline) is { Success: true } m
+            ? System.Net.WebUtility.HtmlDecode(m.Groups[1].Value).Trim().Trim('"') : "";
+        if (Path.GetFileName(command).Equals("cmd.exe", StringComparison.OrdinalIgnoreCase)) return (null, arguments);
+        return arguments.StartsWith(LegacyPrefix, StringComparison.OrdinalIgnoreCase)
+            ? (arguments, arguments[LegacyPrefix.Length..]) : null;
+    }
+
+    private static readonly Regex SystemSshd = new(@"(?<![^\s""])--system-sshd(?![\w-])");
+
+    private static void EndLegacy(string xml, Action? beforeInstallStop = null)
+    {
+        if (LegacyShape(xml) is not { } shape) return;
+        // With --system-sshd, sessions come from Windows OpenSSH rather than the host's tree,
+        // but still end with its tunnel, before the new task exists.
+        if (beforeInstallStop is not null && SystemSshd.IsMatch(shape.Cmd) && LegacyTask.InSshSession())
+            throw new DtsshException(LegacyTask.FromSsh);
+        LegacyTask.End(shape.Conhost, shape.Cmd, beforeInstallStop);
+    }
+
+    // Where the task's host keeps its lock; the caller's DTSSH_HOME may differ.
+    private static string? StateRoot(string arguments)
+    {
+        var at = arguments.LastIndexOf(ServiceTask.Verb + " ", StringComparison.Ordinal);
+        if (at < 0) return null;
+        try { return ServiceTask.StateRoot(ServiceTask.Decode(arguments[(at + ServiceTask.Verb.Length + 1)..].Trim())); }
+        catch (DtsshException) { return null; }
+    }
+
+    public void Start()
+    {
+        Definition();
+        Svc.Run("schtasks", "/Change", "/TN", TaskName, "/ENABLE");
+        Svc.Run("schtasks", "/Run", "/TN", TaskName);
+    }
+
+    public void Restart()
+    {
+        // Task Scheduler owns both steps even if stopping the host disconnects the caller.
+        if (!Definition().Contains(">StopExisting<", StringComparison.OrdinalIgnoreCase))
+            throw new DtsshException("reinstall with `dtssh service install` before restarting this Windows task");
+        Svc.Run("schtasks", "/Change", "/TN", TaskName, "/ENABLE");
+        Svc.Run("schtasks", "/Run", "/TN", TaskName);
+    }
+
+    // /End ends only the launcher; find an older task's tree first, while its root still runs.
+    // The current host notices its launcher exit and stops, which ConfirmStopped verifies.
+    public void Stop()
+    {
+        var xml = Definition();
+        var arguments = Arguments(xml);
+        EndLegacy(xml);
+        Svc.Run("schtasks", "/End", "/TN", TaskName);
+        ServiceTask.ConfirmStopped(StopTimeout, StateRoot(arguments));
+    }
+    public void Status()
+    {
+        Definition();
+        Svc.Run("schtasks", "/Query", "/TN", TaskName, "/V", "/FO", "LIST");
+    }
     public void Logs() => Svc.TailFile(ServiceManager.LogPath());
 
-    private static string QuoteIfSpace(string s) => s.Any(c => c is ' ' or '\t') ? "\"" + s + "\"" : s;
 }

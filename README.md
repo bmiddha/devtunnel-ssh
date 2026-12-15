@@ -224,7 +224,25 @@ but is redundant. Setting `--persist=false` (or `0`, `no`, or `off`) is rejected
 Unknown options, unexpected arguments, and missing option values are rejected.
 
 The service keeps the approval mode it was installed with; reinstall it to
-change the mode.
+change the mode. On macOS, `stop` unloads the LaunchAgent until `start` or
+the next login. `restart` asks the service manager to replace the running
+host, even when that disconnects your SSH session. On Windows, reinstall
+existing tasks first; the new task also restarts a running host on `start`.
+On Windows, the host stops when its task ends (it and its processes are
+killed after 15 seconds), only one runs at a time, and `stop` and `uninstall`
+wait for it to exit (killing it after 30 seconds). `uninstall` turns off
+autostart first, so the host stays off even if uninstalling ends your SSH
+session. Reinstalling, stopping or uninstalling a task from dtssh 0.3.0 or
+earlier also ends its host.
+When the Windows host exits, its job also ends processes started from SSH
+sessions, even if they detached from the shell.
+
+**Migrating a Windows service from dtssh 0.3.0 or earlier:** run
+`dtssh service install` from a local session. An install is refused, without
+changing or stopping anything, when it runs over the old host's own SSH, or
+over any SSH session when the old host used `--system-sshd`. A local install
+disables the old logon task before stopping the host, so signing out cannot
+restart the old service.
 
 ## Commands
 

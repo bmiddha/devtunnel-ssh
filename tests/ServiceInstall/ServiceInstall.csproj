@@ -10,8 +10,12 @@
     <Compile Include="..\..\src\Infra\Flags.cs" Link="Flags.cs" />
     <Compile Include="..\..\src\Commands\ServiceInstallOptions.cs" Link="ServiceInstallOptions.cs" />
     <Compile Include="..\..\src\Service\ServiceManager.cs" Link="ServiceManager.cs" />
+    <Compile Include="..\..\src\Service\WindowsTasks.cs" Link="WindowsTasks.cs" />
     <Compile Include="..\..\src\Infra\Paths.cs" Link="Paths.cs" />
+    <Compile Include="..\..\src\Infra\PrivateFiles.cs" Link="PrivateFiles.cs" />
     <Compile Include="..\..\src\Infra\Proc.cs" Link="Proc.cs" />
     <Compile Include="..\..\src\Infra\Log.cs" Link="Log.cs" />
+    <Compile Include="..\..\src\Infra\ParentExitMonitor.cs" Link="ParentExitMonitor.cs" />
+    <Compile Include="..\..\src\Commands\HostShutdown.cs" Link="HostShutdown.cs" />
   </ItemGroup>
 </Project>

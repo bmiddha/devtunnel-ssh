@@ -1,7 +1,10 @@
+using System.Buffers.Text;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Xml.Linq;
+using Dtssh.Auth;
 using Dtssh.Commands;
 using Dtssh.Infra;
 using Dtssh.Service;
@@ -12,10 +15,61 @@ internal static class Program
     private static readonly XNamespace TaskNs = "http://schemas.microsoft.com/windows/2004/02/mit/task";
     private static readonly string Description =
         "dtssh " + (char)0x2014 + " seamless SSH over Microsoft Dev Tunnels host";
+    private const string NonAscii = "caf\u00e9 \u2713 \u65e5\u672c";
 
     private static async Task<int> Main(string[] args)
     {
+        if (args is [ServiceTask.Verb, ..])
+        {
+            ServiceTask.StopGrace = TimeSpan.FromSeconds(3);
+            return await ServiceTask.RunAsync(args[1..], FixtureHostAsync);
+        }
         if (args is ["--task-noop", ..]) return 0;
+        if (args is ["--task-sleep"]) { Thread.Sleep(Timeout.Infinite); return 0; }
+        // Stands in for a v0.3.0 `dtssh host` under the task's cmd.exe.
+        // Live probe only: drives SchtasksManager against a throwaway task.
+        if (args is ["--probe", var probeTask, var op, .. var rest] && probeTask.StartsWith("\\dtssh-probe-", StringComparison.Ordinal))
+        {
+            SchtasksManager.TaskName = probeTask;
+            var manager = new SchtasksManager();
+            switch (op)
+            {
+                case "install":
+                    manager.Install(new ServiceConfig(Exe(), rest, ["DTSSH_HOME=" + Environment.GetEnvironmentVariable("DTSSH_HOME")]));
+                    break;
+                case "stop": manager.Stop(); break;
+                case "uninstall": manager.Uninstall(); break;
+                default: return 2;
+            }
+            Console.Error.WriteLine($"probe {op} done");
+            return 0;
+        }
+        if (args is ["--task-legacy", var legacyMarker, .. var legacyArgs])
+        {
+            File.AppendAllText(legacyMarker, $"legacy {Environment.ProcessId}\n");
+            if (legacyArgs is [var taskName, ..] && taskName.StartsWith("\\dtssh-probe-", StringComparison.Ordinal))
+            {
+                SchtasksManager.TaskName = taskName;
+                var home = Path.GetDirectoryName(legacyMarker)!;
+                Environment.SetEnvironmentVariable("DTSSH_HOME", home);
+                try { new SchtasksManager().Install(new ServiceConfig(Exe(), ["--task-noop"], ["DTSSH_HOME=" + home])); }
+                catch (DtsshException e) { File.AppendAllText(legacyMarker, e.Message + "\n"); }
+            }
+            Thread.Sleep(Timeout.Infinite);
+        }
+        if (args is ["--ssh-session"]) return LegacyTask.InSshSession() ? 0 : 1;
+        if (args is ["--ssh-child", var sshChild])
+        {
+            using var child = Process.Start(new ProcessStartInfo(sshChild, ["--ssh-session"]) { UseShellExecute = false })!;
+            child.WaitForExit();
+            return child.ExitCode;
+        }
+        // Stands in for the task's conhost: tests kill it, not its child.
+        if (args is ["--task-parent", var taskData])
+        {
+            using var task = StartTask(taskData, viaParent: false);
+            Thread.Sleep(Timeout.Infinite);
+        }
         var root = Path.Combine(Path.GetTempPath(), "dtssh-service-tests-" + Guid.NewGuid().ToString("N"));
         var previousHome = Environment.GetEnvironmentVariable("DTSSH_HOME");
         try
@@ -25,6 +79,11 @@ internal static class Program
             if (args is ["--scheduler-smoke"])
             {
                 await SchedulerSmokeAsync(root);
+                return 0;
+            }
+            if (args is ["--legacy-scheduler-smoke"])
+            {
+                await LegacySchedulerSmokeAsync(root);
                 return 0;
             }
             if (args is ["--cli-smoke", var exe])
@@ -123,6 +182,408 @@ internal static class Program
                 Ensure(f.Bool("q", false) && !f.Bool("prune", false), "Legacy boolean parsing changed");
                 Equal(["before", "after"], f.Positionals);
             }),
+            ("restart-is-supervisor-owned", () =>
+            {
+                var saved = Svc.Exec;
+                var calls = new List<string>();
+                var original = Console.Error;
+                using var errors = new StringWriter();
+                try
+                {
+                    Console.SetError(errors);
+                    string? xml = null;
+                    var task = new SchtasksManager(_ => xml);
+                    var files = new List<string>();
+                    Svc.Exec = (name, args) =>
+                    {
+                        calls.Add(name + " " + (name == "systemctl" ? string.Join(' ', args) : args[0]));
+                        if (args[0] == "/Create")
+                        {
+                            var path = args[Array.IndexOf(args, "/XML") + 1];
+                            files.Add(path);
+                            xml = File.ReadAllText(path, Encoding.Unicode);
+                        }
+                        return new ProcResult(0, "", "");
+                    };
+                    var cfg = new ServiceConfig(Path.Combine(root, "dtssh.exe"), ["--persist"], []);
+                    task.Install(cfg);
+                    task.Install(cfg);
+                    Ensure(files.Count == 2 && files.Distinct().Count() == 2 && files.All(p =>
+                        !File.Exists(p) && Path.GetDirectoryName(p) == Path.Combine(Paths.StateRoot(), "tasks")), "task file reused or retained");
+                    calls.Clear();
+                    task.Restart();
+                    new SystemdManager().Restart();
+                    // An interrupted uninstall leaves the task disabled; restart turns it back on.
+                    Equal(["schtasks /Change", "schtasks /Run", "systemctl --user restart dtssh-host.service"], calls);
+                    xml = "<Arguments>--headless cmd.exe /d /s /c</Arguments>";
+                    task.Status();
+                    calls.Clear();
+                    task.Start();
+                    Equal(["schtasks /Change", "schtasks /Run"], calls);
+                    xml = "<Command>cmd.exe</Command><Arguments>/c \"dtssh.exe host &gt;&gt; \"log\" 2&gt;&amp;1\"</Arguments>";
+                    task.Status();
+                    Ensure(errors.ToString().Split("reinstall").Length == 4, "old task warning missing");
+                    try { task.Restart(); }
+                    catch (DtsshException e) when (e.Message.Contains("reinstall")) { return; }
+                    throw new InvalidOperationException("old task claimed to restart");
+                }
+                finally { Svc.Exec = saved; Console.SetError(original); }
+            }),
+            ("task-parent-exit-stops-host", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return;
+                var marker = Path.Combine(root, "parent-exit.txt");
+                using var parent = StartTask(TaskData(root, "--task-wait", marker), viaParent: true);
+                var started = WaitLines(marker, 1)[0].Split(' ');
+                parent.Kill();
+                Ensure(WaitLines(marker, 2)[1] == $"stopped {started[1]} True", "host did not stop gracefully");
+                Ensure(Exited(int.Parse(started[1])) && Exited(int.Parse(started[2])), "host or its child survived");
+                Ensure(ServiceTask.Stopped(), "host lock still held");
+            }),
+            ("task-second-instance-waits-for-first", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return;
+                var marker = Path.Combine(root, "single.txt");
+                var data = TaskData(root, "--task-wait", marker);
+                using var first = StartTask(data, viaParent: true);
+                WaitLines(marker, 1);
+                using var second = StartTask(data, viaParent: true);
+                try
+                {
+                    Thread.Sleep(1500);
+                    Ensure(ReadLines(marker)?.Length == 1, "a second host ran beside the first");
+                    first.Kill();
+                    var lines = WaitLines(marker, 3);
+                    Ensure(lines[1].StartsWith("stopped", StringComparison.Ordinal) &&
+                        lines[2].StartsWith("started", StringComparison.Ordinal), string.Join("; ", lines));
+                    second.Kill();
+                    lines = WaitLines(marker, 4);
+                    Ensure(lines.All(l => Exited(int.Parse(l.Split(' ')[1]))) &&
+                        Exited(int.Parse(lines[0].Split(' ')[2])) && Exited(int.Parse(lines[2].Split(' ')[2])), "a host survived");
+                }
+                finally { foreach (var p in new[] { first, second }) if (!p.HasExited) p.Kill(entireProcessTree: true); }
+            }),
+            ("task-stop-kills-unresponsive-host", () =>
+            {
+                var saved = Svc.Exec;
+                var timeout = SchtasksManager.StopTimeout;
+                var marker = Path.Combine(root, "hang.txt");
+                using var host = StartTask(TaskData(root, "--task-hang", marker), viaParent: false);
+                try
+                {
+                    var started = WaitLines(marker, 1)[0].Split(' ');
+                    Svc.Exec = (_, _) => new ProcResult(0, "", "");
+                    SchtasksManager.StopTimeout = TimeSpan.FromSeconds(1);
+                    new SchtasksManager(_ => TaskXml(TaskData(root, "--task-noop"))).Stop();
+                    Ensure(Exited(int.Parse(started[1])) && Exited(int.Parse(started[2])), "stop left the host running");
+                    Ensure(ServiceTask.Stopped(), "host lock still held");
+                }
+                finally
+                {
+                    Svc.Exec = saved;
+                    SchtasksManager.StopTimeout = timeout;
+                    if (!host.HasExited) host.Kill(entireProcessTree: true);
+                }
+            }),
+            ("task-stop-never-kills-a-reused-pid", () =>
+            {
+                PrivateFiles.EnsureDirectory(Path.GetDirectoryName(ServiceTask.LockPath())!);
+                using var held = PrivateFiles.Lock(ServiceTask.LockPath());
+                using var other = Process.Start(new ProcessStartInfo(Exe(), "--task-sleep") { UseShellExecute = false })!;
+                try
+                {
+                    File.WriteAllText(Path.Combine(Path.GetDirectoryName(ServiceTask.LockPath())!, "host.pid"), $"{other.Id} 1");
+                    try { ServiceTask.ConfirmStopped(TimeSpan.FromMilliseconds(200)); throw new InvalidOperationException("stop claimed success"); }
+                    catch (DtsshException e) when (e.Message.Contains("still running", StringComparison.Ordinal)) { }
+                    Ensure(!other.HasExited, "stop killed a process that was not the host");
+                }
+                finally { other.Kill(); other.WaitForExit(); }
+            }),
+            ("task-lock-timeout-fails-clearly", () =>
+            {
+                PrivateFiles.EnsureDirectory(Path.GetDirectoryName(ServiceTask.LockPath())!);
+                var wait = ServiceTask.LockWait;
+                var (output, error) = (Console.Out, Console.Error);
+                var ran = false;
+                try
+                {
+                    using var held = PrivateFiles.Lock(ServiceTask.LockPath());
+                    ServiceTask.LockWait = TimeSpan.FromMilliseconds(300);
+                    var code = ServiceTask.RunAsync([TaskData(root, "--task-env", "unused")], _ => { ran = true; return Task.FromResult(0); })
+                        .GetAwaiter().GetResult();
+                    Ensure(code == 1 && !ran, "second host started");
+                }
+                finally
+                {
+                    ServiceTask.LockWait = wait;
+                    if (!ReferenceEquals(Console.Out, output)) Console.Out.Dispose();
+                    Console.SetOut(output);
+                    Console.SetError(error);
+                }
+                Ensure(File.ReadAllText(Path.Combine(root, "task.log")).Contains("another service host", StringComparison.Ordinal),
+                    "lock failure was not logged");
+            }),
+            ("task-parent-exit-kills-hung-host", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return;
+                var marker = Path.Combine(root, "hung-parent.txt");
+                using var parent = StartTask(TaskData(root, "--task-hang", marker), viaParent: true);
+                var started = WaitLines(marker, 1)[0].Split(' ');
+                parent.Kill();
+                Ensure(Exited(int.Parse(started[1])) && Exited(int.Parse(started[2])), "a host ignoring stop survived its task");
+                Ensure(ServiceTask.Stopped(), "host lock still held");
+                Ensure(File.ReadAllText(Path.Combine(root, "task.log")).Contains("ending it and its processes", StringComparison.Ordinal),
+                    "fallback was not logged");
+            }),
+            ("task-uninstall-disables-before-stopping", () =>
+            {
+                var saved = Svc.Exec;
+                var calls = new List<string>();
+                var ended = false;
+                try
+                {
+                    // Over the host's SSH, ending the host ends the uninstall too: nothing runs after /End.
+                    Svc.Exec = (_, args) =>
+                    {
+                        if (ended) throw new InvalidOperationException("uninstall kept running after its host ended");
+                        calls.Add(string.Join(' ', args.Where(a => a.StartsWith('/'))));
+                        ended = args[0] == "/End";
+                        return new ProcResult(0, "", "");
+                    };
+                    try { new SchtasksManager(_ => TaskXml(TaskData(root, "--task-noop"))).Uninstall(); }
+                    catch (InvalidOperationException) { }
+                    Equal(["/Change /TN /DISABLE", "/End /TN"], calls);
+                }
+                finally { Svc.Exec = saved; }
+            }),
+            ("task-stop-uses-the-task-state", () =>
+            {
+                var saved = Svc.Exec;
+                var timeout = SchtasksManager.StopTimeout;
+                var other = Path.Combine(root, "other-home");
+                PrivateFiles.EnsureDirectory(Path.Combine(other, "service"));
+                using var held = PrivateFiles.Lock(ServiceTask.LockPath(other));
+                try
+                {
+                    var data = ServiceTask.Encode(["DTSSH_HOME=" + other], ["--task-noop"], Path.Combine(other, "task.log"));
+                    Svc.Exec = (_, _) => new ProcResult(0, "", "");
+                    SchtasksManager.StopTimeout = TimeSpan.FromMilliseconds(200);
+                    try { new SchtasksManager(_ => TaskXml(data)).Stop(); throw new InvalidOperationException("stop checked the caller's lock"); }
+                    catch (DtsshException e) when (e.Message.Contains(other, StringComparison.Ordinal)) { }
+                }
+                finally { Svc.Exec = saved; SchtasksManager.StopTimeout = timeout; }
+            }),
+            ("task-legacy-host-is-ended", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return;
+                var saved = Svc.Exec;
+                var trees = new List<Process>();
+                try
+                {
+                    // direct: v0.1.0-v0.2.1 ran cmd.exe as the task's command; otherwise conhost (v0.2.2-v0.3.0).
+                    foreach (var direct in new[] { false, true })
+                    {
+                        var tag = direct ? "direct" : "conhost";
+                        var (xml, launcher, legacy) = StartLegacy(root, $"legacy-{tag}-Jos\u00e9-\u65e5", trees, direct);
+                        var (_, _, decoy) = StartLegacy(root, $"legacy-{tag}-decoy", trees, direct);
+                        // Like Task Scheduler, /End ends only the task's own process.
+                        Svc.Exec = (_, a) =>
+                        {
+                            if (a[0] == "/End" && !launcher.HasExited) launcher.Kill();
+                            return new ProcResult(0, "", "");
+                        };
+                        new SchtasksManager(_ => xml).Stop();
+                        Ensure(launcher.WaitForExit(10000) && Exited(legacy), $"stop left the {tag} host running");
+                        Ensure(!Exited(decoy, 500), $"stop ended an unrelated {tag} tree");
+
+                        (xml, launcher, legacy) = StartLegacy(root, $"legacy-{tag}-uninstall", trees, direct);
+                        var calls = new List<string>();
+                        Svc.Exec = (_, a) =>
+                        {
+                            calls.Add(a[0]);
+                            if (a[0] == "/End" && !launcher.HasExited) launcher.Kill();
+                            return new ProcResult(0, "", "");
+                        };
+                        new SchtasksManager(_ => xml).Uninstall();
+                        Ensure(Exited(legacy), $"uninstall left the {tag} host running");
+                        Equal(["/Change", "/End", "/Delete"], calls);
+                    }
+                }
+                finally { Svc.Exec = saved; foreach (var p in trees) if (!p.HasExited) p.Kill(entireProcessTree: true); }
+            }),
+            ("task-legacy-orphan-is-ended", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return;
+                var saved = Svc.Exec;
+                var trees = new List<Process>();
+                try
+                {
+                    var (xml, conhost, legacy) = StartLegacy(root, "legacy-c", trees);
+                    // What StopExisting or /End leaves: conhost gone, cmd.exe and the host running.
+                    conhost.Kill();
+                    conhost.WaitForExit();
+                    Ensure(!Exited(legacy, 500), "fixture host died with conhost");
+                    var calls = new List<string>();
+                    Svc.Exec = (_, a) =>
+                    {
+                        calls.Add(a[0]);
+                        return new ProcResult(0, "", "");
+                    };
+                    new SchtasksManager(_ => xml).Uninstall();
+                    Ensure(Exited(legacy), "uninstall left the orphaned host running");
+                    Equal(["/Change", "/End", "/Delete"], calls);
+                }
+                finally { Svc.Exec = saved; foreach (var p in trees) if (!p.HasExited) p.Kill(entireProcessTree: true); }
+            }),
+            ("task-install-ends-legacy-host-first", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return;
+                var saved = Svc.Exec;
+                var trees = new List<Process>();
+                try
+                {
+                    foreach (var direct in new[] { false, true })
+                    {
+                        var (xml, _, legacy) = StartLegacy(root, "legacy-d-" + direct, trees, direct);
+                        var endedBeforeCreate = false;
+                        var disabledWhileRunning = false;
+                        Svc.Exec = (_, a) =>
+                        {
+                            if (a.Contains("/DISABLE")) disabledWhileRunning = !Exited(legacy, 0);
+                            if (a[0] == "/Create") endedBeforeCreate = Exited(legacy, 0);
+                            return new ProcResult(0, "", "");
+                        };
+                        new SchtasksManager(_ => xml).Install(new ServiceConfig(Path.Combine(root, "dtssh.exe"), ["--persist"], []));
+                        Ensure(disabledWhileRunning && endedBeforeCreate, $"install (direct={direct}) must disable the old task, stop it, then replace it");
+                    }
+                }
+                finally { Svc.Exec = saved; foreach (var p in trees) if (!p.HasExited) p.Kill(entireProcessTree: true); }
+            }),
+            ("task-install-refuses-system-sshd-host-over-ssh", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return;
+                var saved = Svc.Exec;
+                var trees = new List<Process>();
+                var previous = Environment.GetEnvironmentVariable("SSH_CONNECTION");
+                var cfg = new ServiceConfig(Path.Combine(root, "dtssh.exe"), ["--persist"], []);
+                try
+                {
+                    Environment.SetEnvironmentVariable("SSH_CONNECTION", "192.0.2.1 50000 127.0.0.1 22");
+                    foreach (var direct in new[] { false, true })
+                    {
+                        // Its SSH sessions come from Windows OpenSSH, outside the old host's tree.
+                        var (xml, _, legacy) = StartLegacy(root, "system-sshd-" + direct, trees, direct, " --system-sshd");
+                        Svc.Exec = (_, _) => throw new InvalidOperationException("changed the old task");
+                        try { new SchtasksManager(_ => xml).Install(cfg); throw new InvalidOperationException("replaced the host over SSH"); }
+                        catch (DtsshException e) when (e.Message == LegacyTask.FromSsh) { }
+                        Ensure(!Exited(legacy, 500), "the refused install stopped the old host");
+                    }
+                    // Without --system-sshd, only the old host's own tree is refused.
+                    var (plain, _, host) = StartLegacy(root, "dedicated-sshd", trees);
+                    Svc.Exec = (_, _) => new ProcResult(0, "", "");
+                    new SchtasksManager(_ => plain).Install(cfg);
+                    Ensure(Exited(host), "install over another SSH session left a dedicated-sshd host running");
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("SSH_CONNECTION", previous);
+                    Svc.Exec = saved;
+                    foreach (var p in trees) if (!p.HasExited) p.Kill(entireProcessTree: true);
+                }
+            }),
+            ("ssh-session-is-detected", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return;
+                var copy = Path.Combine(root, "openssh");
+                Directory.CreateDirectory(copy);
+                foreach (var file in Directory.GetFiles(AppContext.BaseDirectory))
+                    File.Copy(file, Path.Combine(copy, Path.GetFileName(file)));
+                File.Move(Path.Combine(copy, Path.GetFileName(Exe())), Path.Combine(copy, "sshd-session.exe"));
+                ProcessStartInfo Clean(string exe, params string[] args)
+                {
+                    var info = new ProcessStartInfo(exe, args);
+                    info.Environment.Remove("SSH_CONNECTION");
+                    info.Environment.Remove("SSH_CLIENT");
+                    return info;
+                }
+                // 0 = in an SSH session; a process under an sshd is, whatever its environment says.
+                Ensure(RunLauncher(Clean(Path.Combine(copy, "sshd-session.exe"), "--ssh-child", Exe())) == 0, "missed an sshd ancestor");
+                var withEnv = Clean(Exe(), "--ssh-session");
+                withEnv.Environment["SSH_CLIENT"] = "192.0.2.1 50000 22";
+                Ensure(RunLauncher(withEnv) == 0, "missed SSH_CLIENT");
+                var (connection, client) = (Environment.GetEnvironmentVariable("SSH_CONNECTION"), Environment.GetEnvironmentVariable("SSH_CLIENT"));
+                bool runner;
+                try
+                {
+                    Environment.SetEnvironmentVariable("SSH_CONNECTION", null);
+                    Environment.SetEnvironmentVariable("SSH_CLIENT", null);
+                    runner = LegacyTask.InSshSession();
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("SSH_CONNECTION", connection);
+                    Environment.SetEnvironmentVariable("SSH_CLIENT", client);
+                }
+                Ensure(RunLauncher(Clean(Exe(), "--ssh-session")) == (runner ? 0 : 1), "a plain child disagreed with its parent");
+            }),
+            ("ssh-ancestor-walk-passes-unreadable-start-times", () =>
+            {
+                var t = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                bool Walk(Dictionary<int, (int Parent, string Name, int? Minute)> table) => LegacyTask.HasSshdAncestor(10,
+                    pid => table.TryGetValue(pid, out var e) ? (e.Parent, e.Name) : null,
+                    pid => table.TryGetValue(pid, out var e) && e.Minute is { } m ? t.AddMinutes(m) : null);
+                // An elevated or other user's parent hides its start time; the sshd above it still counts.
+                Ensure(Walk(new() { [10] = (20, "dtssh.exe", 30), [20] = (30, "pwsh.exe", null), [30] = (4, "sshd-session.exe", 5) }),
+                    "stopped at an unreadable start time");
+                // The newest readable time below still exposes a reused parent ID.
+                Ensure(!Walk(new() { [10] = (20, "dtssh.exe", 30), [20] = (30, "pwsh.exe", null), [30] = (4, "sshd.exe", 40) }),
+                    "trusted an sshd that started after the caller");
+                Ensure(!Walk(new() { [10] = (20, "dtssh.exe", 30), [20] = (30, "pwsh.exe", 20), [30] = (4, "sshd.exe", 25) }),
+                    "trusted an sshd that started after a readable ancestor");
+                Ensure(!Walk(new() { [10] = (20, "dtssh.exe", 30), [20] = (21, "a.exe", null), [21] = (20, "b.exe", null) }),
+                    "a parent cycle");
+                Ensure(!Walk(new() { [10] = (20, "dtssh.exe", null), [20] = (4, "sshd.exe", 5) }), "own start time unreadable");
+                Ensure(Walk(new() { [10] = (20, "dtssh.exe", 30), [20] = (4, "SSHD.EXE", 5) }), "a direct sshd parent");
+            }),
+            ("task-registration-failure-cleans-only-new-file", () =>
+            {
+                var saved = Svc.Exec;
+                var cfg = new ServiceConfig(Path.Combine(root, "dtssh.exe"), ["--persist"], []);
+                var original = WriteTask(root);
+                var before = File.ReadAllBytes(original);
+                try { SchtasksManager.WriteXml(original, cfg); throw new InvalidOperationException("overwrote existing XML"); }
+                catch (IOException) { }
+                Ensure(before.SequenceEqual(File.ReadAllBytes(original)), "existing file changed");
+                string? staged = null;
+                try
+                {
+                    Svc.Exec = (_, args) =>
+                    {
+                        if (args[0] == "/Create") staged = args[Array.IndexOf(args, "/XML") + 1];
+                        return new ProcResult(1, "", "");
+                    };
+                    new SchtasksManager(_ => null).Install(cfg);
+                    throw new InvalidOperationException("registration failure was ignored");
+                }
+                catch (DtsshException) { Ensure(staged is not null && !File.Exists(staged), "staged XML was not removed"); }
+                finally { Svc.Exec = saved; }
+            }),
+            ("unreadable-legacy-definition-fails-closed", () =>
+            {
+                var task = new SchtasksManager(_ => TaskXml("--headless cmd.exe /c Jos\uFFFD", raw: true));
+                var saved = Svc.Exec;
+                Svc.Exec = (_, _) => throw new InvalidOperationException("modified the unreadable task");
+                try
+                {
+                    foreach (Action op in new Action[] { task.Stop, task.Uninstall,
+                        () => task.Install(new ServiceConfig(Exe(), ["--task-noop"], [])) })
+                    {
+                        try { op(); throw new InvalidOperationException("accepted damaged arguments"); }
+                        catch (DtsshException e) when (e.Message.Contains("sign out or restart Windows")) { }
+                    }
+                }
+                finally { Svc.Exec = saved; }
+            }),
             ("task-utf16-bom", () =>
             {
                 var path = WriteTask(root);
@@ -140,12 +601,120 @@ internal static class Program
             }),
             ("task-xml-arguments", () =>
             {
-                var doc = XDocument.Load(WriteTask(root));
+                var arguments = TaskArguments(XDocument.Load(WriteTask(root)));
+                var prefix = $"--headless \"{Path.Combine(root, "tool & host.exe")}\" {ServiceTask.Verb} ";
+                Ensure(arguments.StartsWith(prefix, StringComparison.Ordinal), "Task action changed: " + arguments);
+                var data = arguments[prefix.Length..];
+                Ensure(Regex.IsMatch(data, "^[A-Za-z0-9_-]+$"), "Task data is not base64url: " + data);
+                var launch = ServiceTask.Decode(data);
+                Equal(["--persist", "--approval", "auto", "--port", "2222", "--user", "A&B", "--alias", "my host", "--tunnel", TunnelId], launch.Args);
+                Equal(["DTSSH_SERVICE=1"], launch.Env.Where(e => e.Key == "DTSSH_SERVICE").Select(e => e.Key + "=" + e.Value));
+                Ensure(launch.Log == ServiceManager.LogPath(), "Task log path changed: " + launch.Log);
+            }),
+            ("task-rejects-expandable-exe", () =>
+            {
+                try { SchtasksManager.WriteXml(Path.Combine(root, "bad.xml"), new ServiceConfig(Path.Combine(root, "%TEMP%.exe"), [], [])); }
+                catch (DtsshException e) when (e.Message.Contains("% or", StringComparison.Ordinal)) { return; }
+                throw new InvalidOperationException("Expected % in the executable path to be rejected");
+            }),
+            ("task-launcher-environment-log-and-exit-code", () =>
+            {
+                var exe = Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "ServiceInstall.exe" : "ServiceInstall");
+                var output = Path.Combine(root, "environment.txt");
+                var home = Path.Combine(root, "a' \u2019 \u2018 \u201a \u201b & %DTSSH_SERVICE% ! ^ $(not-a-command) " + NonAscii);
+                var tool = Path.Combine(root, "tool ^ & %.exe");
+                var search = Environment.GetEnvironmentVariable("PATH")!;
+                var path = Path.Combine(root, "run.xml");
+                SchtasksManager.WriteXml(path, new ServiceConfig(exe, ["--task-env", output],
+                    ["DTSSH_HOME=" + home, "DTSSH_DEVTUNNEL=" + tool, "PATH=" + search]));
+                var doc = XDocument.Load(path);
                 var arguments = TaskArguments(doc);
-                Ensure(arguments.Contains("--tunnel " + TunnelId, StringComparison.Ordinal), "Task XML lost the tunnel");
-                Ensure(arguments.Contains("--user A&B", StringComparison.Ordinal), "XML escaping changed the user");
-                Ensure(arguments.Contains("--alias \"my host\"", StringComparison.Ordinal), "Argument quoting changed");
-                Ensure(arguments.Contains("tool & host.exe", StringComparison.Ordinal), "Executable escaping changed");
+                var runs = new List<ProcessStartInfo> { new(exe) { ArgumentList = { ServiceTask.Verb, arguments.Split(' ').Last() } } };
+                // conhost --headless passes the rest of its command line to the child; conhost itself is not run here.
+                var quoted = $"--headless \"{exe}\" ";
+                Ensure(arguments.StartsWith(quoted, StringComparison.Ordinal), "Task action changed: " + arguments);
+                if (OperatingSystem.IsWindows()) runs.Add(new ProcessStartInfo(exe, arguments[quoted.Length..]));
+                foreach (var info in runs)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(ServiceManager.LogPath())!);
+                    File.WriteAllText(ServiceManager.LogPath(), "earlier\n");
+                    File.Delete(output);
+                    Ensure(RunLauncher(info) == 3, "Launcher did not return the host exit code: " + info.FileName);
+                    Equal(["1", home, tool, search], File.ReadAllLines(output, Encoding.UTF8));
+                    var log = new UTF8Encoding(false, true).GetString(File.ReadAllBytes(ServiceManager.LogPath()));
+                    Ensure(log.StartsWith("earlier\n", StringComparison.Ordinal) &&
+                        log.Contains("service-fixture " + NonAscii, StringComparison.Ordinal) &&
+                        log.Contains("fixture-error " + NonAscii, StringComparison.Ordinal), "log: " + log);
+                }
+            }),
+            ("task-launcher-rejects-invalid-data", () =>
+            {
+                var exe = Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "ServiceInstall.exe" : "ServiceInstall");
+                var marker = Path.Combine(root, "marker.txt");
+                var log = JsonEncode(ServiceManager.LogPath());
+                var args = $"[\"--task-env\",{JsonEncode(marker)}]";
+                string Data(string json) => Base64Url.EncodeToString(Encoding.UTF8.GetBytes(json));
+                var cases = new (string Name, string[] Args)[]
+                {
+                    ("not base64", [ServiceTask.Verb, "@@@"]),
+                    ("array root", [ServiceTask.Verb, Data("[]")]),
+                    ("missing log", [ServiceTask.Verb, Data($"{{\"v\":1,\"env\":[],\"args\":{args}}}")]),
+                    ("relative log", [ServiceTask.Verb, Data($"{{\"v\":1,\"log\":\"host.log\",\"env\":[],\"args\":{args}}}")]),
+                    ("empty env name", [ServiceTask.Verb, Data($"{{\"v\":1,\"log\":{log},\"env\":[\"=x\"],\"args\":{args}}}")]),
+                    ("NUL in env", [ServiceTask.Verb, Data($"{{\"v\":1,\"log\":{log},\"env\":[\"A\\u0000B=x\"],\"args\":{args}}}")]),
+                    ("unknown property", [ServiceTask.Verb, Data($"{{\"v\":1,\"log\":{log},\"env\":[],\"args\":{args},\"x\":1}}")]),
+                    ("duplicate version", [ServiceTask.Verb, Data($"{{\"v\":1,\"v\":1,\"log\":{log},\"env\":[],\"args\":{args}}}")]),
+                    ("future version", [ServiceTask.Verb, Data($"{{\"v\":2,\"log\":{log},\"env\":[],\"args\":{args}}}")]),
+                    ("null argument", [ServiceTask.Verb, Data($"{{\"v\":1,\"log\":{log},\"env\":[],\"args\":[\"--task-env\",null]}}")]),
+                    ("extra launcher argument", [ServiceTask.Verb, Data($"{{\"v\":1,\"log\":{log},\"env\":[],\"args\":{args}}}"), "x"]),
+                };
+                Ensure(RunLauncher(new ProcessStartInfo(exe) { ArgumentList = { ServiceTask.Verb, Data($"{{\"v\":1,\"log\":{log},\"env\":[],\"args\":{args}}}") } }) == 3 &&
+                    File.Exists(marker), "Valid control data did not run the host");
+                foreach (var (name, caseArgs) in cases)
+                {
+                    File.Delete(marker);
+                    var info = new ProcessStartInfo(exe);
+                    foreach (var a in caseArgs) info.ArgumentList.Add(a);
+                    Ensure(RunLauncher(info) == 2 && !File.Exists(marker), "Launcher accepted " + name);
+                }
+            }),
+            ("log-decodes-utf8", () =>
+                Ensure(Svc.DecodeLog(Encoding.UTF8.GetBytes("a " + NonAscii + "\nb\n"), false) == "a " + NonAscii + "\nb\n",
+                    "UTF-8 log text changed")),
+            ("log-decodes-legacy-utf16-then-utf8", () =>
+            {
+                var bytes = Encoding.Unicode.GetPreamble().Concat(Encoding.Unicode.GetBytes("old \u2713 line\r\nnext\r\n"))
+                    .Concat(Encoding.UTF8.GetBytes("new " + NonAscii + "\n")).ToArray();
+                var text = Svc.DecodeLog(bytes, false);
+                Ensure(text == "old \u2713 line\r\nnext\r\nnew " + NonAscii + "\n", "Mixed log: " + text);
+            }),
+            ("log-decodes-legacy-console-code-page", () =>
+            {
+                var text = Svc.DecodeLog([.. Encoding.ASCII.GetBytes("caf"), 0x82, (byte)'\n'], false);
+                if (!OperatingSystem.IsWindows()) { Ensure(text == "caf\ufffd\n", "Invalid UTF-8: " + text); return; }
+                if (GetOEMCP() is not (437 or 850)) { Console.WriteLine($"  (skipped: OEM code page {GetOEMCP()})"); return; }
+                Ensure(text == "caf\u00e9\n", "OEM log: " + text);
+            }),
+            ("log-tail-starts-at-a-line", () =>
+            {
+                var path = Path.Combine(root, "tail.log");
+                var body = string.Concat(Enumerable.Repeat(NonAscii + " \u00e9\u00e9\u00e9\n", 2000)) + "last " + NonAscii;
+                var last = "";
+                for (var pad = ""; last.Length == 0; pad += "x")
+                {
+                    var bytes = Encoding.UTF8.GetBytes(body + pad + "\n");
+                    if ((bytes[^(16 * 1024)] & 0xc0) != 0x80) continue;
+                    File.WriteAllBytes(path, bytes);
+                    last = "last " + NonAscii + pad + "\n";
+                }
+                var previous = Console.Error;
+                var captured = new StringWriter();
+                Console.SetError(captured);
+                try { Svc.TailFile(path); }
+                finally { Console.SetError(previous); }
+                var text = captured.ToString();
+                Ensure(!text.Contains('\ufffd') && text.EndsWith(last, StringComparison.Ordinal) &&
+                    text.Split('\n')[1] == NonAscii + " \u00e9\u00e9\u00e9", "Tail: " + text[..Math.Min(200, text.Length)]);
             }),
         };
 
@@ -174,6 +743,7 @@ internal static class Program
             tests.Add(($"flag-as-{name}", () => Reject(["--" + name, "--persist"], $"--{name} requires a value")));
         }
 
+        tests.AddRange(LaunchdTests.All(root));
         var failures = 0;
         foreach (var (name, run) in tests)
         {
@@ -200,7 +770,7 @@ internal static class Program
     private static string WriteTask(string root)
     {
         var options = ServiceInstallOptions.Parse(["--persist", "--tunnel", TunnelId, "--user", "A&B", "--alias", "my host"]);
-        var path = Path.Combine(root, "task.xml");
+        var path = Path.Combine(root, Guid.NewGuid().ToString("N") + ".xml");
         SchtasksManager.WriteXml(path, new ServiceConfig(
             Path.Combine(root, "tool & host.exe"), options.HostArgs, []));
         return path;
@@ -209,6 +779,129 @@ internal static class Program
     private static string TaskArguments(XDocument doc) =>
         doc.Root?.Element(TaskNs + "Actions")?.Element(TaskNs + "Exec")?.Element(TaskNs + "Arguments")?.Value
             ?? throw new InvalidOperationException("Task action arguments are missing");
+
+    private static async Task<int> FixtureHostAsync(string[] args)
+    {
+        if (args is ["--task-wait" or "--task-hang", var marker, ..])
+        {
+            // Stands in for a host and its sshd child; with a task name, the child uninstalls it.
+            using var child = Process.Start(args is [_, _, var task]
+                ? new ProcessStartInfo(Exe()) { ArgumentList = { "--probe", task, "uninstall" }, UseShellExecute = false }
+                : new ProcessStartInfo(Exe(), "--task-sleep") { UseShellExecute = false })!;
+            File.AppendAllText(marker, $"started {Environment.ProcessId} {child.Id}\n");
+            if (args[0] == "--task-hang") await Task.Delay(Timeout.Infinite);
+            using var cts = new CancellationTokenSource();
+            var stopping = await HostShutdown.WaitForShutdownAsync((done, _) => done, cts);
+            child.Kill();
+            child.WaitForExit();
+            File.AppendAllText(marker, $"stopped {Environment.ProcessId} {stopping}\n");
+            return 0;
+        }
+        if (args is not ["--task-env", var destination]) return 9;
+        File.WriteAllLines(destination, new[] { "DTSSH_SERVICE", "DTSSH_HOME", "DTSSH_DEVTUNNEL", "PATH" }
+            .Select(k => Environment.GetEnvironmentVariable(k) ?? "<missing>"));
+        Console.WriteLine("service-fixture " + NonAscii);
+        Console.Error.WriteLine("fixture-error " + NonAscii);
+        return 3;
+    }
+
+    private static string Exe() =>
+        Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "ServiceInstall.exe" : "ServiceInstall");
+
+    private static string TaskData(string root, params string[] args) =>
+        ServiceTask.Encode(["DTSSH_HOME=" + root], args, Path.Combine(root, "task.log"));
+
+    private static Process StartTask(string data, bool viaParent)
+    {
+        var info = viaParent
+            ? new ProcessStartInfo(Exe()) { ArgumentList = { "--task-parent", data } }
+            : new ProcessStartInfo(Exe()) { ArgumentList = { ServiceTask.Verb, data } };
+        info.UseShellExecute = false;
+        return Process.Start(info)!;
+    }
+
+    private static string[] WaitLines(string marker, int count)
+    {
+        var clock = Stopwatch.StartNew();
+        while (clock.Elapsed < TimeSpan.FromSeconds(20))
+        {
+            if (ReadLines(marker) is { } lines && lines.Length >= count) return lines;
+            Thread.Sleep(100);
+        }
+        throw new InvalidOperationException($"timed out waiting for {count} lines in {marker}");
+    }
+
+    // Complete lines only; shares the file with the fixture host appending to it.
+    private static string[]? ReadLines(string marker)
+    {
+        try
+        {
+            using var stream = new FileStream(marker, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var lines = new StreamReader(stream).ReadToEnd().Split('\n');
+            return lines[..^1];
+        }
+        catch (IOException) { return null; }
+    }
+
+    private static bool Exited(int pid, int wait = 10000)
+    {
+        try { using var p = Process.GetProcessById(pid); return p.WaitForExit(wait); }
+        catch (ArgumentException) { return true; }
+    }
+
+    private static string TaskXml(string value, bool raw = false, string command = "C:\\Windows\\System32\\conhost.exe")
+    {
+        var arguments = raw ? value : $"--headless \"C:\\dtssh\\dtssh.exe\" {ServiceTask.Verb} {value}";
+        return "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n<Task xmlns=\"" + TaskNs.NamespaceName + "\"><Settings>" +
+            "<MultipleInstancesPolicy>StopExisting</MultipleInstancesPolicy></Settings><Actions Context=\"Author\"><Exec>" +
+            $"<Command>{Svc.XmlEsc(command)}</Command>" +
+            $"<Arguments>{Svc.XmlEsc(arguments)}</Arguments></Exec></Actions></Task>";
+    }
+
+    // An older task's action, as those versions rendered it: v0.1.0-v0.2.1 ran
+    // `cmd.exe /c "<host> >> log"`; v0.2.2-v0.3.0 ran `conhost --headless cmd.exe /d /s /c "..."`.
+    private static (string Command, string Cmd, string Arguments) LegacyAction(string marker, string log, string extra, bool direct)
+    {
+        static string Q(string s) => s.Contains(' ') ? $"\"{s}\"" : s;
+        var system = Environment.GetFolderPath(Environment.SpecialFolder.System);
+        if (direct)
+        {
+            var cmd = $"/c \"{Q(Exe())} --task-legacy {Q(marker)}{extra} >> \"{log}\" 2>&1\"";
+            return ("cmd.exe", cmd, cmd);
+        }
+        var wrapped = $"/d /s /c \"{Q(Exe())} --task-legacy {Q(marker)}{extra} >> \"{log}\" 2>&1\"";
+        return (Path.Combine(system, "conhost.exe"), wrapped, "--headless cmd.exe " + wrapped);
+    }
+
+    // An older task's tree, outside Task Scheduler. Returns its task XML, its launcher and its host.
+    private static (string Xml, Process Launcher, int Host) StartLegacy(string root, string name, List<Process> trees,
+        bool direct = false, string extra = "")
+    {
+        var marker = Path.Combine(root, name + ".txt");
+        var (command, _, arguments) = LegacyAction(marker, Path.Combine(root, name + ".log"), extra, direct);
+        var system = Environment.GetFolderPath(Environment.SpecialFolder.System);
+        var launcher = Process.Start(new ProcessStartInfo(Path.Combine(system, direct ? "cmd.exe" : "conhost.exe"), arguments)
+        { UseShellExecute = false, CreateNoWindow = true })!;
+        trees.Add(launcher);
+        var host = int.Parse(WaitLines(marker, 1)[0].Split(' ')[1]);
+        trees.Add(Process.GetProcessById(host));
+        return (TaskXml(arguments, raw: true, command), launcher, host);
+    }
+
+    private static int RunLauncher(ProcessStartInfo info)
+    {
+        info.UseShellExecute = false;
+        info.Environment.Remove("DTSSH_SERVICE");
+        using var p = Process.Start(info) ?? throw new InvalidOperationException("Launcher did not start");
+        if (!p.WaitForExit(20000)) { p.Kill(entireProcessTree: true); throw new InvalidOperationException("Launcher timed out"); }
+        return p.ExitCode;
+    }
+
+    private static string JsonEncode(string value) =>
+        "\"" + System.Text.Encodings.Web.JavaScriptEncoder.Default.Encode(value) + "\"";
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetOEMCP();
 
     private static async Task CliSmokeAsync(string root, string exe)
     {
@@ -264,7 +957,21 @@ internal static class Program
             Ensure(File.ReadAllText(blockedHome) == "not a directory", "CLI touched the blocked data root");
             Console.WriteLine($"PASS native CLI {string.Join(' ', test.Args)}: exit={child.ExitCode}, validated before setup");
         }
-        Console.WriteLine($"{cases.Length} native CLI checks passed");
+        var launcher = new ProcessStartInfo(Path.GetFullPath(exe), [ServiceTask.Verb, "@@@"])
+            { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+        launcher.Environment["DTSSH_HOME"] = blockedHome;
+        using (var child = Process.Start(launcher) ?? throw new InvalidOperationException("CLI did not start"))
+        {
+            var stdout = child.StandardOutput.ReadToEndAsync();
+            var stderr = child.StandardError.ReadToEndAsync();
+            await child.WaitForExitAsync(new CancellationTokenSource(TimeSpan.FromSeconds(15)).Token);
+            var errors = await stderr;
+            Ensure(child.ExitCode == 2 && (await stdout).Length == 0 &&
+                errors.TrimEnd() == "dtssh: invalid service task; reinstall it with `dtssh service install`" &&
+                File.ReadAllText(blockedHome) == "not a directory", $"Launcher: exit={child.ExitCode}, stderr={errors}");
+        }
+        Console.WriteLine($"PASS native CLI {ServiceTask.Verb} @@@: exit=2, rejected before setup");
+        Console.WriteLine($"{cases.Length + 1} native CLI checks passed");
     }
 
     private static async Task SchedulerSmokeAsync(string root)
@@ -277,7 +984,8 @@ internal static class Program
         Ensure(doc.Root?.Element(TaskNs + "RegistrationInfo")?.Element(TaskNs + "Description")?.Value == Description,
             "Production task description is incorrect");
         var originalArguments = TaskArguments(doc);
-        Ensure(originalArguments.Contains("--tunnel " + TunnelId, StringComparison.Ordinal), "Production task lost tunnel");
+        var launch = ServiceTask.Decode(originalArguments.Split(' ').Last());
+        Ensure(launch.Args.SkipWhile(a => a != "--tunnel").Skip(1).FirstOrDefault() == TunnelId, "Production task lost tunnel");
         Console.WriteLine("PASS original production XML: UTF-16LE BOM, exact description, explicit tunnel");
 
         // Only the disabled, inert copy is registered. Never call Install here:
@@ -304,7 +1012,7 @@ internal static class Program
             created = true;
             // schtasks stdout uses a console code page. Read the registered
             // definition as a Unicode BSTR so that decoding cannot mask the result.
-            var imported = ReadRegisteredTask(name);
+            var imported = XDocument.Parse(RegisteredTask.ReadXml(name)!);
             Ensure(imported.Root?.Element(TaskNs + "RegistrationInfo")?.Element(TaskNs + "Description")?.Value == Description,
                 "Task Scheduler changed the description");
             Ensure(TaskArguments(imported) == inertArguments, "Task Scheduler changed the action arguments");
@@ -334,25 +1042,77 @@ internal static class Program
         return result.Stdout;
     }
 
-    private static XDocument ReadRegisteredTask(string name)
+    private static async Task LegacySchedulerSmokeAsync(string root)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
-        dynamic scheduler = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service")
-            ?? throw new InvalidOperationException("Task Scheduler COM API is unavailable"))
-            ?? throw new InvalidOperationException("Task Scheduler COM API did not start");
+        await LegacyShapeSmokeAsync(root, direct: false);
+        await LegacyShapeSmokeAsync(root, direct: true);
+    }
+
+    // A throwaway task in an older shape: direct is v0.1.0-v0.2.1's cmd.exe command (with
+    // --system-sshd here), otherwise v0.2.2-v0.3.0's conhost. Never the real task.
+    private static async Task LegacyShapeSmokeAsync(string root, bool direct)
+    {
+        var name = "\\dtssh-probe-" + Guid.NewGuid().ToString("N");
+        SchtasksManager.TaskName = name;
+        var tag = direct ? "v0.1.0-v0.2.1 cmd.exe" : "v0.2.2-v0.3.0 conhost";
+        var dir = Path.Combine(root, direct ? "direct" : "conhost");
+        Directory.CreateDirectory(dir);
+        var marker = Path.Combine(dir, "Jos\u00e9-\u65e5.txt");
+        var (command, cmd, args) = LegacyAction(marker, Path.Combine(dir, "host.log"), " " + name + (direct ? " --system-sshd" : ""), direct);
+        var path = WriteTask(root);
+        var doc = XDocument.Load(path);
+        doc.Root!.Element(TaskNs + "Triggers")!.Remove();
+        doc.Descendants(TaskNs + "Command").Single().Value = command;
+        doc.Descendants(TaskNs + "Arguments").Single().Value = args;
+        using (var writer = System.Xml.XmlWriter.Create(path, new System.Xml.XmlWriterSettings { Encoding = Encoding.Unicode }))
+            doc.Save(writer);
+        await SchtasksAsync("/Create", "/TN", name, "/XML", path);
         try
         {
-            scheduler.Connect();
-            dynamic folder = scheduler.GetFolder("\\");
-            try
+            var before = RegisteredTask.ReadXml(name)!;
+            Ensure(TaskArguments(XDocument.Parse(before)) == args, $"{tag}: lost Unicode in the registered task action");
+            await SchtasksAsync("/Run", "/TN", name);
+            var lines = WaitLines(marker, 2);
+            var host = int.Parse(lines[0].Split(' ')[1]);
+            Ensure(lines[1] == LegacyTask.FromSsh && !Exited(host, 0) && RegisteredTask.ReadXml(name) == before,
+                $"{tag}: install from its own tree changed or stopped the task: {lines[1]}");
+            Console.WriteLine($"PASS {tag}: install from its own tree refused; task unchanged and host still running");
+            if (!direct)
             {
-                dynamic task = folder.GetTask(name);
-                try { return XDocument.Parse((string)task.Xml); }
-                finally { Marshal.FinalReleaseComObject(task); }
+                new SchtasksManager().Uninstall();
+                Ensure(Exited(host) && RegisteredTask.ReadXml(name) is null, $"{tag}: host or task survived uninstall");
+                Console.WriteLine($"PASS {tag}: Unicode arguments preserved; uninstall stopped the host and removed the task");
+                return;
             }
-            finally { Marshal.FinalReleaseComObject(folder); }
+            var replacement = Path.Combine(dir, "new-host.txt");
+            var cfg = new ServiceConfig(Exe(), ["--task-wait", replacement], ["DTSSH_HOME=" + dir]);
+            Environment.SetEnvironmentVariable("SSH_CONNECTION", "192.0.2.1 50000 127.0.0.1 22");
+            try { new SchtasksManager().Install(cfg); throw new InvalidOperationException($"{tag}: --system-sshd host replaced over SSH"); }
+            catch (DtsshException e) when (e.Message == LegacyTask.FromSsh) { }
+            finally { Environment.SetEnvironmentVariable("SSH_CONNECTION", null); }
+            Ensure(!Exited(host, 500) && RegisteredTask.ReadXml(name) == before, $"{tag}: refused SSH install changed the task or host");
+            Console.WriteLine($"PASS {tag}: --system-sshd host not replaced from an SSH session; task unchanged and host still running");
+            Ensure(!LegacyTask.InSshSession(), "the probe itself runs over SSH; run it locally");
+            new SchtasksManager().Install(cfg);
+            var started = WaitLines(replacement, 1);
+            Ensure(Exited(host) && RegisteredTask.ReadXml(name)!.Contains(ServiceTask.Verb, StringComparison.Ordinal) &&
+                started.Length == 1, $"{tag}: local install did not replace the old host with one new host");
+            Console.WriteLine($"PASS {tag}: local install ended the old host and started one new host");
+            new SchtasksManager().Uninstall();
+            Ensure(Exited(int.Parse(started[0].Split(' ')[1])) && RegisteredTask.ReadXml(name) is null,
+                $"{tag}: new host or task survived uninstall");
+            Console.WriteLine($"PASS {tag}: uninstall stopped the new host and removed the task");
         }
-        finally { Marshal.FinalReleaseComObject(scheduler); }
+        finally
+        {
+            if (RegisteredTask.ReadXml(name) is not null)
+            {
+                await Proc.RunAsync("schtasks.exe", ["/End", "/TN", name]);
+                LegacyTask.End(direct ? null : args, cmd);
+                await SchtasksAsync("/Delete", "/TN", name, "/F");
+            }
+        }
     }
 
     private static void Equal(IEnumerable<string> expected, IEnumerable<string> actual) =>
