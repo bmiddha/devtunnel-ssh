@@ -174,7 +174,13 @@ if ($onWindows) {
 Write-Host ''
 & $target version
 Write-Host ''
-& $target doctor
+# doctor exits 1 when it reports a problem, as on a new machine before `dtssh login`.
+& {
+    $ErrorActionPreference = 'Continue'
+    $PSNativeCommandUseErrorActionPreference = $false
+    & $target doctor
+}
+$global:LASTEXITCODE = 0
 Write-Host ''
 Write-Host 'Next:'
 Write-Host '  1. Sign in (once):  dtssh login'
