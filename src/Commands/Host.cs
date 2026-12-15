@@ -8,10 +8,6 @@ using Dtssh.Ssh;
 
 namespace Dtssh.Commands;
 
-// `dtssh host` — expose this machine for SSH over a dev tunnel. Runs a dedicated
-// loopback sshd, provisions/reuses a discoverable tunnel, and hosts it in-process
-// on the SDK relay (auto-reconnect + token refresh). Only locally approved
-// client public keys are authorized; discovery carries no private material.
 internal static class HostCommand
 {
     internal enum Approval { Auto, Manual }
@@ -109,7 +105,6 @@ internal static class HostCommand
 
         if (persist && createdFresh) SavePersistentTunnel(meta.Alias, effTunnelId);
 
-        // 5. Host in-process on the SDK relay with a host-scoped token.
         var hostToken = await DevtunnelCli.IssueTokenAsync(effTunnelId, "host", ct).ConfigureAwait(false);
         var trace = Relay.Trace();
         var mgmt = Relay.ManagementClient();
@@ -124,8 +119,7 @@ internal static class HostCommand
         // Automatic approval runs beside the relay and stops with it.
         var approvals = StartApprovals(approval, AutoApproval.Interval, cts.Token);
 
-        // 6. Block until interrupted; if the relay host stops on its own, exit
-        // non-zero so a supervising service manager restarts us (auto-recovery).
+        // A stop signal exits 0. Any other end is a failure, so a service manager restarts the host.
         var stopping = await HostShutdown.WaitForShutdownAsync(
             relayHost.WaitForConnectionAndDisposeAsync, cts).ConfigureAwait(false);
         try
@@ -141,19 +135,16 @@ internal static class HostCommand
         return 1;
     }
 
-    // Manual mode starts nothing, so it behaves as it did before automatic approval existed.
     internal static Task StartApprovals(Approval approval, TimeSpan interval, CancellationToken ct, TextWriter? log = null) =>
         approval == Approval.Auto
             ? Task.Run(() => new AutoApproval(log).RunAsync(interval, ct))
             : Task.CompletedTask;
 
-    // Waits until either the shutdown signal fires (clean stop) or the relay host
-    // connection is lost (returns so the caller can exit non-zero for restart).
+    // Waits for a stop signal or for ct (also cancelled when sshd exits), then disposes the relay
+    // host. Until then the relay host reconnects on its own.
     private static async Task WaitForConnectionAndDisposeAsync(
         this Microsoft.DevTunnels.Connections.TunnelRelayTunnelHost host, Task stop, CancellationToken ct)
     {
-        // The relay host auto-reconnects internally; we simply block on the stop
-        // signal. Disposal happens when the process exits.
         await using (host)
         {
             var cancel = Task.Delay(Timeout.Infinite, ct);
@@ -179,7 +170,8 @@ internal static class HostCommand
             previous.Alias != meta.Alias || previous.Port != meta.Port ||
             previous.User != meta.User || previous.HostPub != meta.HostPub)
             throw new DtsshException(
-                "reused tunnel does not match this host's seed-free version-2 metadata; create a fresh tunnel and re-pair" +
+                $"tunnel {tunnelId} isn't a version-2 dtssh tunnel with this host's alias, port, SSH user and host key; " +
+                "use a new tunnel and pair clients with it again" +
                 startOver);
     }
 
@@ -262,7 +254,7 @@ OPTIONS:
                       other names need `dtssh pair --alias` on the client
     --tunnel ID       reuse a private tunnel with only this SSH port (default: create one)
     --expiration D    tunnel expiration, e.g. 8h or 2d
-    --persist         reuse a version-2 tunnel across restarts (services)
+    --persist         reuse one tunnel across restarts (services)
 
 Only the dedicated server is supported. Approvals persist independently of
 --persist, and starting the host never removes one.

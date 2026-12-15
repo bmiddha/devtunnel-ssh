@@ -5,11 +5,6 @@ using Dtssh.Ssh;
 
 namespace Dtssh.Commands;
 
-// `dtssh service <install|uninstall|start|stop|restart|status|logs>` — register
-// `dtssh host` as a per-user, auto-restarting background service so the machine
-// stays reachable over its dev tunnel without a human keeping a terminal open.
-// The host runs in --persist mode (one reused version-2 tunnel across
-// restarts). Ported from the Go internal/commands Service.
 internal static class ServiceCommand
 {
     public static async Task<int> RunAsync(string[] args)
@@ -28,8 +23,8 @@ internal static class ServiceCommand
                 Console.Error.WriteLine("dtssh: service uninstalled.");
                 if (Wsl.Wsl.IsWsl())
                 {
-                    try { Wsl.Wsl.UninstallBoot(); Console.Error.WriteLine("dtssh: removed the Windows Startup launcher that booted this WSL distro."); }
-                    catch (Exception e) { Console.Error.WriteLine($"dtssh: WARNING: could not remove WSL boot launcher: {e.Message}"); }
+                    try { Wsl.Wsl.UninstallBoot(); Console.Error.WriteLine("dtssh: removed the Windows Startup launcher for this WSL distro."); }
+                    catch (Exception e) { Console.Error.WriteLine($"dtssh: warning: could not remove the WSL Startup launcher: {e.Message}"); }
                 }
                 return 0;
             case "start": m.Start(); return 0;
@@ -59,25 +54,23 @@ internal static class ServiceCommand
         Console.Error.WriteLine(options.Approval == "auto"
             ? "dtssh: it approves clients on your devtunnel account automatically (--approval auto)."
             : "dtssh: clients need `dtssh approve` on this host before they can log in (--approval manual).");
-        Console.Error.WriteLine("dtssh: it will auto-start at login and auto-restart on failure.");
-        Console.Error.WriteLine("dtssh: check it with `dtssh service status` / `dtssh service logs`.");
-        Console.Error.WriteLine("dtssh: NOTE: you must be logged into devtunnel (`dtssh login`) for the host to come up.");
+        Console.Error.WriteLine("dtssh: it starts at login and restarts on failure.");
+        Console.Error.WriteLine("dtssh: check it with `dtssh service status` or `dtssh service logs`.");
+        Console.Error.WriteLine("dtssh: you must be signed in (`dtssh login`) for the host to start.");
 
-        // A systemd *user* service inside WSL never starts after a Windows reboot
-        // until the distro is launched. Register a hidden Windows Startup launcher.
+        // After a Windows restart, WSL runs no user services until something starts the distro.
         if (Wsl.Wsl.IsWsl() && !options.NoWslBoot)
         {
             var distro = Wsl.Wsl.Distro();
             try
             {
                 var path = Wsl.Wsl.InstallBoot(distro);
-                Console.Error.WriteLine($"dtssh: WSL detected — registered Windows Startup launcher ({path}) to boot \"{distro}\" at logon.");
-                Console.Error.WriteLine("dtssh: after a Windows restart, this distro (and the host service) will come up automatically.");
+                Console.Error.WriteLine($"dtssh: registered a Windows Startup launcher ({path}) that starts WSL distro \"{distro}\" at logon.");
             }
             catch (Exception e)
             {
-                Console.Error.WriteLine($"dtssh: WARNING: could not register WSL auto-boot: {e.Message}");
-                Console.Error.WriteLine("dtssh: the service still runs, but the distro won't boot on its own after a Windows restart.");
+                Console.Error.WriteLine($"dtssh: warning: could not register the WSL Startup launcher: {e.Message}");
+                Console.Error.WriteLine("dtssh: the service still runs, but after a Windows restart it starts only when the distro does.");
             }
         }
         return 0;
@@ -104,20 +97,18 @@ internal static class ServiceCommand
 
     private static void PrintUsage() => Console.Error.Write(
 """
-dtssh service — run the host as an auto-restarting user service
+dtssh service — run the host as a user service that restarts on failure
 
 USAGE:
     dtssh service <subcommand> [options]
 
 SUBCOMMANDS:
-    install    Register and start the host service. Accepts similar flags
-               as `dtssh host`: --approval, --port, --user, --alias, --tunnel,
-               --expiration.
-               --persist is accepted but redundant; services always persist,
-               setting --persist=false (or 0, no, or off) is rejected.
-               Inside WSL it also registers a hidden Windows Startup launcher so
-               the distro (and this service) auto-boot at logon; opt out with
-               --no-wsl-boot.
+    install    Install and start the host service. Takes these `dtssh host`
+               flags: --approval, --port, --user, --alias, --tunnel,
+               --expiration. --persist is accepted, but services always persist;
+               --persist=false (or 0, no, off) is rejected.
+               In WSL it also registers a hidden Windows Startup launcher
+               that starts the distro at logon; --no-wsl-boot skips it.
     uninstall  Stop and remove the service.
     start      Start the installed service.
     stop       Stop the running service.
@@ -125,12 +116,11 @@ SUBCOMMANDS:
     status     Show the service status.
     logs       Show recent service logs.
 
-The service starts at login and auto-restarts on failure (auto-recovery). It
-hosts in --persist mode, reusing one version-2 tunnel across restarts.
-Client approvals persist in the local allowlist. It approves clients on your
-devtunnel account automatically unless installed with --approval manual;
-reinstall it to change that. You must be logged into devtunnel
-(`dtssh login`).
+The service starts at login, restarts on failure and reuses one tunnel
+across restarts. Client approvals persist on this host. It approves clients
+on your devtunnel account automatically unless installed with
+--approval manual; reinstall it to change that. You must be signed in
+(`dtssh login`) for the host to start.
 
 EXAMPLES:
     dtssh service install --port 2222

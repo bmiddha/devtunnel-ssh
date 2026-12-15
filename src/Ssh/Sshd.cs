@@ -5,10 +5,8 @@ using Dtssh.Keys;
 
 namespace Dtssh.Ssh;
 
-// Manages a dedicated, unprivileged OpenSSH server bound to loopback and only
-// reachable through the dev tunnel. Running a private sshd (rather than
-// reconfiguring the system service) keeps dtssh self-contained, needs no root,
-// and cannot weaken the machine's normal SSH exposure. Ported from Go internal/sshd.
+// A dedicated, unprivileged sshd on loopback, reachable only through the tunnel. Unlike the
+// system sshd, it needs no root and can't weaken the machine's own SSH exposure.
 internal sealed class Sshd
 {
     public int Port { get; init; }
@@ -61,9 +59,8 @@ internal sealed class Sshd
                 ? null
                 : new Dictionary<string, string>
                 {
+                    // Win32-OpenSSH applies CREATE_NO_WINDOW when this is set, so sshd opens no console window:
                     // https://github.com/PowerShell/openssh-portable/blob/2143eae435e3ed93e73426d9138684f98468f6a7/contrib/win32/win32compat/w32fd.c#L1137-L1142
-                    // Win32-OpenSSH applies CREATE_NO_WINDOW when this flag is set
-                    // This prevents the sshd process from creating a console window
                     ["SSH_TEST_ENVIRONMENT"] = "1"
                 },
         };
@@ -99,15 +96,10 @@ internal sealed class Sshd
         b.Append("AllowTcpForwarding yes\n");
         b.Append("PrintMotd no\n");
         b.Append("LogLevel VERBOSE\n");
-        // Connection hygiene so a build-up of half-open / idle pre-auth
-        // connections can't wedge the dedicated sshd. With OpenSSH's defaults
-        // (MaxStartups 10:30:100, LoginGraceTime 120), unauthenticated
-        // connections that never complete — e.g. relay/keepalive probes or a
-        // flaky tunnel reconnecting — accumulate until MaxStartups is saturated,
-        // after which sshd silently drops NEW handshakes *before the banner*: the
-        // port still accepts TCP but every `ssh` closes pre-auth, with no error.
-        // Prune stragglers quickly (short LoginGraceTime), tolerate bursts (higher
-        // MaxStartups), and reap dead authenticated sessions (ClientAlive*).
+        // With OpenSSH's defaults (MaxStartups 10:30:100, LoginGraceTime 120), idle pre-auth
+        // connections, such as relay probes or a reconnecting tunnel, fill MaxStartups; sshd then
+        // drops every new connection before its banner, with no error. Prune them sooner, allow
+        // bursts, and reap dead sessions.
         b.Append("MaxStartups 100:30:200\n");
         b.Append("LoginGraceTime 30\n");
         b.Append("ClientAliveInterval 60\n");
@@ -125,7 +117,6 @@ internal sealed class Sshd
         return b.ToString();
     }
 
-    // Locates the sshd binary.
     public static string SshdPath()
     {
         if (OperatingSystem.IsWindows())
@@ -143,9 +134,8 @@ internal sealed class Sshd
         throw new DtsshException("sshd binary not found; install openssh-server");
     }
 
-    // Validates the generated configuration with `sshd -t`. An sshd older than OpenSSH 9.8
-    // rejects PerSourcePenaltyExemptList; it has no per-source penalties either, so the config
-    // is written again without that line and validated once more.
+    // An sshd older than OpenSSH 9.8 rejects PerSourcePenaltyExemptList and has no per-source
+    // penalties, so the config is written again without that line and tested once more.
     public async Task ValidateAsync(CancellationToken ct = default)
     {
         var r = await Proc.RunAsync(BinaryPath, new[] { "-t", "-f", ConfigOut }, ct)
@@ -161,8 +151,7 @@ internal sealed class Sshd
         if (!r.Ok) throw new DtsshException($"sshd config test failed: {r.StderrTrim}{r.StdoutTrim}");
     }
 
-    // The sshd argv: foreground (-D), log to stderr (-e), config file (-f) so its
-    // lifetime is tied to dtssh.
+    // -D keeps sshd in the foreground, so its lifetime is tied to dtssh; -e logs to stderr.
     public (string file, string[] args) Command() =>
         (BinaryPath, new[] { "-D", "-e", "-f", ConfigOut });
 

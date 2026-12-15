@@ -2,7 +2,6 @@ using Dtssh.Infra;
 
 namespace Dtssh.Commands;
 
-// Separated out for testing
 internal sealed record ServiceInstallOptions(IReadOnlyList<string> HostArgs, bool NoWslBoot, string Approval)
 {
     public static ServiceInstallOptions Parse(string[] args)
@@ -26,9 +25,7 @@ internal sealed record ServiceInstallOptions(IReadOnlyList<string> HostArgs, boo
             throw new ArgumentException("--approval must be auto or manual");
         }
 
-        // Reconstruct the `dtssh host` args. --persist reuses a tunnel, never a
-        // distributed client identity. The approval mode is always written out, so the
-        // service keeps the mode it was installed with even if the default changes.
+        // The approval mode is always written out, so the service keeps its mode if the default changes.
         var hostArgs = new List<string> { "--persist", "--approval", approval, "--port", f.Int("port", 2222).ToString() };
         foreach (var name in new[] { "user", "alias", "tunnel", "expiration" })
         {

@@ -2,8 +2,7 @@ using Dtssh.Infra;
 
 namespace Dtssh.Commands;
 
-// `dtssh host`'s options, separated out for testing. Parsing is strict, so a mistyped option
-// fails instead of being ignored.
+// Strict, so a mistyped option fails instead of being ignored.
 internal sealed record HostOptions(
     int Port, string User, string Alias, string Tunnel, string Expiration, bool SystemSshd, bool Persist,
     string Approval = "auto")
