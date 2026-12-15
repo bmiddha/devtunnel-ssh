@@ -304,7 +304,8 @@ it never removes them.
 
 ## Build from source
 
-Requires the [.NET 10 SDK](https://dotnet.microsoft.com/download) and a NativeAOT
+Requires the [.NET 10 SDK](https://dotnet.microsoft.com/download) (10.0.405 or
+later; `global.json` keeps a newer major SDK from being selected) and a NativeAOT
 toolchain. For Windows ARM64:
 
 ```powershell

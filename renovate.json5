@@ -22,6 +22,12 @@
       groupName: "GitHub Actions",
     },
     {
+      description: "Keep the global.json SDK pin and the setup-dotnet channel in one PR",
+      matchDepNames: ["dotnet-sdk", ".NET SDK"],
+      groupName: ".NET SDK",
+      groupSlug: "dotnet-sdk",
+    },
+    {
       description: "Group the portable OpenSSH release and asset checksums",
       matchDatasources: [
         "custom.win32-openssh-win64",
