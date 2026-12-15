@@ -1195,9 +1195,12 @@ public sealed class StaleTunnelTests
     private static string SavedRequest(TestScope scope) =>
         Path.Combine(scope.Home("client"), "client", "enrollment-v2.tunnel");
 
+    // Folders count too, so a command that must change nothing can't create an empty one unseen.
     private static List<string> Snapshot(string root) => Directory
-        .EnumerateFiles(root, "*", SearchOption.AllDirectories)
+        .EnumerateFileSystemEntries(root, "*", SearchOption.AllDirectories)
         .Order(StringComparer.Ordinal)
-        .Select(f => f + " " + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(f))))
+        .Select(f => Directory.Exists(f)
+            ? f + Path.DirectorySeparatorChar
+            : f + " " + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(f))))
         .ToList();
 }
