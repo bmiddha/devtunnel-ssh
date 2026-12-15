@@ -67,10 +67,9 @@ internal static class EnrollmentCommands
 
     internal sealed record PublishedRequest(string Id, string? Replaced, bool Created, bool Changed);
 
-    // Publishes this client's public-key request, or updates the saved one. A saved record is
-    // replaced only when the account's own list confirms it's gone, not after any failure:
-    // the CLI may just be signed out or offline. With skipUnchanged, a saved record that
-    // already says the same thing is left alone, saving a slow devtunnel call.
+    // The saved request is replaced only when the account's list confirms it's gone; other
+    // failures may just mean the CLI is signed out or offline. skipUnchanged avoids a slow
+    // devtunnel update when the description already matches.
     internal static async Task<PublishedRequest> PublishRequestAsync(
         string name, SshPublicKey key, bool forceNew, bool skipUnchanged, CancellationToken ct = default)
     {

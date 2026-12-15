@@ -3,9 +3,7 @@ using Microsoft.DevTunnels.Contracts;
 
 namespace Dtssh.Json;
 
-// Source-generated JSON metadata for the DevTunnels contract types dtssh touches.
-// Injected into TunnelContracts.JsonOptions at startup so the SDK never falls back
-// to reflection-based serialization (which crashes under NativeAOT). See DtsshJson.Install.
+// Dev Tunnels contract types the SDK serializes. Installed by DtsshJson.Install.
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 [JsonSerializable(typeof(Tunnel))]
 [JsonSerializable(typeof(Tunnel[]))]

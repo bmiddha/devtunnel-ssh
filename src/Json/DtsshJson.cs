@@ -8,13 +8,8 @@ internal static class DtsshJson
 {
     private static bool installed;
 
-    // Injects the source-generated resolver into the SDK's shared serializer options.
-    // MUST be called once at startup before any TunnelManagementClient/host/client use,
-    // otherwise the SDK's reflection-based serialization throws under NativeAOT.
-    //
-    // The source-gen context is tried first; under a JIT build a reflection resolver
-    // backstops any contract type not yet in the context. Under NativeAOT the reflection
-    // resolver is a no-op at runtime, so DtsshSerializerContext must cover the full graph.
+    // Must run before any SDK use: the SDK serializes by reflection, which NativeAOT lacks.
+    // JIT builds fall back to reflection; NativeAOT builds need every type in DtsshSerializerContext.
     public static void Install()
     {
         if (installed) return;

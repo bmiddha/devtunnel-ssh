@@ -5,17 +5,14 @@ using Dtssh.Ssh;
 
 namespace Dtssh.Discovery;
 
-// A host in automatic mode approves the public-key requests on its own devtunnel account.
-// That trusts the account: anyone who can create tunnels on it can publish a request. A
-// tunnel shared with the account through a tenant grant wasn't listed (devtunnel CLI
-// 1.0.2115, measured 2026-10-27 and 28), so a pass sees only the account's own records;
-// that's a measurement, not a documented guarantee. Each request still goes through the
-// same validation as a manual approval, and a revoked key is never added back: don't skip
-// EnrollmentRequest.Decode or the label check here, or approve outside ApproveAutomatically.
+// Approves public-key requests published on the host's own devtunnel account, so anyone who
+// can create tunnels on that account can get a key approved. Tunnels shared through a tenant
+// grant weren't listed (devtunnel CLI 1.0.2115, measured, not documented). Keep the label
+// check and EnrollmentRequest.Decode, and approve only via ApproveAutomatically, which never
+// re-adds a revoked key.
 internal sealed class AutoApproval
 {
-    // Each `devtunnel list` can take ~10 s on Windows ARM64, where the CLI is emulated x64,
-    // so check once a minute rather than per connection.
+    // `devtunnel list` can take ~10 s on Windows ARM64 (emulated x64), so poll once a minute.
     public static readonly TimeSpan Interval = TimeSpan.FromSeconds(60);
     public static readonly TimeSpan ListTimeout = TimeSpan.FromSeconds(45);
 
@@ -39,7 +36,7 @@ internal sealed class AutoApproval
         }
     }
 
-    // One pass over the account's requests. Returns how many keys it approved.
+    // Returns how many keys this pass approved.
     public async Task<int> SyncOnceAsync(CancellationToken ct = default)
     {
         IReadOnlyList<CliTunnel> tunnels;
@@ -67,7 +64,6 @@ internal sealed class AutoApproval
         foreach (var tunnel in tunnels)
         {
             var id = DevtunnelCli.FullId(tunnel);
-            EnrollmentRequest request;
             try
             {
                 SshInput.TunnelId(id);
@@ -77,6 +73,7 @@ internal sealed class AutoApproval
                 Report("invalid-id:" + id, "dtssh: automatic approval: skipped a request with an invalid tunnel ID.");
                 continue;
             }
+            EnrollmentRequest request;
             try
             {
                 if (tunnel.Labels?.Contains(EnrollmentRequest.Label) != true)
@@ -125,7 +122,7 @@ internal sealed class AutoApproval
         if (reported.Add(key)) log.WriteLine(message);
     }
 
-    // Logs a failure once, not on every pass, until a pass completes again.
+    // Repeats of the previous failure aren't logged again.
     private void Fail(string message)
     {
         if (message == lastError) return;

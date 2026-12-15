@@ -12,7 +12,7 @@ internal static class Discover
 {
     public const string Label = "dtssh";
 
-    // Compact, description-embedded pairing metadata (400-char description cap).
+    // Stored in the tunnel description, which is capped at 400 characters.
     public sealed record Meta(
         string Alias, int Port, string User, string HostPub, string CreatedBy)
     {
@@ -69,8 +69,7 @@ internal static class Discover
     {
         public bool Live => HostConnections > 0;
 
-        // The unique token of the tunnel id (e.g. "clp92jc" from
-        // "swift-book-clp92jc.usw2"), used to disambiguate shared aliases.
+        // The unique part of the tunnel ID ("clp92jc" in "swift-book-clp92jc.usw2").
         public string ShortId()
         {
             var id = TunnelId;
@@ -84,7 +83,6 @@ internal static class Discover
     // A discovered host with the final, collision-free alias to install.
     public sealed record Resolved(string Alias, Host Host, bool Ambiguous, bool Unconfirmed);
 
-    // Enumerates dtssh-labelled tunnels and decodes their pairing metadata.
     public static async Task<(List<ListedTunnel> tunnels, int skipped, bool complete)> ListAsync(CancellationToken ct = default)
     {
         var listing = await DevtunnelCli.ListWithStatusAsync(Label, ct).ConfigureAwait(false);
@@ -161,19 +159,24 @@ internal static class Discover
             : $"dtssh: skipped {which}: its discovery metadata is invalid or unsupported; only seed-free version 2 is accepted.";
     }
 
-    // Fetching metadata does not authorize a key or update a trusted pin.
-    public static async Task<(Meta meta, bool ok)> FetchAsync(string tunnelId, CancellationToken ct = default)
-    {
-        var t = await DevtunnelCli.ShowRequiredAsync(tunnelId, ct).ConfigureAwait(false);
-        return Meta.TryDecode(t.Description, out var m) ? (m, true) : (default!, false);
-    }
-
-    // Deduplicates discovered hosts by alias so one alias maps to one tunnel.
-    // A live tunnel supersedes zero-count siblings, but a missing count is
-    // not zero. Without a clear choice, keep the list for diagnostics only.
+    // One tunnel per alias where possible. Live tunnels supersede offline ones; a missing
+    // connection count isn't zero, so a shared alias with one stays unresolved.
     public static (List<Resolved> resolved, bool complete) Resolve(IReadOnlyList<Host> hosts)
     {
-        var (byAlias, order) = GroupByAlias(hosts);
+        var byAlias = new Dictionary<string, List<Host>>(StringComparer.OrdinalIgnoreCase);
+        var order = new List<string>();
+        foreach (var h in hosts)
+        {
+            var alias = h.Meta.Alias;
+            if (!byAlias.TryGetValue(alias, out var list))
+            {
+                list = new List<Host>();
+                byAlias[alias] = list;
+                order.Add(alias);
+            }
+            list.Add(h);
+        }
+
         var resolved = new List<Resolved>();
         var complete = true;
         foreach (var a in order)
@@ -199,39 +202,5 @@ internal static class Discover
                 resolved.Add(new Resolved(a + "-" + h.ShortId(), h, true, unconfirmed));
         }
         return (resolved, complete);
-    }
-
-    // Returns tunnels that are definitively dead leftovers (offline duplicates of
-    // a confirmed-live alias) and therefore safe to delete. Never returns a tunnel
-    // from an alias group with no live member (the count may just be lagging).
-    public static List<Host> Stale(IReadOnlyList<Host> hosts)
-    {
-        var (byAlias, order) = GroupByAlias(hosts);
-        var stale = new List<Host>();
-        foreach (var a in order)
-        {
-            var group = byAlias[a];
-            if (!group.Any(h => h.Live)) continue;
-            stale.AddRange(group.Where(h => h.HostConnections == 0));
-        }
-        return stale;
-    }
-
-    private static (Dictionary<string, List<Host>>, List<string>) GroupByAlias(IReadOnlyList<Host> hosts)
-    {
-        var byAlias = new Dictionary<string, List<Host>>(StringComparer.OrdinalIgnoreCase);
-        var order = new List<string>();
-        foreach (var h in hosts)
-        {
-            var a = h.Meta.Alias;
-            if (!byAlias.TryGetValue(a, out var list))
-            {
-                list = new List<Host>();
-                byAlias[a] = list;
-                order.Add(a);
-            }
-            list.Add(h);
-        }
-        return (byAlias, order);
     }
 }

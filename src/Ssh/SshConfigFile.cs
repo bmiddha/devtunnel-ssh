@@ -47,12 +47,9 @@ internal static partial class SshConfigFile
             b.Append("    IdentitiesOnly yes\n");
             b.Append($"    ProxyCommand {proxy}\n");
             b.Append($"    HostKeyAlias {Alias}\n");
-            // ssh reads this whole file for every connection, so this block must suit older
-            // clients too. Don't add KnownHostsCommand or set either file to "none". OpenSSH
-            // before 8.5 doesn't know that keyword, and an unknown keyword in any Host block
-            // makes every ssh command fail. It also reads "none" as a relative file name,
-            // trusting any file of that name in the working directory. TrustTests checks
-            // the keywords and paths used here.
+            // ssh parses this whole file on every connection, so it must suit older clients:
+            // no KnownHostsCommand (OpenSSH < 8.5 rejects it, failing every ssh command) and
+            // no "none" files (read as a relative path). TrustTests checks these lines.
             b.Append($"    UserKnownHostsFile {pins}\n");
             b.Append($"    GlobalKnownHostsFile {pins}\n");
             b.Append("    StrictHostKeyChecking yes\n");
@@ -66,17 +63,16 @@ internal static partial class SshConfigFile
             return b.ToString();
         }
 
-        // Only explicit pairing may install or replace a trusted binding. With expectedPin, the
-        // alias's pin must still be that key once the lock is held, and with expectedTunnel, its
-        // saved tunnel must still be that one: discover passes what it planned from, so a
-        // `pair --replace` or another discover running meanwhile can't be undone by it.
+        // Only explicit pairing may install or replace a trusted binding. Discover passes the
+        // pin and tunnel it planned from; both must still match under the lock, so it can't
+        // undo a concurrent `pair --replace` or discover.
         public string Install(bool replace = false, string? expectedPin = null, string? expectedTunnel = null, bool dryRun = false)
         {
             var block = Block();
             var cfgPath = Paths.SshConfigPath();
             SshInput.ConfigPath(cfgPath);
             RequireReplaceableConfig(cfgPath);
-            // Preview the same replacement, including marker validation, without creating a lock file.
+            // A dry run validates the same replacement without creating the lock file.
             using var gate = dryRun ? null : Lock();
             var matches = List().Where(e => e.Alias.Equals(Alias, StringComparison.OrdinalIgnoreCase)).ToList();
             if (matches.Count > 1) throw new DtsshException("duplicate managed aliases; resolve them before pairing");
@@ -96,9 +92,9 @@ internal static partial class SshConfigFile
 
             var existing = File.Exists(cfgPath) ? File.ReadAllText(cfgPath) : "";
             var aliasToRemove = matches.Count == 1 ? matches[0].Alias : Alias;
-            var remainder = UpsertBlock(existing, aliasToRemove, "");
+            var remainder = RemoveBlock(existing, aliasToRemove);
             if (dryRun) return cfgPath;
-            // OpenSSH uses the first value. Keep the verified binding before user defaults.
+            // OpenSSH uses the first value, so the verified binding goes before user defaults.
             var updated = block + remainder;
             var pins = KnownHostsPath();
             PrivateFiles.RejectLink(pins);
@@ -197,18 +193,13 @@ internal static partial class SshConfigFile
         if (File.Exists(cfgPath))
         {
             RequireReplaceableConfig(cfgPath);
-            PrivateFiles.WriteAllText(cfgPath, UpsertBlock(File.ReadAllText(cfgPath), alias, ""),
+            PrivateFiles.WriteAllText(cfgPath, RemoveBlock(File.ReadAllText(cfgPath), alias),
                 protectDirectory: false);
         }
 
         var kh = KnownHostsPath();
         if (File.Exists(kh))
-        {
-            var kept = PrivateFiles.ReadAllText(kh).Split('\n')
-                .Where(l => l.Length > 0 && !l.StartsWith(alias + " ", StringComparison.OrdinalIgnoreCase))
-                .ToList();
-            PrivateFiles.WriteAllText(kh, string.Join('\n', kept) + "\n");
-        }
+            PrivateFiles.WriteAllText(kh, string.Join('\n', WithoutPin(PrivateFiles.ReadAllText(kh), alias)) + "\n");
     }
 
     private static void PinHostKey(string alias, string pub, string? previous)
@@ -216,14 +207,15 @@ internal static partial class SshConfigFile
         SshInput.Alias(alias);
         var line = alias + " " + SshPublicKey.Parse(pub).Line;
         var kh = KnownHostsPath();
-        var kept = previous is not null
-            ? previous.Split('\n')
-                .Where(l => l.Length > 0 && !l.StartsWith(alias + " ", StringComparison.OrdinalIgnoreCase))
-                .ToList()
-            : new List<string>();
+        var kept = previous is not null ? WithoutPin(previous, alias) : new List<string>();
         kept.Add(line);
         PrivateFiles.WriteAllText(kh, string.Join('\n', kept) + "\n");
     }
+
+    private static List<string> WithoutPin(string knownHosts, string alias) =>
+        knownHosts.Split('\n')
+            .Where(l => l.Length > 0 && !l.StartsWith(alias + " ", StringComparison.OrdinalIgnoreCase))
+            .ToList();
 
     // The currently pinned host public key line for alias, if any.
     public static (string key, bool ok) PinnedKey(string alias)
@@ -237,12 +229,9 @@ internal static partial class SshConfigFile
         return ("", false);
     }
 
-    // Reports whether two known_hosts key lines denote the same key, comparing
-    // only the key type and base64 material (ignoring any trailing comment).
-    public static bool SameHostKey(string a, string b)
-    {
-        return SshPublicKey.Parse(a).Line == SshPublicKey.Parse(b).Line;
-    }
+    // Compares key type and material, ignoring comments.
+    public static bool SameHostKey(string a, string b) =>
+        SshPublicKey.Parse(a).Line == SshPublicKey.Parse(b).Line;
 
     public static bool SamePath(string a, string b) =>
         Path.GetFullPath(a).Equals(Path.GetFullPath(b),
@@ -251,9 +240,9 @@ internal static partial class SshConfigFile
     private static FileStream Lock() =>
         PrivateFiles.Lock(Path.Combine(Paths.ClientDir(), "ssh-config.lock"));
 
-    // Writes replace the config with a renamed temporary file, which would turn a linked
-    // config into a separate copy, and PrivateFiles refuses linked directories too. Check
-    // both here, before changing any pin, so the error can say how to proceed.
+    // Writes replace the file by renaming a temporary one, which would turn a linked config
+    // into a separate copy, and PrivateFiles refuses linked directories. Check both before
+    // changing any pin, so the error can say how to proceed.
     private static void RequireReplaceableConfig(string path)
     {
         foreach (var candidate in new[] { path, Path.GetDirectoryName(Path.GetFullPath(path))! })
@@ -275,42 +264,27 @@ internal static partial class SshConfigFile
         return result.ToString();
     }
 
-    // Replaces the marked block for alias with newBlock (empty removes it),
-    // preserving everything else. newBlock should end with a newline.
-    private static string UpsertBlock(string content, string alias, string newBlock)
+    private static string RemoveBlock(string content, string alias)
     {
         var start = MarkerStart(alias);
         var end = MarkerEnd(alias);
-        var outLines = new List<string>();
+        var kept = new List<string>();
         var inBlock = false;
-        var replaced = false;
         foreach (var line in content.Split('\n'))
         {
             var t = line.Trim();
             if (t == start)
             {
-                if (inBlock || replaced)
+                if (inBlock)
                     throw new DtsshException("duplicate or malformed managed SSH block; configuration was not changed");
                 inBlock = true;
-                if (newBlock.Length > 0 && !replaced)
-                {
-                    outLines.Add(newBlock.TrimEnd('\n'));
-                    replaced = true;
-                }
             }
             else if (t == end) { inBlock = false; }
-            else if (!inBlock) { outLines.Add(line); }
+            else if (!inBlock) { kept.Add(line); }
         }
         if (inBlock)
             throw new DtsshException("unterminated managed SSH block; configuration was not changed");
-        var result = string.Join('\n', outLines);
-        if (!replaced && newBlock.Length > 0)
-        {
-            if (result.Length > 0 && !result.EndsWith('\n')) result += "\n";
-            result += newBlock;
-        }
-        result = result.TrimEnd('\n');
-        if (result.Length > 0) result += "\n";
-        return result;
+        var result = string.Join('\n', kept).TrimEnd('\n');
+        return result.Length > 0 ? result + "\n" : result;
     }
 }

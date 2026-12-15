@@ -5,6 +5,8 @@ namespace Dtssh.Commands;
 
 internal static class HostShutdown
 {
+    private static readonly CancellationTokenSource requested = new();
+
     // Cancels `cts` once `dependency` exits; dispose to stop watching.
     internal static IDisposable CancelOnExit(Process dependency, CancellationTokenSource cts)
     {
@@ -67,8 +69,6 @@ internal static class HostShutdown
         }
         return stopping;
     }
-
-    private static readonly CancellationTokenSource requested = new();
 
     // Stops a host as Ctrl+C does, from outside the console (a Windows task's conhost exiting).
     internal static void RequestStop() => requested.Cancel();

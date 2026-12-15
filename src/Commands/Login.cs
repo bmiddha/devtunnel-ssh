@@ -2,8 +2,6 @@ using Dtssh.Auth;
 
 namespace Dtssh.Commands;
 
-// `dtssh login [devtunnel-login-flags]` — ensures the devtunnel CLI is present and
-// delegates to `devtunnel user login`, passing flags straight through.
 internal static class LoginCommand
 {
     public static async Task<int> RunAsync(string[] args)

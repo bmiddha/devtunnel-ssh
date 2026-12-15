@@ -5,10 +5,8 @@ using System.Security.Principal;
 
 namespace Dtssh.Infra;
 
-// Cross-platform locations for dtssh files. Follows the XDG Base Directory Spec on
-// Linux/macOS; uses %LOCALAPPDATA% on Windows. Under DTSSH_HOME or on Windows every
-// category lives under a single flat root. Mirrors the Go internal/paths package so
-// existing on-disk state (keys, tunnels, ssh_config pins) is reused unchanged.
+// XDG directories on Linux/macOS. Under DTSSH_HOME or on Windows (%LOCALAPPDATA%), every
+// category shares one root. Existing state depends on these layouts; keep them stable.
 internal static class Paths
 {
     private static (string root, bool ok) SingleRoot()
@@ -43,7 +41,6 @@ internal static class Paths
     public static string DataRoot() => XdgRoot("XDG_DATA_HOME", Path.Combine(".local", "share"));
     public static string StateRoot() => XdgRoot("XDG_STATE_HOME", Path.Combine(".local", "state"));
     public static string CacheRoot() => XdgRoot("XDG_CACHE_HOME", ".cache");
-    public static string Base() => DataRoot();
 
     public static string HostDir() => Path.Combine(DataRoot(), "host");
     public static string ClientDir() => Path.Combine(DataRoot(), "client");
@@ -57,7 +54,7 @@ internal static class Paths
         return string.IsNullOrEmpty(path) ? Path.Combine(Home(), ".ssh", "config") : Path.GetFullPath(path);
     }
 
-    // Creates dir (and parents) with owner-only permissions where the OS supports it.
+    // Owner-only permissions on Unix; Windows directories keep their inherited ACL.
     public static void EnsureDir(string dir)
     {
         if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
@@ -567,7 +564,7 @@ internal static class Paths
         });
     }
 
-    // Relocates an existing ~/.dtssh dotfolder into the XDG roots (best-effort, XDG mode only).
+    // Moves a legacy ~/.dtssh into the XDG roots. Best-effort, XDG mode only.
     private static void MigrateLegacy()
     {
         if (SingleRoot().ok) return;

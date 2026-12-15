@@ -3,9 +3,7 @@ using System.Text.Json.Serialization;
 
 namespace Dtssh.Json;
 
-// JSON shapes emitted by the `devtunnel` CLI (`-j`) and dtssh's own pairing
-// metadata. All parsing goes through the source-generated AppJson context so it
-// stays NativeAOT-safe.
+// `devtunnel -j` output and dtssh's tunnel metadata.
 
 internal sealed class DevtunnelTokenResult
 {
