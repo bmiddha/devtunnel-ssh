@@ -64,15 +64,15 @@ with the alias too.
 
 If a host gets a new tunnel, for example after the old one expires,
 `dtssh discover` moves the alias to it, as long as the host key is the same and
-the old tunnel is gone or shown offline. It never changes a pinned host key,
-drops a saved cluster, or moves a pairing whose tunnel is still listed and not
-shown offline. Each alias names one tunnel: a host you paired under another
+the old tunnel is gone or shown offline. A tunnel skipped for unsupported
+metadata still counts as listed. Discovery never changes a pinned host key or
+drops a saved cluster. Each alias names one tunnel: a host you paired under another
 name doesn't compete for the name it publishes, and when several new hosts
 would get the same alias, discovery sets up none of them and says how to pair
 one with `--alias`. `dtssh discover --list` shows the alias each host has or would
 get, and why discovery would leave one alone. On an incomplete reply, it shows
-the available records, but automatic
-pairing waits for a complete list. If a host's key changes, it says so and leaves
+the available records, but automatic pairing waits for a complete list.
+If a host's key changes, it says so and leaves
 the alias alone until you check the new fingerprint on the host
 (`dtssh host-key`) and run
 `dtssh pair <tunnel-id> --host-key SHA256:... --alias <name> --replace`.

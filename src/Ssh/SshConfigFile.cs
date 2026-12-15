@@ -70,13 +70,14 @@ internal static partial class SshConfigFile
         // alias's pin must still be that key once the lock is held, and with expectedTunnel, its
         // saved tunnel must still be that one: discover passes what it planned from, so a
         // `pair --replace` or another discover running meanwhile can't be undone by it.
-        public string Install(bool replace = false, string? expectedPin = null, string? expectedTunnel = null)
+        public string Install(bool replace = false, string? expectedPin = null, string? expectedTunnel = null, bool dryRun = false)
         {
             var block = Block();
             var cfgPath = Paths.SshConfigPath();
             SshInput.ConfigPath(cfgPath);
             RequireReplaceableConfig(cfgPath);
-            using var gate = Lock();
+            // Preview the same replacement, including marker validation, without creating a lock file.
+            using var gate = dryRun ? null : Lock();
             var matches = List().Where(e => e.Alias.Equals(Alias, StringComparison.OrdinalIgnoreCase)).ToList();
             if (matches.Count > 1) throw new DtsshException("duplicate managed aliases; resolve them before pairing");
             if (expectedTunnel is not null &&
@@ -96,6 +97,7 @@ internal static partial class SshConfigFile
             var existing = File.Exists(cfgPath) ? File.ReadAllText(cfgPath) : "";
             var aliasToRemove = matches.Count == 1 ? matches[0].Alias : Alias;
             var remainder = UpsertBlock(existing, aliasToRemove, "");
+            if (dryRun) return cfgPath;
             // OpenSSH uses the first value. Keep the verified binding before user defaults.
             var updated = block + remainder;
             PinHostKey(Alias, HostPublicKey);

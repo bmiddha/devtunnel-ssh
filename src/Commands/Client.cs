@@ -32,7 +32,8 @@ internal static class DiscoverCommand
 
         // List and validate first: with no valid host there is nothing to set up, so nothing
         // is created, not even a key or a request.
-        var (hosts, skipped, complete) = await Discover.ListAsync(ct).ConfigureAwait(false);
+        var (listed, skipped, complete) = await Discover.ListAsync(ct).ConfigureAwait(false);
+        var hosts = listed.OfType<Discover.Host>().ToList();
         var (resolved, countsKnown) = Discover.Resolve(hosts);
         if (!complete || !countsKnown)
         {
@@ -54,14 +55,8 @@ internal static class DiscoverCommand
             return skipped == 0 ? 0 : 1;
         }
 
-        var plan = Plan(hosts, resolved);
+        var plan = Plan(listed, resolved);
         if (listOnly) return List(plan, quiet, skipped);
-        var unknown = plan.Where(p => p.Step == Step.Unknown).Select(p => p.Reason).Distinct().ToList();
-        if (unknown.Count > 0)
-        {
-            foreach (var reason in unknown) Console.Error.WriteLine(reason);
-            return 1;
-        }
         return await SetUpAsync(plan, name, quiet, skipped, ct).ConfigureAwait(false);
     }
 
@@ -69,7 +64,8 @@ internal static class DiscoverCommand
 
     // A listed host, the saved pairing it would update (null for a new one), and why not, if not.
     // R.Alias is the alias it has or would get, and R.Ambiguous whether that's a suffixed one.
-    internal sealed record Planned(Discover.Resolved R, Step Step, SshConfigFile.ManagedEntry? Target, string Reason = "");
+    internal sealed record Planned(Discover.Resolved R, Step Step, SshConfigFile.ManagedEntry? Target,
+        string Reason, string[] RequiresMoves);
 
     // Decides what discovery does with each listed host, from one read of the saved pairings taken
     // before anything is written, so setup and --list agree and list order doesn't matter:
@@ -77,20 +73,21 @@ internal static class DiscoverCommand
     //  - Otherwise it claims the pairing saved under the alias it publishes, if there is one. The
     //    claim moves that pairing only if setup would accept this host's key for it, no other
     //    listed tunnel may still use it (one not shown offline), and no other unpaired host could
-    //    move into it too. Only such a move releases the offline tunnels paired with it; they're
-    //    then planned like unpaired hosts. A claim setup would refuse is from a different host when
-    //    another host competes for the alias, and is refused otherwise.
+    //    move into it too. Only the transferred binding is released. An offline tunnel may
+    //    still have another saved name.
     //  - An unpaired host gets the alias it publishes when no saved pairing has that name and no
     //    other host competes for it. Hosts paired under a name not derived from that alias don't
     //    compete. Otherwise it gets the alias suffixed with its tunnel's ID.
     //  - Each alias ends up with one tunnel at most: a new name a saved pairing already has, or one
     //    several tunnels would get, is refused for each of them before anything is written.
     //  - An ID without its cluster never stands in for a saved one with.
-    internal static List<Planned> Plan(IReadOnlyList<Discover.Host> hosts, IReadOnlyList<Discover.Resolved> resolved)
+    internal static List<Planned> Plan(IReadOnlyList<Discover.ListedTunnel> listed, IReadOnlyList<Discover.Resolved> resolved)
     {
         const StringComparison ic = StringComparison.OrdinalIgnoreCase;
         var entries = SshConfigFile.List();
         var savedNames = entries.Select(e => e.Alias).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var remaining = entries.ToList();
+        var transfers = new List<SshConfigFile.ManagedEntry>();
         var n = resolved.Count;
 
         static string Name(string id) => id.Split('.')[0];
@@ -102,8 +99,8 @@ internal static class DiscoverCommand
         static bool SameName(Discover.Host a, Discover.Host b) => a.Meta.Alias.Equals(b.Meta.Alias, ic);
         static string Suffixed(Discover.Host h) => h.Meta.Alias + "-" + h.ShortId();
         SshConfigFile.ManagedEntry? Bound(string id) =>
-            entries.FirstOrDefault(e => e.TunnelId.Equals(id, ic)) ??
-            entries.FirstOrDefault(e => SameTunnel(e.TunnelId, id));
+            remaining.FirstOrDefault(e => e.TunnelId.Equals(id, ic)) ??
+            remaining.FirstOrDefault(e => SameTunnel(e.TunnelId, id));
 
         // What setup would do, without writing, so claims are decided by setup's own checks. Pins
         // are read only for the pairings consulted: a saved block dtssh can't read doesn't stop
@@ -130,11 +127,11 @@ internal static class DiscoverCommand
 
         // Another listed tunnel, not shown offline, that may still use saved pairing e; or a listed
         // ID that, missing its cluster, may be its tunnel. The second wins, whatever the order.
-        (Discover.Host? holder, Discover.Host? incomplete) Holder(SshConfigFile.ManagedEntry e, Discover.Host h)
+        (Discover.ListedTunnel? holder, Discover.ListedTunnel? incomplete) Holder(SshConfigFile.ManagedEntry e, Discover.Host h)
         {
             if (Bare(h.TunnelId) && !Bare(e.TunnelId)) return (null, h);
-            Discover.Host? holder = null;
-            foreach (var other in hosts)
+            Discover.ListedTunnel? holder = null;
+            foreach (var other in listed)
             {
                 if (ReferenceEquals(other, h) || !SameTunnel(e.TunnelId, other.TunnelId)) continue;
                 if (Uncertain(e.TunnelId, other.TunnelId)) return (null, other);
@@ -143,10 +140,9 @@ internal static class DiscoverCommand
             return (holder, null);
         }
 
-        var released = new bool[n];
         // Resolve marks an alias whose tunnels are all offline; those are only reported.
         bool Offline(int i) => resolved[i].Ambiguous && resolved[i].Unconfirmed;
-        SshConfigFile.ManagedEntry? Own(int i) => released[i] ? null : Bound(resolved[i].Host.TunnelId);
+        SshConfigFile.ManagedEntry? Own(int i) => Bound(resolved[i].Host.TunnelId);
         IEnumerable<int> Others(int i) => Enumerable.Range(0, n)
             .Where(j => j != i && !Offline(j) && SameName(resolved[j].Host, resolved[i].Host));
         // Whether another listed host competes for the alias host i publishes: one that's unpaired,
@@ -155,12 +151,13 @@ internal static class DiscoverCommand
             o.Alias.Equals(resolved[j].Host.Meta.Alias, ic) || o.Alias.Equals(Suffixed(resolved[j].Host), ic));
 
         Planned As(int i, string alias, Step step, SshConfigFile.ManagedEntry? target, string reason = "", bool suffixed = false) =>
-            new(resolved[i] with { Alias = alias, Ambiguous = suffixed }, step, target, reason);
-        Planned Unknown(int i, Discover.Host incomplete, SshConfigFile.ManagedEntry saved) =>
+            new(resolved[i] with { Alias = alias, Ambiguous = suffixed }, step, target, reason,
+                transfers.Where(t => SameTunnel(t.TunnelId, resolved[i].Host.TunnelId)).Select(t => t.Alias).ToArray());
+        Planned Unknown(int i, Discover.ListedTunnel incomplete, SshConfigFile.ManagedEntry saved) =>
             As(i, saved.Alias, Step.Unknown, saved,
-                $"dtssh: incomplete tunnel ID {incomplete.TunnelId} for {incomplete.Meta.Alias}: missing cluster, so " +
+                $"dtssh: incomplete tunnel ID {incomplete.TunnelId} for {saved.Alias}: missing cluster, so " +
                 $"{saved.Alias} (tunnel {saved.TunnelId}) is left as it is; no pairings changed. Retry discovery.");
-        Planned StillListed(int i, SshConfigFile.ManagedEntry saved, Discover.Host holder)
+        Planned StillListed(int i, SshConfigFile.ManagedEntry saved, Discover.ListedTunnel holder)
         {
             var id = resolved[i].Host.TunnelId;
             return As(i, saved.Alias, Step.Conflict, saved,
@@ -183,7 +180,7 @@ internal static class DiscoverCommand
             var id = h.TunnelId;
             if (Offline(i))
             {
-                var paired = released[i] ? null : entries.FirstOrDefault(e => e.TunnelId.Equals(id, ic));
+                var paired = remaining.FirstOrDefault(e => e.TunnelId.Equals(id, ic));
                 return As(i, paired?.Alias ?? h.Meta.Alias, Step.Offline, paired);
             }
             if (Own(i) is { } own)
@@ -192,20 +189,22 @@ internal static class DiscoverCommand
                     : As(i, own.Alias, Step.SetUp, own, suffixed: own.Alias.Equals(Suffixed(h), ic));
             var saved = entries.FirstOrDefault(e => e.Alias.Equals(h.Meta.Alias, ic));
             if (saved is null) return Fresh(i);
+            var claim = r with { Alias = saved.Alias, Ambiguous = false };
+            // A different host in a collision gets its own name. It isn't replacing the
+            // qualified route, so a distinct bare ID is sufficient for that fresh name.
+            var result = DryRun(claim, saved).outcome?.Result;
+            if (result is (SetUpResult.KeyChanged or SetUpResult.Unverified) && Contested(i))
+                return Fresh(i);
             var (holder, incomplete) = Holder(saved, h);
             if (incomplete is not null) return Unknown(i, incomplete, saved);
-            var claim = r with { Alias = saved.Alias, Ambiguous = false };
-            if (!CanMove(claim, saved))
+            if (result is not (SetUpResult.Moved or SetUpResult.Upgraded))
             {
-                // Another key, or none pinned to compare with: a different host if another host
-                // competes for this alias, otherwise a changed key, which only `dtssh pair` accepts.
-                if (Contested(i)) return Fresh(i);
                 if (holder is not null) return StillListed(i, saved, holder);
                 return As(i, saved.Alias, Step.Conflict, saved,
                     Refused(claim, saved) ?? $"dtssh: NOT changed {saved.Alias}: tunnel {id} can't take it over.");
             }
             if (holder is not null)
-                return SameName(holder, h)
+                return holder is Discover.Host current && SameName(current, h)
                     ? As(i, saved.Alias, Step.Wait, saved,
                         $"dtssh: not yet {saved.Alias}: tunnel {id} has the host key pinned for it, and its tunnel " +
                         $"{holder.TunnelId} is still listed and not shown offline. If the host just moved to a new tunnel, " +
@@ -219,29 +218,28 @@ internal static class DiscoverCommand
                     "one is left, run `dtssh discover` again.");
         }
 
-        // A move releases the offline tunnels paired with the pairing it takes over, and they're
-        // planned again as unpaired. A released tunnel is alone under its alias (an alias with a
-        // live tunnel drops its offline ones), so this can't undo a move; repeat until it settles.
-        List<Planned> plan;
-        HashSet<object> moved;
-        while (true)
+        // Schedule transfers before the rows they free. Re-evaluate the latter against the
+        // remaining bindings, and require the transfers to succeed before applying those rows.
+        var plan = new List<Planned>();
+        var pending = Enumerable.Range(0, n).ToList();
+        while (pending.Count > 0)
         {
-            plan = Enumerable.Range(0, n).Select(Decide).ToList();
-            moved = Enumerable.Range(0, n)
-                .Where(i => plan[i].Step == Step.SetUp && plan[i].Target is { } t && !ReferenceEquals(Own(i), t))
-                .Select(i => (object)plan[i].Target!).ToHashSet(ReferenceEqualityComparer.Instance);
-            var more = false;
-            for (var i = 0; i < n; i++)
-                if (!released[i] && Own(i) is { } own && moved.Contains(own)) released[i] = more = true;
-            if (!more) break;
-        }
-        // Only an actual move releases a pairing: should one not happen after all, keep it.
-        for (var i = 0; i < n; i++)
-            if (released[i] && !moved.Contains(Bound(resolved[i].Host.TunnelId)!))
+            var batch = pending.Select(i => (i, p: Decide(i))).ToList();
+            var moves = batch.Where(x => x.p.Step == Step.SetUp && x.p.Target is { } target &&
+                !SameTunnel(target.TunnelId, x.p.R.Host.TunnelId)).ToList();
+            if (moves.Count == 0)
             {
-                released[i] = false;
-                plan[i] = Decide(i);
+                plan.AddRange(batch.Select(x => x.p));
+                break;
             }
+            foreach (var (i, p) in moves)
+            {
+                plan.Add(p);
+                pending.Remove(i);
+                remaining.Remove(p.Target!);
+                transfers.Add(p.Target!);
+            }
+        }
 
         // Setup's own refusals, decided here so --list shows them and they don't take a name.
         for (var i = 0; i < n; i++)
@@ -303,9 +301,15 @@ internal static class DiscoverCommand
         return skipped + problems == 0 ? 0 : 1;
     }
 
-    private static async Task<int> SetUpAsync(
+    internal static async Task<int> SetUpAsync(
         List<Planned> plan, string name, bool quiet, int problems, CancellationToken ct)
     {
+        var unknown = plan.Where(p => p.Step == Step.Unknown).Select(p => p.Reason).Distinct().ToList();
+        if (unknown.Count > 0)
+        {
+            foreach (var reason in unknown) Console.Error.WriteLine(reason);
+            return 1;
+        }
         var client = await KeyStore.EnsureClientIdentityAsync(ct).ConfigureAwait(false);
         var clientKey = SshPublicKey.Parse(client.ReadPublicKey());
 
@@ -313,6 +317,7 @@ internal static class DiscoverCommand
         var pinnedNow = false;
         var offlineReported = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var reported = new HashSet<string>(StringComparer.Ordinal);
+        var moved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var p in plan)
         {
             var r = p.R;
@@ -335,6 +340,12 @@ internal static class DiscoverCommand
                 if (reported.Add(p.Reason)) Console.Error.WriteLine(p.Reason);
                 continue;
             }
+            if (p.RequiresMoves.FirstOrDefault(a => !moved.Contains(a)) is { } retained)
+            {
+                problems++;
+                Console.Error.WriteLine($"dtssh: skipped tunnel {id}: {retained} did not move; retry discovery.");
+                continue;
+            }
             SetUp outcome;
             try { outcome = SetUpHost(r, p.Target); }
             catch (DtsshException e)
@@ -344,6 +355,7 @@ internal static class DiscoverCommand
                 continue;
             }
             var alias = outcome.Alias;
+            if (outcome.Result is SetUpResult.Moved or SetUpResult.Upgraded) moved.Add(alias);
             switch (outcome.Result)
             {
                 case SetUpResult.Paired:
@@ -463,7 +475,7 @@ internal static class DiscoverCommand
         {
             if (!IsDtsshAlias(entry.Alias))
                 return new SetUp(SetUpResult.NotDtsshAlias, entry.Alias);
-            if (!dryRun) entry.Install(replace: false);
+            entry.Install(replace: false, dryRun: dryRun);
             return new SetUp(SetUpResult.Paired, entry.Alias);
         }
 
@@ -480,7 +492,7 @@ internal static class DiscoverCommand
             existing.User == host.Meta.User && existing.IdentityFile.Length > 0 &&
             SshConfigFile.SamePath(existing.IdentityFile, KeyStore.ClientIdentityPath))
             return new SetUp(SetUpResult.Ready, existing.Alias);
-        if (!dryRun) entry.Install(replace: true, expectedPin: pinnedKey, expectedTunnel: existing.TunnelId);
+        entry.Install(replace: true, expectedPin: pinnedKey, expectedTunnel: existing.TunnelId, dryRun: dryRun);
         return new SetUp(legacy ? SetUpResult.Upgraded : SetUpResult.Moved, existing.Alias);
     }
 
@@ -547,7 +559,7 @@ request within about a minute; a host started with --approval manual needs
 
 Run it again at any time: it pairs new hosts, and when a host's tunnel
 changes but its key doesn't, it moves the alias to the new tunnel once the old
-one is gone or shown offline. An alias
+one is gone or shown offline. Skipped tunnels still count as listed. An alias
 set up by an older, seed-based dtssh moves to this client's own key the
 same way, if the key pinned for it is the one the host publishes. It never
 changes a pinned key. If a host's key changes, it says so and leaves the
