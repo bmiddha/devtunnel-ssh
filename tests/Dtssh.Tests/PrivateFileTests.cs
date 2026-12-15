@@ -379,22 +379,25 @@ public sealed class PrivateFileTests
     // Without the repair (other systems, or a directory anyone can write), dtssh refuses, and the
     // advice it gives must not leave the old copy to be trusted once the directory is fixed.
     [Theory]
-    [InlineData(0x1fd)] // 0775, as dtssh 0.3.0 left it under umask 002
-    [InlineData(0x1ff)] // 0777
-    public async Task UnrepairedManagedCopyIsNeverTrusted(int rootMode)
+    [InlineData(0x1fd, 0x1c0)] // 0775, as dtssh 0.3.0 left it under umask 002
+    [InlineData(0x1ff, 0x1ff)] // both writable by everyone
+    [InlineData(0x1c0, 0x1ff)] // only bin is unsafe
+    public async Task UnrepairedManagedCopyIsNeverTrusted(int rootMode, int binMode)
     {
         if (OperatingSystem.IsWindows()) return;
+        if (rootMode == 0x1fd && Paths.CanRepairManagedBin) return;
         using var scope = new TestScope();
         var root = Paths.CacheRoot();
-        Directory.CreateDirectory(Paths.BinDir());
+        var bin = Paths.BinDir();
+        Directory.CreateDirectory(bin);
+        var other = Path.Combine(bin, "unrelated");
+        File.WriteAllText(other, "keep");
         var managed = DevtunnelCli.ManagedPath();
-        var ran = scope.Home("old-copy-ran");
-        File.WriteAllText(managed, $"#!/bin/sh\ntouch '{ran}'\n");
+        File.WriteAllText(managed, "#!/bin/sh\n: > \"$0.ran\"\n");
         File.SetUnixFileMode(managed, (UnixFileMode)0x1ed);
-        File.SetUnixFileMode(Paths.BinDir(), (UnixFileMode)0x1c0);
+        File.SetUnixFileMode(bin, (UnixFileMode)binMode);
         File.SetUnixFileMode(root, (UnixFileMode)rootMode);
-        // The repair handles group write, and a user private group makes it harmless.
-        if (rootMode == 0x1fd && (Paths.CanRepairManagedBin || DevtunnelCli.TrustedBinary(managed) is not null)) return;
+        if (rootMode == 0x1fd && OperatingSystem.IsLinux() && Paths.UnixOwnerOnlyWrites(root)) return;
         var (path, binary) = (Environment.GetEnvironmentVariable("PATH"), Environment.GetEnvironmentVariable("DTSSH_DEVTUNNEL"));
         var calls = 0;
         try
@@ -402,14 +405,19 @@ public sealed class PrivateFileTests
             Environment.SetEnvironmentVariable("PATH", "");
             Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", null);
             var e = await Assert.ThrowsAsync<DtsshException>(() => DevtunnelCli.EnsureBinaryAsync(default, (_, s, ct) => { calls++; return CopyCli(scope, s, ct); }));
-            Assert.EndsWith($"other users can modify {root}; run `chmod go-w {root} && rm -f {managed}` " +
-                "or set DTSSH_DEVTUNNEL to a trusted executable", e.Message);
+            Assert.Contains($"other users can modify {(rootMode == 0x1c0 ? bin : root)}; run `", e.Message);
+            Assert.Contains("chmod go-w", e.Message);
+            Assert.Contains("rm -f \"$d/bin/devtunnel\"", e.Message);
+            Assert.EndsWith("or set DTSSH_DEVTUNNEL to a trusted executable", e.Message);
             Assert.Equal(0, calls);
+            Assert.Null(DevtunnelCli.TrustedBinary(managed));
             Assert.Null(DevtunnelCli.Resolve());
             Assert.True(File.Exists(managed));
 
             // Doing exactly what the message says leads to a fresh copy.
             RunAdvice(e.Message);
+            Assert.False(File.Exists(managed));
+            Assert.Equal("keep", File.ReadAllText(other));
             Assert.Equal(managed, await DevtunnelCli.EnsureBinaryAsync(default, (_, s, ct) => { calls++; return CopyCli(scope, s, ct); }));
         }
         finally
@@ -419,53 +427,94 @@ public sealed class PrivateFileTests
         }
         Assert.Equal(1, calls);
         Assert.Equal(File.ReadAllBytes(scope.CliPath), File.ReadAllBytes(managed));
-        Assert.False(File.Exists(ran));
+        Assert.False(File.Exists(managed + ".ran"));
     }
 
     // Runs the command a refusal tells the user to run, as they would.
-    private static void RunAdvice(string message)
+    private static void RunAdvice(string message, string? workingDirectory = null)
     {
         var info = new ProcessStartInfo("/bin/sh", ["-c", message.Split('`')[1]]);
+        if (workingDirectory is not null) info.WorkingDirectory = workingDirectory;
         info.Environment["PATH"] = "/usr/bin:/bin";
         using var sh = Process.Start(info)!;
         sh.WaitForExit();
         Assert.Equal(0, sh.ExitCode);
     }
 
-    [Fact]
-    public async Task ManagedCopyAdviceNeverFollowsALinkedBin()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ManagedCopyAdviceNeverFollowsALinkedBin(bool replaceAfterWarning)
     {
         if (OperatingSystem.IsWindows()) return;
         using var scope = new TestScope();
         var root = Paths.CacheRoot();
         var elsewhere = scope.Home("elsewhere");
         PrivateFiles.EnsureDirectory(elsewhere);
+        File.SetUnixFileMode(elsewhere, (UnixFileMode)0x1fd);
         var kept = Path.Combine(elsewhere, Path.GetFileName(DevtunnelCli.ManagedPath()));
         File.WriteAllText(kept, "not dtssh's");
         Directory.CreateDirectory(root);
-        Directory.CreateSymbolicLink(Paths.BinDir(), elsewhere);
+        var bin = Paths.BinDir();
+        if (replaceAfterWarning) Directory.CreateDirectory(bin);
+        else Directory.CreateSymbolicLink(bin, elsewhere);
         File.SetUnixFileMode(root, (UnixFileMode)0x1ff);
         var e = await Assert.ThrowsAsync<DtsshException>(() =>
             DevtunnelCli.DownloadAsync(download: (_, _, _) => throw new InvalidOperationException("downloaded")));
-        Assert.Contains($"run `chmod go-w {root} && rm -f {Paths.BinDir()}` or set", e.Message);
+        if (replaceAfterWarning)
+        {
+            Directory.Delete(bin);
+            Directory.CreateSymbolicLink(bin, elsewhere);
+        }
         RunAdvice(e.Message);
-        Assert.Null(Paths.LStat(Paths.BinDir()));
         Assert.Equal("not dtssh's", File.ReadAllText(kept));
+        Assert.Equal((UnixFileMode)0x1fd, File.GetUnixFileMode(elsewhere));
+        Assert.Null(Paths.LStat(bin));
     }
 
     [Fact]
-    public async Task AdviceQuotesPathsForTheShell()
+    public async Task AdviceRequiresTrustedParentsBehindLinks()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        using var scope = new TestScope();
+        var shared = scope.Home("shared");
+        var target = Path.Combine(shared, "parent");
+        Paths.EnsureDir(target);
+        Directory.CreateSymbolicLink(scope.Home("link"), target);
+        scope.UseRole(Path.Combine("link", "cache"));
+        Paths.EnsureDir(Paths.BinDir());
+        File.SetUnixFileMode(Paths.CacheRoot(), (UnixFileMode)0x1ff);
+        File.SetUnixFileMode(shared, (UnixFileMode)0x1ff);
+
+        var error = await Refusal();
+        Assert.DoesNotContain("chmod", error.Message);
+        Assert.DoesNotContain("rm -f", error.Message);
+        Assert.Contains("set DTSSH_HOME to a private directory or DTSSH_DEVTUNNEL to a trusted executable", error.Message);
+
+        File.SetUnixFileMode(shared, (UnixFileMode)0x1c0);
+        Assert.Contains("chmod go-w", (await Refusal()).Message);
+
+        static Task<DtsshException> Refusal() => Assert.ThrowsAsync<DtsshException>(() =>
+            DevtunnelCli.DownloadAsync(download: (_, _, _) => throw new InvalidOperationException("downloaded")));
+    }
+
+    [Fact]
+    public async Task AdviceQuotesRelativePathsAndWorksFromAnotherDirectory()
     {
         if (OperatingSystem.IsWindows()) return;
         using var scope = new TestScope();
         scope.UseRole("it's a $(dir)");
         var root = Paths.CacheRoot();
-        Directory.CreateDirectory(root);
+        Directory.CreateDirectory(Paths.BinDir());
+        var managed = DevtunnelCli.ManagedPath();
+        File.WriteAllText(managed, "stale");
+        Environment.SetEnvironmentVariable("DTSSH_HOME", Path.GetRelativePath(Environment.CurrentDirectory, root));
         File.SetUnixFileMode(root, (UnixFileMode)0x1ff);
         var e = await Assert.ThrowsAsync<DtsshException>(() =>
             DevtunnelCli.DownloadAsync(download: (_, _, _) => throw new InvalidOperationException("downloaded")));
-        RunAdvice(e.Message);
+        RunAdvice(e.Message, scope.Root);
         Assert.Equal((UnixFileMode)0x1ed, File.GetUnixFileMode(root));
+        Assert.False(File.Exists(managed));
     }
 
     [Fact]
