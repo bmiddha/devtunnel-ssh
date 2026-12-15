@@ -80,7 +80,7 @@ internal static class Proc
         try
         {
             if (!process.HasExited)
-                process.Kill(entireProcessTree: true);
+                ChildLifetime.KillTree(process);
         }
         catch (InvalidOperationException)
         {

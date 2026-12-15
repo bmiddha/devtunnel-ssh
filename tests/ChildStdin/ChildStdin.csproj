@@ -8,6 +8,8 @@
 
   <ItemGroup>
     <Compile Include="..\..\src\Infra\Proc.cs" Link="Proc.cs" />
+    <Compile Include="..\..\src\Infra\ChildLifetime.cs" Link="ChildLifetime.cs" />
+    <Compile Include="..\..\src\Infra\Cli.cs" Link="Cli.cs" />
     <Compile Include="..\..\src\Infra\Log.cs" Link="Log.cs" />
   </ItemGroup>
 </Project>

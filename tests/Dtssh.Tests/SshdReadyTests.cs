@@ -119,6 +119,42 @@ public sealed class SshdReadyTests
         }
     }
 
+    [Theory]
+    [InlineData("respawn", 1)]
+    [InlineData("orphan", 4)]
+    public async Task CancellingARunDoesNotLeaveWorkers(string mode, int workers)
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS()) return;
+        using var scope = new TestScope();
+        var marker = Path.Combine(scope.Root, "group");
+        using var cancel = new CancellationTokenSource();
+        var run = Proc.RunAsync(TestScope.FakeCli(), ["--tree-test", marker, mode], cancel.Token);
+        var group = 0;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            while (!File.Exists(marker) || !int.TryParse(File.ReadAllText(marker), out group) ||
+                !File.Exists(marker + ".ready") || File.ReadAllLines(marker + ".ready").Length != workers)
+            {
+                if (run.IsCompleted) Assert.Fail((await run).Stderr);
+                await Task.Delay(50, timeout.Token);
+            }
+            Assert.True(group > 1);
+            await cancel.CancelAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            // Workers inherit the pipes, so a survivor also blocks completion.
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run.WaitAsync(TimeSpan.FromSeconds(15)));
+            Assert.False(File.Exists(marker + ".escaped"), "a parent ran during shutdown");
+        }
+        finally
+        {
+            if (!run.IsCompleted)
+            {
+                if (group > 1) kill(-group, 9);
+                else await cancel.CancelAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            }
+        }
+    }
+
     [Fact]
     public async Task AnUnrelatedListenerCannotMakeAnotherProcessReady()
     {

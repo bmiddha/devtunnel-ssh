@@ -149,16 +149,60 @@ internal static class ChildLifetime
         }
     }
 
-    // Stops every descendant (and every tracked one) until none is left running, then kills them.
-    private static void KillAll(ProcessTable table, int self, Dictionary<int, string> tracked, bool reaper, int listener)
+    internal static void KillTree(Process process)
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        {
+            process.Kill(entireProcessTree: true);
+            return;
+        }
+        var pid = process.Id;
+        var table = new ProcessTable(false);
+        if (pid <= 1 || pid == Environment.ProcessId) throw new InvalidOperationException("invalid tree root");
+        try
+        {
+            if (!table.Read([pid]).TryGetValue(pid, out var root) || root.Zombie || process.HasExited) return;
+            KillAll(table, pid, [], false, -1, root.Start);
+        }
+        finally
+        {
+            if (!process.HasExited) process.Kill();
+        }
+    }
+
+    private static void KillAll(ProcessTable table, int self, Dictionary<int, string> tracked, bool reaper,
+        int listener, string? rootStart = null)
     {
         var frozen = new Dictionary<int, string>();
         try
         {
+            // Freeze the parent before its workers, but don't close its pipes until they're frozen too.
+            if (rootStart is not null)
+            {
+                if (Posix.kill(self, Posix.SigStop) != 0)
+                {
+                    var error = Marshal.GetLastPInvokeError();
+                    if (error == Posix.Esrch) return;
+                    throw new Win32Exception(error, "could not stop the process tree");
+                }
+                frozen[self] = rootStart;
+                var wait = Stopwatch.StartNew();
+                while (true)
+                {
+                    if (!table.Read([self]).TryGetValue(self, out var root) || root.Start != rootStart || root.Zombie)
+                        return;
+                    if (root.Stopped) break;
+                    if (wait.Elapsed >= StopTimeout) throw new Win32Exception("process did not stop");
+                    Thread.Sleep(1);
+                }
+            }
             for (var round = 0; round < 64; round++)
             {
                 var fresh = 0;
-                foreach (var (pid, entry) in Targets(table.Read(), self, tracked))
+                var snapshot = table.Read();
+                if (rootStart is not null && (!snapshot.TryGetValue(self, out var current) || current.Start != rootStart))
+                    break;
+                foreach (var (pid, entry) in Targets(snapshot, self, tracked))
                 {
                     if (entry.Zombie || frozen.ContainsKey(pid)) continue;
                     if (Posix.kill(pid, Posix.SigStop) != 0) continue;
@@ -170,13 +214,16 @@ internal static class ChildLifetime
         }
         finally
         {
-            // Even if a later snapshot fails, finish the stopped processes on macOS.
-            var now = table.Read(frozen.Keys);
-            foreach (var (pid, start) in frozen)
+            Dictionary<int, ProcessTable.Entry>? now = null;
+            try { now = table.Read(frozen.Keys); }
+            finally
             {
-                if (!now.TryGetValue(pid, out var entry)) continue;
-                // A pid reused between listing and stopping isn't ours: let it go.
-                Posix.kill(pid, entry.Start == start ? Posix.SigKill : Posix.SigCont);
+                foreach (var (pid, start) in frozen)
+                {
+                    // Release rather than kill an unverified or reused pid.
+                    var ours = now != null && now.TryGetValue(pid, out var entry) && entry.Start == start;
+                    Posix.kill(pid, ours ? Posix.SigKill : Posix.SigCont);
+                }
             }
         }
         var clock = Stopwatch.StartNew();
@@ -244,7 +291,7 @@ internal static class ChildLifetime
 
     private sealed class ProcessTable(bool ps)
     {
-        internal readonly record struct Entry(int Ppid, string Start, bool Zombie);
+        internal readonly record struct Entry(int Ppid, string Start, bool Zombie, bool Stopped = false);
 
         // macOS can look up known pids directly, without another system-wide snapshot.
         public Dictionary<int, Entry> Read(IEnumerable<int>? knownPids = null) => OperatingSystem.IsMacOS()
@@ -262,7 +309,7 @@ internal static class ChildLifetime
                 // Fields after the command name: state, ppid, ... starttime is the 20th.
                 var fields = stat[(stat.LastIndexOf(')') + 1)..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
                 if (fields.Length < 20 || !int.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out var ppid)) continue;
-                result[pid] = new Entry(ppid, fields[19], fields[0] is "Z" or "X");
+                result[pid] = new Entry(ppid, fields[19], fields[0] is "Z" or "X", fields[0] is "T" or "t");
             }
             return result;
         }
@@ -274,7 +321,7 @@ internal static class ChildLifetime
         private static class Darwin
         {
             private const int CtlKern = 1, KernProc = 14, KernProcAll = 0, KernProcPid = 1;
-            private const int Zombie = 5, Eintr = 4, Enomem = 12;
+            private const int Stopped = 4, Zombie = 5, Eintr = 4, Enomem = 12;
 
             // sys/sysctl.h: struct kinfo_proc (Darwin arm64 and x86_64): kp_proc.p_starttime,
             // p_stat and p_pid, then kp_eproc (at 296).e_ppid.
@@ -306,7 +353,7 @@ internal static class ChildLifetime
                 if (pid <= 1) return;
                 result[pid] = new(BinaryPrimitives.ReadInt32LittleEndian(info[Ppid..]),
                     $"{BinaryPrimitives.ReadInt64LittleEndian(info[StartSeconds..])}:{BinaryPrimitives.ReadInt32LittleEndian(info[StartMicroseconds..])}",
-                    info[Stat] == Zombie);
+                    info[Stat] == Zombie, info[Stat] == Stopped);
             }
 
             // length 0 asks sysctl for the size first.
@@ -437,13 +484,7 @@ internal static class ChildLifetime
             {
                 if (!supervisor.WaitForExit(StopTimeout))
                 {
-                    if (OperatingSystem.IsMacOS())
-                    {
-                        // Process.Kill(true) itself stops the supervisor before using Process APIs.
-                        try { KillAll(new ProcessTable(false), supervisor.Id, [], false, -1); }
-                        finally { supervisor.Kill(); }
-                    }
-                    else supervisor.Kill(entireProcessTree: true);
+                    KillTree(supervisor);
                     supervisor.WaitForExit(1000);
                 }
             }
@@ -459,6 +500,7 @@ internal static class ChildLifetime
     private static class Posix
     {
         internal const int PrSetChildSubreaper = 36;
+        internal const int Esrch = 3;
         internal const int WNoHang = 1;
         internal const int SigKill = 9;
         internal static int SigStop => OperatingSystem.IsLinux() ? 19 : 17;
