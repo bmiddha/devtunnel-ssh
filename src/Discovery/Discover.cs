@@ -146,6 +146,8 @@ internal static class Discover
     {
         string? shownId = DevtunnelCli.FullId(t);
         try { SshInput.TunnelId(shownId); } catch (DtsshException) { shownId = null; }
+        if (shownId is not null && string.IsNullOrWhiteSpace(t.Description))
+            return $"dtssh: tunnel {shownId} has no description. Retry shortly. If it's a leftover, run `devtunnel delete {shownId}`.";
         var (legacy, _, alias) = Inspect(t.Description);
         var which = (alias, shownId) switch
         {

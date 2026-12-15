@@ -72,6 +72,8 @@ would get the same alias, discovery sets up none of them and says how to pair
 one with `--alias`. `dtssh discover --list` shows the alias each host has or would
 get, and why discovery would leave one alone. On an incomplete reply, it shows
 the available records, but automatic pairing waits for a complete list.
+If a tunnel has no description, its host may still be starting. Retry shortly;
+only run `devtunnel delete <tunnel-id>` if you've confirmed it's a leftover.
 If a host's key changes, it says so and leaves
 the alias alone until you check the new fingerprint on the host
 (`dtssh host-key`) and run
