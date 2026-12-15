@@ -117,11 +117,35 @@ try {
     Write-Host 'Checksum OK.'
 
     $target = Join-Path $dest $binName
-    Copy-Item -Force $bin $target
     if ($onWindows) {
+        # A running host can be renamed but not overwritten. Publish only a complete copy.
+        $id = [guid]::NewGuid().ToString('N')
+        $staged = Join-Path $dest "$binName.$id.new"
+        $old = $null
+        try {
+            Copy-Item -LiteralPath $bin -Destination $staged
+            if (Test-Path -LiteralPath $target -PathType Leaf) {
+                $old = Rename-Item -LiteralPath $target -NewName "$binName.$id.old" -PassThru
+            }
+            Rename-Item -LiteralPath $staged -NewName $binName
+        } catch {
+            if ($old) { Rename-Item -LiteralPath $old.FullName -NewName $binName }
+            throw
+        } finally {
+            Remove-Item -LiteralPath $staged -ErrorAction SilentlyContinue
+        }
+        # Retry on the next install if an old host is still running.
+        Get-ChildItem -LiteralPath $dest -File -Filter 'dtssh.exe.*.old' |
+            Where-Object { $_.Name -match '^dtssh\.exe\.[0-9a-f]{32}\.old$' } |
+            Remove-Item -ErrorAction SilentlyContinue
+        if ($old -and (Test-Path -LiteralPath $old.FullName)) {
+            Write-Host 'note: running dtssh processes keep the previous version until they restart.'
+        }
+
         # Clear the mark-of-the-web so the downloaded exe runs without prompts.
-        try { Unblock-File -Path $target } catch { }
+        try { Unblock-File -LiteralPath $target } catch { }
     } else {
+        Copy-Item -Force $bin $target
         # Copy-Item doesn't preserve the exec bit on Unix; set it explicitly.
         try { & chmod 755 $target } catch { }
     }
