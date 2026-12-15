@@ -34,6 +34,7 @@ internal static class Program
             switch (cmd)
             {
                 case "host": return await HostCommand.RunAsync(rest);
+                case Service.ServiceTask.Verb: return await Service.ServiceTask.RunAsync(rest, HostCommand.RunAsync);
                 case "service": return await ServiceCommand.RunAsync(rest);
                 case "proxy": return await ProxyCommand.RunAsync(rest);
                 case "discover" or "sync": return await DiscoverCommand.RunAsync(rest);

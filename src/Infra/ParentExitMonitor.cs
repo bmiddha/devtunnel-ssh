@@ -36,10 +36,17 @@ internal sealed class ParentExitMonitor : IDisposable
 
         try
         {
-            return new ParentExitMonitor(
-                Process.GetProcessById(info.InheritedFromUniqueProcessId.ToInt32()));
+            var parent = Process.GetProcessById(info.InheritedFromUniqueProcessId.ToInt32());
+            // A parent that started after us reused the exited parent's ID.
+            using var self = Process.GetCurrentProcess();
+            if (parent.StartTime > self.StartTime)
+            {
+                parent.Dispose();
+                throw new ArgumentException("parent exited");
+            }
+            return new ParentExitMonitor(parent);
         }
-        catch (ArgumentException)
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
         {
             var monitor = new ParentExitMonitor(null);
             monitor.exited.Cancel();

@@ -34,7 +34,7 @@ internal static class ServiceCommand
                 return 0;
             case "start": m.Start(); return 0;
             case "stop": m.Stop(); return 0;
-            case "restart": try { m.Stop(); } catch { } m.Start(); return 0;
+            case "restart": m.Restart(); return 0;
             case "status": m.Status(); return 0;
             case "logs": m.Logs(); return 0;
             case "help" or "-h" or "--help": PrintUsage(); return 0;
