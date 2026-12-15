@@ -53,7 +53,7 @@ internal static class ChildLifetime
     }
 
     // `dtssh __supervise [--poll] [--ps] -- <file> <args...>`: runs sshd and outlives it only
-    // to clean up. --poll samples descendants instead of reaping; --ps reads `ps`, not /proc.
+    // to clean up. --poll samples descendants instead of reaping; --ps replaces /proc on Linux.
     public static int Supervise(string[] args)
     {
         var poll = !OperatingSystem.IsLinux();
@@ -152,30 +152,37 @@ internal static class ChildLifetime
     private static void KillAll(ProcessTable table, int self, Dictionary<int, string> tracked, bool reaper, int listener)
     {
         var frozen = new Dictionary<int, string>();
-        for (var round = 0; round < 64; round++)
+        try
         {
-            var fresh = 0;
-            foreach (var (pid, entry) in Targets(table.Read(), self, tracked))
+            for (var round = 0; round < 64; round++)
             {
-                if (entry.Zombie || frozen.ContainsKey(pid)) continue;
-                Posix.kill(pid, Posix.SigStop);
-                frozen[pid] = entry.Start;
-                fresh++;
+                var fresh = 0;
+                foreach (var (pid, entry) in Targets(table.Read(), self, tracked))
+                {
+                    if (entry.Zombie || frozen.ContainsKey(pid)) continue;
+                    if (Posix.kill(pid, Posix.SigStop) != 0) continue;
+                    frozen[pid] = entry.Start;
+                    fresh++;
+                }
+                if (fresh == 0) break;
             }
-            if (fresh == 0) break;
         }
-        var now = table.Read();
-        foreach (var (pid, start) in frozen)
+        finally
         {
-            if (!now.TryGetValue(pid, out var entry)) continue;
-            // A pid reused between listing and stopping isn't ours: let it go.
-            Posix.kill(pid, entry.Start == start ? Posix.SigKill : Posix.SigCont);
+            // Even if a later snapshot fails, finish the stopped processes on macOS.
+            var now = table.Read(frozen.Keys);
+            foreach (var (pid, start) in frozen)
+            {
+                if (!now.TryGetValue(pid, out var entry)) continue;
+                // A pid reused between listing and stopping isn't ours: let it go.
+                Posix.kill(pid, entry.Start == start ? Posix.SigKill : Posix.SigCont);
+            }
         }
         var clock = Stopwatch.StartNew();
         while (clock.Elapsed < StopTimeout)
         {
             if (reaper) Reap(table, self, listener);
-            now = table.Read();
+            var now = table.Read(frozen.Keys);
             if (!frozen.Any(f => now.TryGetValue(f.Key, out var e) && e.Start == f.Value && !e.Zombie)) return;
             Thread.Sleep(50);
         }
@@ -238,7 +245,9 @@ internal static class ChildLifetime
     {
         internal readonly record struct Entry(int Ppid, string Start, bool Zombie);
 
-        public Dictionary<int, Entry> Read() => ps ? ReadPs() : ReadProc();
+        // libproc can look up known pids directly, without another system-wide snapshot.
+        public Dictionary<int, Entry> Read(IEnumerable<int>? knownPids = null) => OperatingSystem.IsMacOS()
+            ? Darwin.Read(knownPids ?? Darwin.Pids()) : ps ? ReadPs() : ReadProc();
 
         private static Dictionary<int, Entry> ReadProc()
         {
@@ -255,6 +264,61 @@ internal static class ChildLifetime
                 result[pid] = new Entry(ppid, fields[19], fields[0] is "Z" or "X");
             }
             return result;
+        }
+
+        // On macOS the runtime's SIGCHLD handler can hold the process-start lock until a
+        // stopped child exits. Never spawn ps (even for --ps) between SIGSTOP and SIGKILL.
+        private static class Darwin
+        {
+            private const string LibProc = "/usr/lib/libproc.dylib";
+            private const int ProcPidTBsdInfo = 3, BsdInfoSize = 136, Zombie = 5, Eintr = 4;
+
+            // sys/proc_info.h: struct proc_bsdinfo (Darwin arm64 and x86_64).
+            [StructLayout(LayoutKind.Explicit, Size = BsdInfoSize)]
+            private struct BsdInfo
+            {
+                [FieldOffset(4)] public int Status;
+                [FieldOffset(12)] public int Pid;
+                [FieldOffset(16)] public int Ppid;
+                [FieldOffset(120)] public ulong StartSeconds;
+                [FieldOffset(128)] public ulong StartMicroseconds;
+            }
+
+            [DllImport(LibProc, SetLastError = true)]
+            private static extern int proc_listallpids([Out] int[] pids, int bytes);
+
+            [DllImport(LibProc, SetLastError = true)]
+            private static extern int proc_pidinfo(int pid, int flavor, ulong arg, out BsdInfo info, int bytes);
+
+            internal static ArraySegment<int> Pids()
+            {
+                // The buffer size is in bytes, but proc_listallpids returns a count of pids.
+                var pids = new int[1024];
+                while (true)
+                {
+                    var count = proc_listallpids(pids, pids.Length * sizeof(int));
+                    if (count > 0 && count < pids.Length) return new(pids, 0, count);
+                    if (count >= pids.Length) pids = new int[checked(pids.Length * 2)];
+                    else if (Marshal.GetLastPInvokeError() != Eintr)
+                        throw new Win32Exception(Marshal.GetLastPInvokeError(), "could not list processes");
+                }
+            }
+
+            internal static Dictionary<int, Entry> Read(IEnumerable<int> pids)
+            {
+                var result = new Dictionary<int, Entry>();
+                foreach (var pid in pids)
+                {
+                    if (pid <= 1) continue;
+                    BsdInfo info;
+                    int size;
+                    do { size = proc_pidinfo(pid, ProcPidTBsdInfo, 0, out info, BsdInfoSize); }
+                    while (size <= 0 && Marshal.GetLastPInvokeError() == Eintr);
+                    if (size != BsdInfoSize || info.Pid != pid) continue; // exited or inaccessible
+                    result[pid] = new(info.Ppid, $"{info.StartSeconds}:{info.StartMicroseconds}", info.Status == Zombie);
+                }
+                return result;
+            }
         }
 
         private static Dictionary<int, Entry> ReadPs()
@@ -360,12 +424,22 @@ internal static class ChildLifetime
             {
                 if (!supervisor.WaitForExit(StopTimeout))
                 {
-                    supervisor.Kill(entireProcessTree: true);
+                    if (OperatingSystem.IsMacOS())
+                    {
+                        // Process.Kill(true) itself stops the supervisor before using Process APIs.
+                        try { KillAll(new ProcessTable(false), supervisor.Id, [], false, -1); }
+                        finally { supervisor.Kill(); }
+                    }
+                    else supervisor.Kill(entireProcessTree: true);
                     supervisor.WaitForExit(1000);
                 }
             }
-            catch { /* gone */ }
-            supervisor.Dispose();
+            catch (InvalidOperationException) when (supervisor.HasExited) { }
+            catch (Exception e) when (e is Win32Exception or AggregateException)
+            {
+                Log.Debugf("could not stop sshd's supervisor: {0}", e.Message);
+            }
+            finally { supervisor.Dispose(); }
         }
     }
 
