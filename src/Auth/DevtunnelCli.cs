@@ -10,9 +10,8 @@ using Dtssh.Ssh;
 
 namespace Dtssh.Auth;
 
-// Thin bridge over the Microsoft `devtunnel` CLI. dtssh keeps using the CLI for
-// interactive login and short-lived tunnel management/token issuance, while the
-// long-lived host/client connections run in-process on the DevTunnels SDK.
+// The CLI holds the user's sign-in, so tunnel management and token issuance go through it;
+// host and client connections run in-process on the Dev Tunnels SDK.
 internal static class DevtunnelCli
 {
     public static string Binary() => Resolve() ?? throw new DtsshException(
@@ -88,10 +87,6 @@ internal static class DevtunnelCli
         return os + "/" + arch;
     }
 
-    // Resolves the devtunnel CLI, auto-downloading the official build into dtssh's
-    // managed bin dir if it is not already available. Progress is written to
-    // stderr. Used by login/host/discover/service so first-time setup needs no
-    // manual CLI install.
     public static Task<string> EnsureBinaryAsync(CancellationToken ct = default) => EnsureBinaryAsync(ct, null);
 
     internal static async Task<string> EnsureBinaryAsync(CancellationToken ct,
@@ -104,8 +99,7 @@ internal static class DevtunnelCli
         return await DownloadAsync(ct, download, replace: false, expectedSha256).ConfigureAwait(false);
     }
 
-    // Fetches the official devtunnel CLI for the current platform into dtssh's managed bin
-    // dir and returns its path. Without replace, a trusted copy installed meanwhile is kept.
+    // Without replace, keeps a trusted copy that another process installed meanwhile.
     internal static async Task<string> DownloadAsync(CancellationToken ct = default,
         Func<string, Stream, CancellationToken, Task>? download = null, bool replace = true, string? expectedSha256 = null)
     {
@@ -159,9 +153,7 @@ internal static class DevtunnelCli
             File.Move(staged, dest, overwrite: true);
             if (TrustedBinary(dest) is null) throw UnsafeBinDir();
 
-            // Freshly downloaded devtunnel prints a one-time first-run notice to
-            // stdout, which would corrupt the first `-j` parse. Warm it up once
-            // (discarding output) so real commands see clean JSON.
+            // A new CLI prints a first-run banner on stdout; run it once so the first -j reply is clean.
             try { await Proc.RunAsync(dest, new[] { "--version" }, ct).ConfigureAwait(false); } catch { }
         }
         catch (Exception e) when (e is HttpRequestException or IOException or InvalidDataException ||
@@ -290,8 +282,6 @@ internal static class DevtunnelCli
         if (!OperatingSystem.IsWindows()) yield return "/usr/local/bin/devtunnel";
     }
 
-    // Runs `devtunnel user login` interactively, passing extra flags through.
-    // Auto-downloads the CLI first if it's not already installed.
     public static async Task<int> LoginAsync(IReadOnlyList<string> extraArgs, CancellationToken ct = default)
     {
         var bin = await EnsureBinaryAsync(ct).ConfigureAwait(false);
@@ -300,7 +290,6 @@ internal static class DevtunnelCli
         return await Proc.RunInteractiveAsync(bin, args, ct).ConfigureAwait(false);
     }
 
-    // Issues a tunnel access token with the given scope ("host" or "connect").
     public static async Task<string> IssueTokenAsync(string tunnelId, string scope, CancellationToken ct = default)
     {
         SshInput.TunnelId(tunnelId);
@@ -329,7 +318,7 @@ internal static class DevtunnelCli
             ? token
             : null;
 
-    // `devtunnel show <id> -j` -> tunnel, or null if it doesn't exist / not owned.
+    // Null if the call fails or its reply doesn't parse; ShowRequiredAsync reports why.
     public static async Task<CliTunnel?> ShowAsync(string tunnelId, CancellationToken ct = default)
     {
         SshInput.TunnelId(tunnelId);
@@ -356,6 +345,7 @@ internal static class DevtunnelCli
         SshInput.TunnelId(FullId(tunnel));
         return tunnel;
     }
+
     public static async Task DeleteAsync(string tunnelId, CancellationToken ct = default)
     {
         SshInput.TunnelId(tunnelId);
@@ -363,7 +353,6 @@ internal static class DevtunnelCli
         if (!r.Ok) throw new DtsshException($"devtunnel delete {tunnelId}{Detail(r)}");
     }
 
-    // Lists tunnels carrying the given label, decoding the terse `-j` output.
     public static async Task<IReadOnlyList<CliTunnel>> ListByLabelAsync(string label, CancellationToken ct = default)
     {
         var listing = await ListWithStatusAsync(label, ct).ConfigureAwait(false);
@@ -462,9 +451,6 @@ internal static class DevtunnelCli
         return listing.ConfirmsMissing(tunnelId);
     }
 
-    // Creates a new tunnel with the given port, labels and description, returning
-    // its full id (name.cluster). Tunnel creation needs a user token, so it goes
-    // through the CLI; hosting then runs in-process on the SDK.
     public static async Task<string> CreateAsync(
         int port, string? expiration, IReadOnlyList<string> labels,
         string? description, CancellationToken ct = default)
@@ -488,7 +474,6 @@ internal static class DevtunnelCli
         }
     }
 
-    // A request record has no ports, listener or private authentication material.
     public static async Task<string> CreateRecordAsync(
         IReadOnlyList<string> labels, string? description, string? expiration = null,
         CancellationToken ct = default)
@@ -516,7 +501,6 @@ internal static class DevtunnelCli
         if (!result.Ok) throw new DtsshException($"devtunnel update failed{Detail(result)}");
     }
 
-    // Adds a TCP port to an existing tunnel.
     public static async Task PortCreateAsync(string tunnelId, int port, CancellationToken ct = default)
     {
         SshInput.TunnelId(tunnelId);
@@ -527,7 +511,7 @@ internal static class DevtunnelCli
         if (!r.Ok) throw new DtsshException($"devtunnel port create {tunnelId} :{port}{Detail(r)}");
     }
 
-    // The full tunnel id, joining name + cluster when the CLI reports them apart.
+    // The CLI may report the cluster apart from the name.
     public static string FullId(CliTunnel t)
     {
         var id = t.TunnelId ?? "";
@@ -548,13 +532,11 @@ internal static class DevtunnelCli
         catch (JsonException) { return null; }
     }
 
-    // The devtunnel CLI prints its first-run banner ("Welcome to dev tunnels!", its version
-    // and license links) on stdout before a -j reply whenever its settings file is missing or
-    // from another CLI version; deleting the tunnel the CLI last used deletes that file. So
-    // when a reply doesn't parse as a whole, read a single JSON value starting at each line
-    // that opens an object or array, until one parses, and warn about the lines skipped
-    // before and after it. The warning never quotes the JSON, which in a token reply is an
-    // access token.
+    // devtunnel prints a first-run banner on stdout before a -j reply when its settings file is
+    // missing or from another version (deleting the tunnel it last used deletes that file). If
+    // the reply doesn't parse whole, parse one JSON value from each line that opens an object or
+    // array until one succeeds, and warn about the skipped lines without quoting the JSON, which
+    // can hold an access token.
     private static T? ParseSkippingText<T>(string stdout, Func<string, T?> parse, bool redact = false) where T : class
     {
         var lines = stdout.Split('\n');
@@ -594,12 +576,10 @@ internal static class DevtunnelCli
                 (redact && skipped[0] != "Welcome to dev tunnels!" ? "" : $", starting \"{skipped[0]}\""));
     }
 
-    // What the CLI said about a failed call, such as the service's rate limit, as ": <text>", or
-    // "" when it said nothing. The text comes from the CLI and the service rather than from dtssh,
-    // so it's kept to one line without control or format characters, and cut to 500 characters.
-    // That limit is arbitrary: the CLI's errors run to about 50 characters, such as
-    // "Tunnel not found: <id>", and 500 leaves room for longer ones while keeping a crash's
-    // stack trace from flooding a host's log.
+    // The CLI's stderr from a failed call as ": <text>", or "". It comes from the CLI and the
+    // service, so it's flattened to one line without control or format characters and capped at
+    // 500 characters: room for the CLI's usual short errors, but not for a stack trace that would
+    // flood a host's log.
     internal static string Detail(ProcResult r)
     {
         const int max = 500;
@@ -618,7 +598,7 @@ internal static class DevtunnelCli
     }
 }
 
-// Domain error whose message is shown to the user (without a stack trace).
+// A user-facing error: its message is shown without a stack trace.
 internal sealed class DtsshException : Exception
 {
     public DtsshException(string message) : base(message) { }
