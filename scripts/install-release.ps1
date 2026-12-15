@@ -155,10 +155,6 @@ Write-Host ''
 Write-Host 'Next:'
 Write-Host '  1. Sign in (once):  dtssh login'
 Write-Host '  2. Client:          dtssh discover; ssh <alias>'
-if ($onWindows) {
-    Write-Host '     Hosting:         enable the OpenSSH Server feature, then: dtssh host --system-sshd'
-} else {
-    Write-Host '     Hosting:         dtssh host'
-}
+Write-Host '     Hosting:         dtssh host'
 Write-Host ''
 Write-Host "Run 'dtssh login' before 'dtssh host'/'dtssh discover' - both need a signed-in devtunnel session."
