@@ -1,4 +1,3 @@
-using System.Net;
 using System.Net.Sockets;
 using Microsoft.DevTunnels.Connections;
 using Dtssh.Auth;
@@ -7,13 +6,10 @@ using Dtssh.Infra;
 
 namespace Dtssh.Commands;
 
-// `dtssh proxy <tunnel-id> [--port N] [--direct host:port]`
-// OpenSSH ProxyCommand: bridges ssh's stdin/stdout to the remote sshd over the
-// dev tunnel, in-process via the DevTunnels SDK (no `devtunnel connect` subprocess).
-// The connect token is minted on the fly from the client's own devtunnel login.
+// OpenSSH ProxyCommand: bridges ssh's stdio to the host's sshd through the tunnel.
 internal static class ProxyCommand
 {
-    internal const string StaleTunnelHint =
+    private const string StaleTunnelHint =
         "If the host now uses a new tunnel, run `dtssh discover`: it moves this alias there when the " +
         "host key is unchanged. If the key changed too, check it on the host (`dtssh host-key`), then run " +
         "`dtssh pair <new-tunnel-id> --host-key <fingerprint shown on the host> --alias <alias> --replace`. " +
@@ -40,20 +36,17 @@ internal static class ProxyCommand
 
         using var stdin = Console.OpenStandardInput();
         using var stdout = Console.OpenStandardOutput();
-        return await TunnelBridgeAsync(tunnelId, port, "", stdin, stdout).ConfigureAwait(false);
+        return await TunnelBridgeAsync(tunnelId, port, stdin, stdout).ConfigureAwait(false);
     }
 
     private static async Task<int> TunnelBridgeAsync(
-        string tunnelId, int port, string token, Stream stdin, Stream stdout)
+        string tunnelId, int port, Stream stdin, Stream stdout)
     {
         using var parent = ParentExitMonitor.Start();
         Discovery.HostKey.RequirePairing(tunnelId, port);
         // A first download can take longer than setup may; only ssh exiting cancels it.
-        if (string.IsNullOrEmpty(token))
-        {
-            try { await DevtunnelCli.EnsureBinaryAsync(parent.Token).ConfigureAwait(false); }
-            catch (OperationCanceledException) when (parent.Token.IsCancellationRequested) { return 0; }
-        }
+        try { await DevtunnelCli.EnsureBinaryAsync(parent.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (parent.Token.IsCancellationRequested) { return 0; }
         using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         using var setupCts = CancellationTokenSource.CreateLinkedTokenSource(
             parent.Token,
@@ -67,8 +60,7 @@ internal static class ProxyCommand
             Microsoft.DevTunnels.Contracts.Tunnel tunnel;
             try
             {
-                if (string.IsNullOrEmpty(token))
-                    token = await DevtunnelCli.IssueTokenAsync(tunnelId, "connect", ct).ConfigureAwait(false);
+                var token = await DevtunnelCli.IssueTokenAsync(tunnelId, "connect", ct).ConfigureAwait(false);
                 tunnel = await Relay.FetchTunnelAsync(mgmt, tunnelId, token, "connect", ct).ConfigureAwait(false);
             }
             catch (DtsshException e)
@@ -78,11 +70,9 @@ internal static class ProxyCommand
 
             await using var client = new TunnelRelayTunnelClient(mgmt, trace)
             {
-                // We stream the port directly into ssh's stdio; no local TCP listener.
+                // The port is streamed straight into ssh's stdio.
                 AcceptLocalConnectionsForForwardedPorts = false,
             };
-            // Re-mint the connect token from the CLI when it nears expiry so long
-            // interactive sessions survive token rotation without dropping.
             client.RefreshingTunnelAccessToken += (_, e) => Relay.OnRefreshToken(e, tunnelId);
 
             var options = new TunnelConnectionOptions { EnableReconnect = true, EnableRetry = true };
@@ -123,10 +113,8 @@ internal static class ProxyCommand
         return 0;
     }
 
-    // Copies stdin->remote and remote->stdout concurrently. Once either side
-    // closes, stop the other pump and close the forwarded stream before the
-    // relay client is disposed. Without this bounded teardown, completed
-    // ProxyCommand processes can leave their host-side forwarded sockets alive.
+    // Once either direction ends, cancel the other and close the forwarded stream before the
+    // relay client is disposed; otherwise the host can keep its forwarded socket open.
     private static async Task PumpAsync(
         Stream stdin,
         Stream stdout,
@@ -146,29 +134,18 @@ internal static class ProxyCommand
         {
             await cts.CancelAsync().ConfigureAwait(false);
             await remote.DisposeAsync().ConfigureAwait(false);
+            // Expected here: the cancelled pump, disposal ending a blocked read or write, and console
+            // handles that ignore cancellation (disposing the relay client ends those).
             try
             {
                 await Task.WhenAll(up, down)
                     .WaitAsync(TimeSpan.FromSeconds(2))
                     .ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (cts.IsCancellationRequested)
-            {
-                // Expected for the pump that did not finish first.
-            }
-            catch (IOException)
-            {
-                // Expected when stream disposal releases a blocked pipe read/write.
-            }
-            catch (ObjectDisposedException)
-            {
-                // Expected when stream disposal wins the cancellation race.
-            }
-            catch (TimeoutException)
-            {
-                // Some console handles do not observe cancellation; relay/client
-                // disposal below is the final bounded teardown.
-            }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
+            catch (TimeoutException) { }
         }
     }
 
@@ -184,12 +161,11 @@ internal static class ProxyCommand
         throw new DtsshException($"connect to {host}:{port}: {last?.Message}");
     }
 
-    private static (string host, int port) ParseHostPort(string s)
+    private static (string host, int port) ParseHostPort(string hostPort)
     {
-        var i = s.LastIndexOf(':');
-        if (i < 0 || !int.TryParse(s[(i + 1)..], out var p))
-            throw new DtsshException($"invalid --direct address {s} (want host:port)");
-        var host = s[..i].Trim('[', ']');
-        return (host, p);
+        var i = hostPort.LastIndexOf(':');
+        if (i < 0 || !int.TryParse(hostPort[(i + 1)..], out var port))
+            throw new DtsshException($"invalid --direct address {hostPort} (want host:port)");
+        return (hostPort[..i].Trim('[', ']'), port);
     }
 }

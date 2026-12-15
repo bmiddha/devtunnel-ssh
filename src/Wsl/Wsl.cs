@@ -2,11 +2,8 @@ using System.Text;
 
 namespace Dtssh.Wsl;
 
-// Detects the Windows Subsystem for Linux. Inside WSL, the hostname resolves to
-// the Windows computer name, so a WSL host and its Windows host would derive the
-// same dtssh alias/tunnel name; AliasSuffix() disambiguates them with
-// "wsl-<distro>". (Windows-Startup boot integration is handled by the service
-// command and is not needed for hosting itself.)
+// Inside WSL the hostname is the Windows computer name, so without AliasSuffix() a WSL host
+// and its Windows host would derive the same alias and tunnel name.
 internal static class Wsl
 {
     public static bool IsWsl()
@@ -26,7 +23,7 @@ internal static class Wsl
         return false;
     }
 
-    // The WSL distro name (e.g. "Ubuntu"), falling back to /etc/os-release ID.
+    // Falls back to the /etc/os-release ID.
     public static string Distro()
     {
         var env = Environment.GetEnvironmentVariable("WSL_DISTRO_NAME");
@@ -41,50 +38,36 @@ internal static class Wsl
         return "wsl";
     }
 
-    // The alias/tunnel-name qualifier distinguishing this WSL distro from its
-    // Windows host, e.g. "wsl-ubuntu". Empty when not running under WSL.
+    // Empty outside WSL.
     public static string AliasSuffix() => IsWsl() ? "wsl-" + Sanitize(Distro()) : "";
 
-    // The file dropped in the Windows Startup folder to auto-boot the distro.
-    public const string BootScriptName = "dtssh-wsl-boot.vbs";
+    private const string BootScriptName = "dtssh-wsl-boot.vbs";
 
-    // Resolves the current user's Windows Startup folder as a WSL path via
-    // cmd.exe/wslpath interop.
-    public static string StartupDir()
+    private static string StartupDir()
     {
         var appdata = WinEnv("APPDATA");
         var unix = WslPath(appdata);
         return Path.Combine(unix, "Microsoft", "Windows", "Start Menu", "Programs", "Startup");
     }
 
-    // Writes a hidden launcher into the Windows Startup folder so the given distro
-    // boots at Windows logon (which, with systemd + lingering, starts the dtssh
-    // service). Returns the path written.
+    // Boots the distro at Windows logon, which with systemd and lingering starts the dtssh
+    // service. Returns the path written.
     public static string InstallBoot(string distro)
     {
         var dir = StartupDir();
         if (!Directory.Exists(dir))
             throw new Auth.DtsshException($"windows Startup folder not found ({dir})");
-        // WScript.Shell.Run with window style 0 launches wsl.exe hidden and does
-        // not wait, so logon is not blocked.
+        // Window style 0 runs wsl.exe hidden; False doesn't wait, so logon isn't blocked.
         var script = $"CreateObject(\"WScript.Shell\").Run \"wsl.exe -d {VbsEscape(distro)} -e /bin/true\", 0, False\r\n";
         var path = Path.Combine(dir, BootScriptName);
         File.WriteAllText(path, script);
         return path;
     }
 
-    // Removes the Startup-folder launcher if present.
     public static void UninstallBoot()
     {
         var path = Path.Combine(StartupDir(), BootScriptName);
         try { if (File.Exists(path)) File.Delete(path); } catch (Exception e) { throw new Auth.DtsshException(e.Message); }
-    }
-
-    // Reports whether the Startup launcher exists.
-    public static bool BootInstalled()
-    {
-        try { return File.Exists(Path.Combine(StartupDir(), BootScriptName)); }
-        catch { return false; }
     }
 
     private static string WinEnv(string name)
@@ -109,12 +92,12 @@ internal static class Wsl
     {
         s = s.ToLowerInvariant();
         var b = new StringBuilder();
-        foreach (var r in s)
+        foreach (var c in s)
         {
-            if ((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-') b.Append(r);
-            else if (r is '.' or '_' or ' ') b.Append('-');
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') b.Append(c);
+            else if (c is '.' or '_' or ' ') b.Append('-');
         }
-        var outp = b.ToString().Trim('-');
-        return outp.Length == 0 ? "wsl" : outp;
+        var result = b.ToString().Trim('-');
+        return result.Length == 0 ? "wsl" : result;
     }
 }

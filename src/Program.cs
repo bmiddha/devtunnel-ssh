@@ -7,9 +7,7 @@ namespace Dtssh;
 
 internal static class Program
 {
-    // Sourced from the assembly's InformationalVersion, which MSBuild generates
-    // from <Version> in Dtssh.csproj (the single source of truth) plus the git
-    // short SHA (e.g. "0.0.0+a1b2c3d4"). See the SetGitRevision target in the csproj.
+    // <Version> from Dtssh.csproj plus the git short SHA (SetGitRevision target).
     public static readonly string Version =
         Assembly.GetExecutingAssembly()
             .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
@@ -17,7 +15,7 @@ internal static class Program
 
     private static async Task<int> Main(string[] args)
     {
-        // Make the DevTunnels SDK serialize via source-gen (NativeAOT-safe).
+        // Route the Dev Tunnels SDK's JSON through source-gen for NativeAOT.
         DtsshJson.Install();
 
         if (args.Length < 1)

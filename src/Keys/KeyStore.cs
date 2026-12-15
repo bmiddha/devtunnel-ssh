@@ -3,11 +3,7 @@ using Dtssh.Infra;
 
 namespace Dtssh.Keys;
 
-// Manages the on-disk SSH identities dtssh uses. Keys are generated with the
-// OpenSSH `ssh-keygen`, guaranteeing the files are in a format the local
-// ssh/sshd binaries accept.
-//
-// Ported from the Go internal/keys package; paths and semantics are unchanged.
+// Keys come from ssh-keygen so local ssh and sshd accept their format.
 internal readonly record struct KeyPair(string PrivatePath, string PublicPath)
 {
     public string ReadPublicKey() => SshPublicKey.Parse(PrivateFiles.ReadAllText(PublicPath).Trim()).Line;
@@ -24,30 +20,29 @@ internal static class KeyStore
         return await EnsureAsync(ClientIdentityPath, "dtssh-client", null, ct).ConfigureAwait(false);
     }
 
-    // The dedicated sshd host key. Generated on first use.
     public static async Task<KeyPair> EnsureHostKeyAsync(
         string? sshKeygenPath = null, CancellationToken ct = default)
     {
         PrivateFiles.EnsureDirectory(Paths.HostDir());
-        var priv = Path.Combine(Paths.HostDir(), "ssh_host_ed25519_key");
-        return await EnsureAsync(priv, "dtssh-host", sshKeygenPath, ct).ConfigureAwait(false);
+        var privatePath = Path.Combine(Paths.HostDir(), "ssh_host_ed25519_key");
+        return await EnsureAsync(privatePath, "dtssh-host", sshKeygenPath, ct).ConfigureAwait(false);
     }
 
     private static async Task<KeyPair> EnsureAsync(
-        string privPath, string comment, string? sshKeygenPath, CancellationToken ct)
+        string privatePath, string comment, string? sshKeygenPath, CancellationToken ct)
     {
-        var pair = new KeyPair(privPath, privPath + ".pub");
-        using var gate = PrivateFiles.Lock(privPath + ".lock");
+        var pair = new KeyPair(privatePath, privatePath + ".pub");
+        using var gate = PrivateFiles.Lock(privatePath + ".lock");
         PrivateFiles.RejectLink(pair.PrivatePath);
         PrivateFiles.RejectLink(pair.PublicPath);
-        var kg = sshKeygenPath ?? Proc.Which("ssh-keygen")
+        var keygen = sshKeygenPath ?? Proc.Which("ssh-keygen")
             ?? throw new DtsshException("ssh-keygen not found in PATH: install OpenSSH");
 
         if (File.Exists(pair.PrivatePath) != File.Exists(pair.PublicPath))
             throw new DtsshException("incomplete local key pair; restore it or explicitly replace it and re-enroll");
         if (!File.Exists(pair.PrivatePath))
         {
-            var result = await Proc.RunAsync(kg,
+            var result = await Proc.RunAsync(keygen,
                 new[] { "-t", "ed25519", "-N", "", "-C", comment, "-f", pair.PrivatePath }, ct)
                 .ConfigureAwait(false);
             if (!result.Ok)
@@ -55,7 +50,7 @@ internal static class KeyStore
         }
 
         PrivateFiles.Restrict(pair.PrivatePath);
-        var derived = await Proc.RunAsync(kg, new[] { "-y", "-P", "", "-f", pair.PrivatePath }, ct)
+        var derived = await Proc.RunAsync(keygen, new[] { "-y", "-P", "", "-f", pair.PrivatePath }, ct)
             .ConfigureAwait(false);
         if (!derived.Ok)
             throw new DtsshException($"could not read the local unencrypted SSH key: {derived.StderrTrim}");

@@ -1,15 +1,12 @@
 namespace Dtssh.Infra;
 
-// Minimal getopt-style parser mirroring Go's flag package semantics closely enough
-// for dtssh: supports "--name value", "--name=value", "-name value", boolean flags
-// (present => true, or "--name=false"), and collects leading/trailing positionals.
+// Accepts "--name value", "--name=value" and "-name value". Boolean flags are true when
+// present unless given "=false".
 internal sealed class Flags
 {
     private readonly Dictionary<string, string> values = new(StringComparer.Ordinal);
     private readonly HashSet<string> boolNames = new(StringComparer.Ordinal);
     private readonly List<string> positionals = new();
-
-    public Flags Bool(string name) { boolNames.Add(name); return this; }
 
     public static Flags Parse(string[] args, params string[] boolFlags)
     {
@@ -22,9 +19,8 @@ internal sealed class Flags
     public static Flags ParseStrict(string[] args, string[] valueFlags, params string[] boolFlags) =>
         ParseStrict(args, 0, valueFlags, boolFlags);
 
-    // Like the overload above, but accepts up to maxPositionals arguments that aren't options,
-    // such as `dtssh approve`'s request ID. Unknown options and extra arguments still fail, so a
-    // typo such as `--finger-print` is reported as itself rather than as a missing value.
+    // Rejects unknown options and more than maxPositionals arguments, so a typo such as
+    // `--finger-print` is reported as itself rather than as a missing value.
     public static Flags ParseStrict(string[] args, int maxPositionals, string[] valueFlags, params string[] boolFlags)
     {
         var f = new Flags();
@@ -36,8 +32,7 @@ internal sealed class Flags
     private static bool IsFlag(string a) =>
         a.Length >= 2 && a[0] == '-' && !char.IsDigit(a[1]);
 
-    // Whether a names one of this command's options, as "--persist" or "-tunnel=x" do. A value
-    // can begin with a dash, as "-host" can, so only these count as a missing value.
+    // A value may start with a dash ("-host"), so only a known option counts as a missing value.
     private bool IsOption(string a, HashSet<string> valueNames)
     {
         if (!IsFlag(a)) return false;

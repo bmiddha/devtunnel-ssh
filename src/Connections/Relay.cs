@@ -11,8 +11,7 @@ namespace Dtssh.Connections;
 
 internal static class Relay
 {
-    // Splits a devtunnel id "name.cluster" into its parts. dtssh uses full ids
-    // (with the cluster suffix) everywhere, matching the devtunnel CLI.
+    // dtssh uses full ids ("name.cluster") everywhere, as the devtunnel CLI does.
     public static (string name, string cluster) SplitId(string tunnelId)
     {
         var dot = tunnelId.IndexOf('.');
@@ -30,8 +29,7 @@ internal static class Relay
         return ts;
     }
 
-    // A management client that authenticates per-request with a tunnel access token
-    // (passed via TunnelRequestOptions.AccessToken); no interactive user token needed.
+    // Requests authenticate with per-request tunnel access tokens, not a user token.
     public static TunnelManagementClient ManagementClient()
     {
         var ua = new ProductInfoHeaderValue("dtssh", Program.Version);
@@ -41,7 +39,6 @@ internal static class Relay
             ManagementApiVersions.Version20230927Preview);
     }
 
-    // Fetches the full tunnel (endpoints + ports) authorized by a tunnel access token.
     public static async Task<Tunnel> FetchTunnelAsync(
         TunnelManagementClient mgmt, string tunnelId, string accessToken, string scope, CancellationToken ct)
     {
@@ -57,7 +54,7 @@ internal static class Relay
         var tunnel = await mgmt.GetTunnelAsync(stub, options, ct).ConfigureAwait(false)
             ?? throw new DtsshException($"tunnel {tunnelId} not found or access denied");
 
-        // Ensure the access token travels with the tunnel for the relay connection.
+        // The relay connection takes its token from the tunnel.
         tunnel.AccessTokens ??= new Dictionary<string, string>();
         tunnel.AccessTokens[scope] = accessToken;
         return tunnel;
@@ -89,13 +86,8 @@ internal static class Relay
                 "check tunnel and port grants or create a new private tunnel and re-pair");
     }
 
-    // Connects an in-process relay host for a tunnel, authorized solely by a
-    // host-scoped tunnel access token (no interactive user token needed — verified
-    // under NativeAOT). The tunnel's ports are forwarded to same-numbered loopback
-    // ports where the local sshd listens. The returned host auto-reconnects and
-    // (via the token-refresh subscription) re-mints a fresh host token from the
-    // devtunnel CLI when the current one nears expiry, so long sessions survive
-    // token rotation without any user interaction — the headline SDK win.
+    // Authorized by the host-scoped token alone. Only sshPort is forwarded, to the same
+    // loopback port; expiring tokens are re-minted through OnRefreshToken.
     public static async Task<TunnelRelayTunnelHost> HostAsync(
         TunnelManagementClient mgmt, Tunnel tunnel, string tunnelId, int sshPort,
         TraceSource trace, CancellationToken ct)
@@ -135,10 +127,7 @@ internal static class Relay
             throw new DtsshException("the configured SSH port must use auto, tcp or ssh");
     }
 
-    // Shared token-refresh handler: asynchronously re-issues a scope-appropriate
-    // tunnel access token via the devtunnel CLI (which holds the user's
-    // refreshable credentials). Best-effort: returns null on failure so the SDK
-    // keeps the existing token and retries later.
+    // Returning null keeps the SDK's current token; it retries later.
     public static void OnRefreshToken(RefreshingTunnelAccessTokenEventArgs e, string tunnelId)
     {
         var scope = e.TunnelAccessScope;

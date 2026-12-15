@@ -22,7 +22,7 @@ internal static class PrivateFiles
         else
         {
             const UnixFileMode mode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
-            // CreateDirectory(path, mode) gives missing parents the umask default, so create them first.
+            // CreateDirectory(path, mode) would give missing parents the umask default.
             Paths.EnsureDir(path);
             File.SetUnixFileMode(path, mode);
         }
@@ -39,8 +39,9 @@ internal static class PrivateFiles
         RejectLink(path);
         if (OperatingSystem.IsWindows())
         {
-            CheckOwner(new FileInfo(path).GetAccessControl(AccessControlSections.Owner));
-            new FileInfo(path).SetAccessControl(FileSecurity());
+            var file = new FileInfo(path);
+            CheckOwner(file.GetAccessControl(AccessControlSections.Owner));
+            file.SetAccessControl(FileSecurity());
         }
         else
             File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
@@ -113,27 +114,28 @@ internal static class PrivateFiles
     }
 
     [SupportedOSPlatform("windows")]
+    private static SecurityIdentifier[] TrustedSids() =>
+    [
+        Owner(),
+        new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+        new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+    ];
+
+    [SupportedOSPlatform("windows")]
     private static void CheckOwner(FileSystemSecurity security)
     {
         var owner = security.GetOwner(typeof(SecurityIdentifier));
-        if (!Equals(owner, Owner()) &&
-            !Equals(owner, new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null)) &&
-            !Equals(owner, new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null)))
+        if (!TrustedSids().Any(sid => Equals(owner, sid)))
             throw new DtsshException("dtssh state is owned by another Windows user; refusing to change its permissions");
     }
 
     [SupportedOSPlatform("windows")]
     private static FileSecurity FileSecurity()
     {
-        var owner = Owner();
+        var sids = TrustedSids();
         var security = new FileSecurity();
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-        foreach (var sid in new[]
-        {
-            owner,
-            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
-            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
-        })
+        foreach (var sid in sids)
             security.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl, AccessControlType.Allow));
         return security;
     }
@@ -141,15 +143,10 @@ internal static class PrivateFiles
     [SupportedOSPlatform("windows")]
     private static DirectorySecurity DirectorySecurity()
     {
-        var owner = Owner();
+        var sids = TrustedSids();
         var security = new DirectorySecurity();
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-        foreach (var sid in new[]
-        {
-            owner,
-            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
-            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
-        })
+        foreach (var sid in sids)
             security.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl,
                 InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
                 PropagationFlags.None, AccessControlType.Allow));

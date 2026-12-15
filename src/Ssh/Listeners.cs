@@ -45,7 +45,8 @@ internal static class Listeners
                 // sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode
                 var cols = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
                 if (cols.Length < 10 || cols[3] != "0A" || !inodes.Contains(cols[9])) continue;
-                var (addr, port) = (cols[1][..cols[1].IndexOf(':')], cols[1][(cols[1].IndexOf(':') + 1)..]);
+                var colon = cols[1].IndexOf(':');
+                var (addr, port) = (cols[1][..colon], cols[1][(colon + 1)..]);
                 // Each 32-bit group is printed as a native-endian word.
                 var bytes = new byte[addr.Length / 2];
                 for (var g = 0; g < addr.Length / 8; g++)
