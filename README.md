@@ -27,8 +27,16 @@ curl -fsSL https://raw.githubusercontent.com/bmiddha/devtunnel-ssh/main/scripts/
 irm https://raw.githubusercontent.com/bmiddha/devtunnel-ssh/main/scripts/install-release.ps1 | iex
 ```
 
-Both installers download a prebuilt binary from the latest
-[GitHub Release](https://github.com/bmiddha/devtunnel-ssh/releases).
+Both installers check the binary against `SHA256SUMS.txt` from the latest
+[GitHub Release](https://github.com/bmiddha/devtunnel-ssh/releases) before
+installing it. To verify a downloaded asset independently with GitHub CLI
+(releases after v0.3.0), run:
+
+```bash
+gh attestation verify dtssh-linux-x64 --repo bmiddha/devtunnel-ssh \
+  --signer-workflow bmiddha/devtunnel-ssh/.github/workflows/release-publish.yml
+```
+
 OpenSSH `ssh` and `ssh-keygen` are required. Linux/macOS
 hosts also need `sshd`; Windows hosts use the pinned portable OpenSSH download.
 dtssh checks `PATH`, its own cache, `~/bin` and (on Unix) `/usr/local/bin`

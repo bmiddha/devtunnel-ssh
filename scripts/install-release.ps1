@@ -98,23 +98,23 @@ try {
         throw "Could not download $base/$asset (does that release/asset exist?): $($_.Exception.Message)"
     }
 
-    # Verify the checksum when the release publishes SHA256SUMS.txt (optional).
-    # Fetch failures (e.g. no sums file) are ignored; a real mismatch aborts.
-    # Note: IWR throws WebException on PS 5.1 but HttpResponseException on PS 7,
-    # so catch broadly here and keep the mismatch check outside the catch.
-    $sums = $null
-    try { $sums = (Invoke-WebRequest -Uri "$base/SHA256SUMS.txt" -UseBasicParsing).Content } catch { $sums = $null }
-    if ($sums) {
-        $line = ($sums -split "`n") | Where-Object { $_ -match [regex]::Escape($asset) } | Select-Object -First 1
-        if ($line) {
-            $want = ($line.Trim() -split '\s+')[0].TrimStart('*').ToLower()
-            $got  = (Get-FileHash -Algorithm SHA256 $bin).Hash.ToLower()
-            if ($want -ne $got) {
-                throw "Checksum mismatch for $asset (want $want, got $got)."
-            }
-            Write-Host 'Checksum OK.'
-        }
+    $sums = Join-Path $tmp 'SHA256SUMS.txt'
+    try {
+        Invoke-WebRequest -Uri "$base/SHA256SUMS.txt" -OutFile $sums -UseBasicParsing
+    } catch {
+        throw "Could not download $base/SHA256SUMS.txt`: $($_.Exception.Message)"
     }
+    $pattern = '^\s*([0-9a-fA-F]{64})\s+\*?' + [regex]::Escape($asset) + '\s*$'
+    $lines = @(Select-String -LiteralPath $sums -CaseSensitive -Pattern $pattern)
+    if ($lines.Count -ne 1) {
+        throw "Expected exactly one SHA-256 checksum for $asset in SHA256SUMS.txt."
+    }
+    $want = $lines[0].Matches[0].Groups[1].Value
+    $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $bin).Hash
+    if ($want -ne $got) {
+        throw "Checksum mismatch for $asset (want $want, got $got)."
+    }
+    Write-Host 'Checksum OK.'
 
     $target = Join-Path $dest $binName
     Copy-Item -Force $bin $target
