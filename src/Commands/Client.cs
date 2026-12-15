@@ -484,7 +484,7 @@ internal static class DiscoverCommand
             return new SetUp(SetUpResult.Unverified, existing.Alias);
         if (!SshConfigFile.SameHostKey(pinnedKey, host.Meta.HostPub))
             return new SetUp(SetUpResult.KeyChanged, existing.Alias);
-        // An alias from before version 2 (upstream's seed-based discover) pinned the same
+        // An alias from seed-based discovery in dtssh 0.2.x pinned the same
         // known_hosts file. With the same key it moves to this client's own key and the new
         // tunnel; with a different key or no pin it's refused like any other.
         var legacy = existing.PairingVersion != 2 || !existing.Pinned;
@@ -570,8 +570,8 @@ would get the same alias, it sets up none of them.
 If the list is incomplete, --list shows the available records, but discovery
 won't change pairings. Retry when the account has a complete list.
 
-The first time, this trusts your devtunnel account for each host's key, as
-upstream dtssh does. It sets up only aliases that start with dt- and have no
+As in dtssh 0.2.x, discovery trusts your devtunnel account for each host's
+initial key. It sets up only aliases that start with dt- and have no
 dots, so a host can't publish a name such as github.com and take it over;
 pair any other name with `dtssh pair --alias`. To check each host's
 fingerprint yourself instead, use --list and `dtssh pair --host-key`.
