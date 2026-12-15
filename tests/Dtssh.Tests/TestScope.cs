@@ -187,11 +187,12 @@ internal sealed class TestScope : IDisposable
     {
         Environment.SetEnvironmentVariable("DTSSH_HOME", oldHome);
         Environment.SetEnvironmentVariable("DTSSH_SSH_CONFIG", oldConfig);
-        // Windows may retain a short-lived image mapping just after the fake CLI exits.
+        // Windows can briefly keep the CLI or an sshd DLL mapped after shutdown.
         for (var attempt = 0; ; attempt++)
         {
             try { Directory.Delete(Root, recursive: true); break; }
-            catch (IOException e) when (OperatingSystem.IsWindows() && (e.HResult & 0xffff) == 32 && attempt < 8)
+            catch (Exception e) when (OperatingSystem.IsWindows() && attempt < 8 &&
+                (e is UnauthorizedAccessException || e is IOException && (e.HResult & 0xffff) == 32))
             { Thread.Sleep(50); }
         }
     }

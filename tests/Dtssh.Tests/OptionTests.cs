@@ -3,6 +3,7 @@ using Dtssh.Discovery;
 using Dtssh.Infra;
 using Dtssh.Json;
 using Dtssh.Keys;
+using Dtssh.Ssh;
 using FakeDevtunnel;
 
 namespace Dtssh.Tests;
@@ -53,6 +54,44 @@ public sealed class OptionTests
         var help = await scope.Run("host", "host", "--help");
         help.Succeeded();
         Assert.Contains("--approval MODE", help.Error);
+    }
+
+    [Fact]
+    public async Task HostAcceptsNamesOfTheRunningAccount()
+    {
+        using var scope = new TestScope();
+        var names = new List<string> { Environment.UserName };
+        if (OperatingSystem.IsWindows())
+        {
+            names.Add(Environment.UserDomainName + "\\" + Environment.UserName);
+            if (Environment.GetEnvironmentVariable("USERDNSDOMAIN") is { Length: > 0 } dns)
+                names.Add(Environment.UserName + "@" + dns);
+        }
+        foreach (var name in names)
+        {
+            var result = await scope.Run("host", "host", "--user", name, "--tunnel", "bad..id");
+            result.Failed();
+            Assert.Contains("invalid tunnel ID", result.Error);
+        }
+        Assert.False(Directory.Exists(scope.Home("host")));
+    }
+
+    [Fact]
+    public async Task HostAndServiceRejectAnotherAccount()
+    {
+        using var scope = new TestScope();
+        var other = OperatingSystem.IsWindows() ? Environment.MachineName + "\\dtssh-other-account" : "dtssh-other-account";
+        var rejected = OperatingSystem.IsWindows() ? $"cannot resolve --user {other}: "
+            : $"--user {other} is not the account running dtssh ({HostAccount.Name()})";
+        // If the check regresses, the invalid tunnel id fails next, so nothing starts or installs.
+        var host = await scope.Run("host", "host", "--user", other, "--tunnel", "bad..id");
+        host.Failed();
+        Assert.Contains(rejected, host.Error);
+        var service = await scope.Run("host", "service", "install", "--user", other, "--tunnel", "bad..id");
+        service.Failed();
+        Assert.Contains(rejected, service.Error);
+        Assert.False(File.Exists(scope.LogPath));
+        Assert.False(Directory.Exists(scope.Home("host")));
     }
 
     [Fact]

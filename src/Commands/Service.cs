@@ -95,7 +95,7 @@ internal static class ServiceCommand
             switch (hostArgs[i])
             {
                 case "--port": SshInput.Port(int.Parse(hostArgs[i + 1])); break;
-                case "--user": SshInput.User(hostArgs[i + 1]); break;
+                case "--user": HostAccount.RequireLogin(hostArgs[i + 1]); break;
                 case "--alias": SshInput.Alias(hostArgs[i + 1]); break;
                 case "--tunnel": SshInput.TunnelId(hostArgs[i + 1]); break;
             }

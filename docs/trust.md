@@ -31,6 +31,11 @@ appear in that list, though `devtunnel show` could read it. That's an
 observation, not a documented guarantee. Sharing through a GitHub organization
 and anonymous access weren't tested.
 
+The dedicated `sshd` restricts logins to the account running dtssh with
+`AllowUsers`. `--user` must name that account. Windows accepts `user`,
+`DOMAIN\user` and `user@USERDNSDOMAIN` without a lookup. Other names must
+resolve to the same SID.
+
 Approval doesn't sandbox a client. An approved client runs commands as the SSH
 login user, and can change that user's approvals. The dedicated `sshd` allows
 TCP and agent forwarding; agent forwarding still needs the client to ask for

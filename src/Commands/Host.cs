@@ -50,7 +50,8 @@ internal static class HostCommand
             if (!string.IsNullOrEmpty(suffix)) al += "-" + suffix;
         }
         SshInput.Alias(al);
-        SshInput.User(uname);
+        if (string.IsNullOrEmpty(loginUser)) SshInput.User(uname);
+        else HostAccount.RequireLogin(uname);
         SshInput.Name(hostName);
         if (tunnelFlag.Length > 0) SshInput.TunnelId(tunnelFlag);
 
@@ -256,7 +257,7 @@ approved automatically again.
 OPTIONS:
     --approval MODE   auto (default) or manual; see above
     --port N          loopback port for the dedicated sshd (default 2222)
-    --user U          SSH login user (default: current user)
+    --user U          SSH login name for this account (default: current user)
     --alias A         client-side host alias to suggest (default: dt-<hostname>);
                       other names need `dtssh pair --alias` on the client
     --tunnel ID       reuse a private tunnel with only this SSH port (default: create one)

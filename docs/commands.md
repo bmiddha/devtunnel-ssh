@@ -22,7 +22,7 @@ Run these on the machine you want to reach.
 | --- | --- |
 | `--approval auto\|manual` | Approve the account's requests automatically (default), or only with `dtssh approve`. |
 | `--port N` | Loopback port for the dedicated `sshd` (default 2222). |
-| `--user U` | SSH login user (default: the current user). |
+| `--user U` | SSH login name for the account running dtssh (default: current username). |
 | `--alias A` | Alias to suggest to clients (default: `dt-<hostname>`). Names outside `dt-` need `dtssh pair --alias` on the client. |
 | `--tunnel ID` | Reuse a tunnel this host created before, with the same alias, port, user and host key. It must be private and forward only this SSH port. |
 | `--expiration D` | Tunnel expiration, such as `8h` or `2d`. |

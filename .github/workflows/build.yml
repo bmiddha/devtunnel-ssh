@@ -193,9 +193,14 @@ jobs:
           u=$(id -un)
           if sudo getent shadow "$u" | cut -d: -f2 | grep -q '^!'; then sudo usermod -p '*' "$u"; fi
 
+      - name: Create a second account for the AllowUsers check
+        if: runner.os == 'Linux'
+        run: sudo useradd -M -s /bin/sh dtsshother && sudo usermod -p '*' dtsshother
+
       - name: 🔑 Real sshd
         env:
           DTSSH_TEST_REAL_SSHD: "1"
+          DTSSH_TEST_REAL_SSHD_OTHER: ${{ runner.os == 'Linux' && 'dtsshother' || '' }}
         run: dotnet test tests/Dtssh.Tests/Dtssh.Tests.csproj -c Release --blame-hang-timeout 90s --filter "FullyQualifiedName~Dtssh.Tests.RealSshd"
 
       - name: 🍎 launchd

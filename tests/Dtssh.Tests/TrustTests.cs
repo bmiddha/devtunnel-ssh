@@ -39,7 +39,51 @@ public sealed class TrustTests
         Assert.Contains("ListenAddress 127.0.0.1\nListenAddress ::1\n", config);
         Assert.Contains("PubkeyAuthentication yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n", config);
         Assert.Contains("\nPerSourcePenaltyExemptList 127.0.0.1,::1\n", config);
+        Assert.Contains($"\nPermitRootLogin no\nAllowUsers {HostAccount.Name().Replace('@', '?')}\n", config);
         Assert.DoesNotContain("authorized_keys", config);
+    }
+
+    [Theory]
+    [InlineData("redmond\\erin", "redmond\\erin")]
+    [InlineData("erin@corp.example", "erin?corp.example")]
+    public void AllowUsersDoesNotTreatTheDomainAsAHostPattern(string account, string pattern)
+    {
+        var dir = Path.GetTempPath();
+        var config = new Sshd
+        {
+            Port = 2222, HostKey = Path.Combine(dir, "k"), AuthKeys = Path.Combine(dir, "a"),
+            PidFile = Path.Combine(dir, "p"), Account = account,
+        };
+        var text = config.RenderConfig();
+        Assert.Contains($"\nAllowUsers {pattern}\n", text);
+        Assert.DoesNotContain("\nMatch User ", text);
+    }
+
+    [Theory]
+    [InlineData("ERIN", "REDMOND", "BOX", true, "redmond\\erin")]
+    [InlineData("\u00c5sa", "BOX", "BOX", true, "\u00c5sa")]
+    [InlineData("Erin", "BOX", "box", true, "erin")]
+    [InlineData("Erin", "ERIN", "ERIN", true, "erin")]
+    [InlineData("Erin", "", "BOX", false, "Erin")]
+    public void HostAccountIsNamedAsSshdNamesIt(string user, string domain, string machine, bool windows, string name)
+    {
+        Assert.Equal(name, HostAccount.Name(user, domain, machine, windows));
+        if (windows) Assert.True(HostAccount.MatchesWindowsName(name, user, domain, null));
+        Assert.Throws<DtsshException>(() => HostAccount.Name("erin smith", domain, machine, windows));
+    }
+
+    [Theory]
+    [InlineData("eRIN", "ERIN", null, true)]
+    [InlineData("erin\\ERIN", "ERIN", null, true)]
+    [InlineData("ERIN", "REDMOND", "corp.example", true)]
+    [InlineData("REDMOND\\erin", "REDMOND", null, true)]
+    [InlineData("erin@CORP.example", "REDMOND", "corp.example", true)]
+    [InlineData("erin@other.example", "REDMOND", "corp.example", false)]
+    [InlineData("erin@", "REDMOND", null, false)]
+    [InlineData("other\\erin", "REDMOND", null, false)]
+    public void WindowsAccountNamesRecognizedWithoutLookup(string login, string domain, string? dnsDomain, bool known)
+    {
+        Assert.Equal(known, HostAccount.MatchesWindowsName(login, "Erin", domain, dnsDomain));
     }
 
     [Theory]
