@@ -667,18 +667,22 @@ internal static class DoctorCommand
 
                 Checks local tools, saved pairings, service files and possible legacy
                 SSH grants, and lists tunnels on the signed-in account if the devtunnel
-                CLI is installed. Makes no changes.
+                CLI is installed. Makes no changes. Exits 1 if it finds a problem
+                ([!!]). A missing ssh is a problem only on a machine that connects,
+                and a missing sshd only on a host.
                 """);
             return 0;
         }
 
         Console.WriteLine("dtssh doctor:");
+        problems = 0;
+        var roles = Roles();
 
         string? devtunnel = null;
         try { devtunnel = DevtunnelCli.Binary(); Console.WriteLine($"{Ok}devtunnel: {devtunnel}"); }
-        catch (Exception e) { Console.WriteLine($"{Bad}devtunnel: {e.Message}"); }
+        catch (Exception e) { Problem($"devtunnel: {e.Message}"); }
 
-        Report("ssh");
+        Report("ssh", roles.Client, "needed only to connect");
         Report("ssh-keygen");
 
         try { Console.WriteLine($"{Ok}sshd: {Sshd.SshdPath()}"); }
@@ -686,7 +690,7 @@ internal static class DoctorCommand
         {
             Console.WriteLine($"{Ok}sshd: portable OpenSSH (downloaded on first host start)");
         }
-        catch (Exception e) { Console.WriteLine($"{Bad}sshd: {e.Message} (needed only on the host)"); }
+        catch (Exception e) { Missing($"sshd: {e.Message} (needed only on the host)", roles.Host); }
 
         Console.WriteLine($"  data dir:  {Paths.DataRoot()}");
         Console.WriteLine($"  state dir: {Paths.StateRoot()}");
@@ -696,16 +700,49 @@ internal static class DoctorCommand
         CheckLegacyFiles();
         CheckSystemGrants();
         await CheckSavedTunnelsAsync(saved, devtunnel is not null).ConfigureAwait(false);
-        return 0;
+        return problems > 0 ? 1 : 0;
     }
 
     private const string Ok = "  [ok] ";
     private const string Bad = "  [!!] ";
 
-    private static void Report(string tool)
+    // The [!!] lines so far: doctor exits 1 if there are any.
+    private static int problems;
+
+    private static void Problem(string text)
+    {
+        problems++;
+        Console.WriteLine(Bad + text);
+    }
+
+    // A missing tool is a problem only where one of this machine's roles needs it.
+    private static void Missing(string text, bool needed)
+    {
+        if (needed) Problem(text);
+        else Console.WriteLine($"  [--] {text}");
+    }
+
+    private static void Report(string tool, bool needed = true, string? use = null)
     {
         var path = Proc.Which(tool);
-        Console.WriteLine(path is not null ? $"{Ok}{tool}: {path}" : $"{Bad}{tool}: not found");
+        if (path is not null) Console.WriteLine($"{Ok}{tool}: {path}");
+        else Missing(use is null ? $"{tool}: not found" : $"{tool}: not found ({use})", needed);
+    }
+
+    // Whether this machine connects or hosts, from what it has saved: a client key, request or
+    // pairing, or a host key, approvals or a service file.
+    internal static (bool Client, bool Host) Roles()
+    {
+        bool pairings;
+        try { pairings = SshConfigFile.List().Count > 0; }
+        catch (Exception) { pairings = false; }
+        var client = pairings || File.Exists(KeyStore.ClientIdentityPath) ||
+            File.Exists(KeyStore.ClientIdentityPath + ".pub") || File.Exists(EnrollmentCommands.RequestPath);
+        var hostDir = Paths.HostDir();
+        var hostKey = Path.Combine(hostDir, "ssh_host_ed25519_key");
+        var host = File.Exists(hostKey) || File.Exists(hostKey + ".pub") || File.Exists(HostAuthorizations.FilePath) ||
+            (Directory.Exists(hostDir) && Directory.EnumerateFiles(hostDir, "service-*").Any());
+        return (client, host);
     }
 
     // A tunnel ID this machine relies on, its label, and how to fix it if it's gone.
@@ -736,12 +773,12 @@ internal static class DoctorCommand
                 }
                 catch (DtsshException)
                 {
-                    Console.WriteLine("  [!!] Invalid managed alias or tunnel ID; review your SSH config.");
+                    Problem("Invalid managed alias or tunnel ID; review your SSH config.");
                     continue;
                 }
                 if (p.PairingVersion != 2)
                 {
-                    Console.WriteLine($"  [!!] legacy pairing {p.Alias} (tunnel {(p.TunnelId.Length > 0 ? p.TunnelId : "unknown")}); " +
+                    Problem($"legacy pairing {p.Alias} (tunnel {(p.TunnelId.Length > 0 ? p.TunnelId : "unknown")}); " +
                         "after the host upgrades, run `dtssh discover` or verify the host fingerprint and re-pair with --replace.");
                     continue;
                 }
@@ -772,7 +809,7 @@ internal static class DoctorCommand
             // Older services used a sanitized filename, not a validated SSH alias.
             if (current ? !ValidAlias(stem["v2-".Length..]) : Cli.SanitizeAlias(stem) != stem)
             {
-                Console.WriteLine("  [!!] Invalid saved service filename; review the host directory.");
+                Problem("Invalid saved service filename; review the host directory.");
                 continue;
             }
             found = true;
@@ -780,13 +817,13 @@ internal static class DoctorCommand
             {
                 legacy = true;
                 var suffix = extension == ".seed" ? "" : $" (tunnel {ReadId(file) ?? "unreadable"})";
-                Console.WriteLine($"  [!!] obsolete service file host/{name}{suffix}");
+                Problem($"obsolete service file host/{name}{suffix}");
                 continue;
             }
             var id = ReadId(file);
             if (id is null)
             {
-                Console.WriteLine($"  [!!] Unreadable service reference host/{name}; verify the saved tunnel ID.");
+                Problem($"Unreadable service reference host/{name}; verify the saved tunnel ID.");
                 continue;
             }
             Console.WriteLine($"  service:   {id}, saved in {file}");
@@ -809,14 +846,14 @@ internal static class DoctorCommand
     {
         var found = File.Exists(Path.Combine(Paths.HostDir(), "authorized_keys"));
         if (found)
-            Console.WriteLine("  [!!] possible legacy dedicated host file: host/authorized_keys (not used by version 2).");
+            Problem("possible legacy dedicated host file: host/authorized_keys (not used by version 2).");
         try
         {
             foreach (var file in Directory.EnumerateFiles(Paths.ClientDir(), "*.key").Order(StringComparer.Ordinal))
             {
                 found = true;
                 var name = ValidAlias(Path.GetFileNameWithoutExtension(file)) ? Path.GetFileName(file) : "<alias>.key";
-                Console.WriteLine($"  [!!] possible legacy client key: client/{name}");
+                Problem($"possible legacy client key: client/{name}");
             }
         }
         catch (DirectoryNotFoundException) { }
@@ -856,7 +893,7 @@ internal static class DoctorCommand
                 catch (DtsshException) { continue; }
                 if (!key.Comment.StartsWith("dtssh-client-", StringComparison.Ordinal)) continue;
                 found = true;
-                Console.WriteLine($"  [!!] possible legacy system SSH grant {file}:{number} {key.Fingerprint}");
+                Problem($"possible legacy system SSH grant {file}:{number} {key.Fingerprint}");
             }
             if (found)
                 Console.WriteLine("       A comment is not proof. Verify each fingerprint against your records; remove only confirmed obsolete lines. Deleting a tunnel does not revoke SSH access.");
@@ -903,7 +940,7 @@ internal static class DoctorCommand
                 else unknown.Add(id);
                 try { SshInput.TunnelId(id); } catch (DtsshException) { id = "(invalid ID)"; }
                 if (old)
-                    Console.WriteLine($"  [!!] version-1 tunnel {id}: " +
+                    Problem($"version-1 tunnel {id}: " +
                         (hasSeed ? "contains a shared SSH seed." : "obsolete pairing format."));
                 else
                     Console.WriteLine($"  [--] tunnel {id}: unknown version; missing or unsupported host metadata.");
@@ -916,7 +953,7 @@ internal static class DoctorCommand
             {
                 if (label == Discover.Label && legacy.Contains(s.Id))
                 {
-                    Console.WriteLine($"  [!!] {s.What} points to an obsolete tunnel.");
+                    Problem($"{s.What} points to an obsolete tunnel.");
                     Console.WriteLine($"       After upgrading: {s.Fix}.");
                 }
                 else if (unknown.Contains(s.Id))
@@ -926,7 +963,7 @@ internal static class DoctorCommand
                 else if (listing.ConfirmsMissing(s.Id))
                 {
                     missing = true;
-                    Console.WriteLine($"  [!!] {s.What} is missing");
+                    Problem($"{s.What} is missing");
                     Console.WriteLine($"       Fix: {s.Fix}.");
                 }
                 else
@@ -974,6 +1011,10 @@ internal static class DoctorCommand
             }
             return count == 1 ? "1 client" : $"{count} clients";
         }
-        catch (Exception e) { return $"[!!] {HostAuthorizations.FilePath} has a line dtssh can't read ({e.Message}); dtssh host won't start until it's fixed"; }
+        catch (Exception e)
+        {
+            problems++;
+            return $"[!!] {HostAuthorizations.FilePath} has a line dtssh can't read ({e.Message}); dtssh host won't start until it's fixed";
+        }
     }
 }

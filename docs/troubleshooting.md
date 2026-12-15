@@ -3,7 +3,9 @@
 Start with `dtssh doctor`. It checks the tools dtssh needs, lists the tunnel
 IDs this machine has saved (its request, its pairings and any service tunnel),
 checks which are still on your account and says how to fix each missing one.
-It changes nothing. Set `DTSSH_DEBUG=1` for more detail from any command.
+It changes nothing, and exits 1 if it finds a problem (`[!!]`). A missing
+`ssh` is a problem only on a machine that connects, and a missing `sshd` only
+on a host. Set `DTSSH_DEBUG=1` for more detail from any command.
 
 ## `ssh` is refused
 

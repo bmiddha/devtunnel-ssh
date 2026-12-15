@@ -970,7 +970,7 @@ public sealed class StaleTunnelTests
         var calls = scope.Calls().Count;
 
         var after = await scope.Run("client", "doctor");
-        after.Succeeded();
+        after.Exited(1);
         Assert.Contains($"[!!] request {request} is missing", after.Output);
         Assert.Contains("Fix: run `dtssh request`", after.Output);
         Assert.Contains("[!!] pairing dt-one (tunnel host-one.usw2) is missing", after.Output);
@@ -994,6 +994,7 @@ public sealed class StaleTunnelTests
         result.Succeeded();
         Assert.Contains("USAGE:", result.Output);
         Assert.Contains("dtssh doctor", result.Output);
+        Assert.Contains("Exits 1 if it finds a problem", result.Output);
         Assert.DoesNotContain("This client:", result.Output);
         Assert.Empty(scope.Calls());
         Assert.False(Directory.Exists(scope.Home("client")));
@@ -1018,7 +1019,7 @@ public sealed class StaleTunnelTests
         state.ListReply = $"[{unknown},null,{old}]";
         state.Save(scope.StatePath);
         var mixed = await scope.Run("client", "doctor");
-        mixed.Succeeded();
+        mixed.Exited(1);
         Assert.Contains("version-1 tunnel old.usw2", mixed.Output);
         Assert.Contains("unknown version", mixed.Output);
         Assert.DoesNotContain("[ok] service tunnel unknown.usw2", mixed.Output);
@@ -1045,7 +1046,7 @@ public sealed class StaleTunnelTests
         using (File.Open(key, FileMode.Open, FileAccess.Read, FileShare.None))
         using (File.Open(old, FileMode.Open, FileAccess.Read, FileShare.None))
             result = await scope.Run("client", "doctor");
-        result.Succeeded();
+        result.Exited(1);
         Assert.Contains("possible legacy", result.Output);
         Assert.Contains("client/work.box.key", result.Output);
         Assert.Contains("host/authorized_keys", result.Output);
@@ -1068,7 +1069,7 @@ public sealed class StaleTunnelTests
         var before = File.ReadAllBytes(scope.StatePath);
 
         var doctor = await scope.Run("new", "doctor");
-        doctor.Succeeded();
+        doctor.Exited(1);
         Assert.Contains("version-1 tunnel old-host.usw2", doctor.Output);
         Assert.Contains("devtunnel delete <tunnel-id>", doctor.Output);
         Assert.Contains("invalid ID", doctor.Output);
@@ -1106,7 +1107,7 @@ public sealed class StaleTunnelTests
         var account = File.ReadAllBytes(scope.StatePath);
 
         var doctor = await scope.Run("mixed", "doctor");
-        doctor.Succeeded();
+        doctor.Exited(1);
         Assert.Contains("legacy pairing dt-old", doctor.Output);
         Assert.Contains("service-dt-old.tunnel", doctor.Output);
         Assert.Contains("service-dt-gone.tunnel", doctor.Output);
@@ -1131,7 +1132,7 @@ public sealed class StaleTunnelTests
 
         scope.FailOperations = "list";
         var offline = await scope.Run("mixed", "doctor");
-        offline.Succeeded();
+        offline.Exited(1);
         Assert.Contains("service-dt-old.tunnel", offline.Output);
         Assert.Contains("authorized_keys:4", offline.Output);
         Assert.Contains("[--] not checked", offline.Output);
@@ -1152,7 +1153,7 @@ public sealed class StaleTunnelTests
         {
             new SimulationState { ListReply = reply }.Save(scope.StatePath);
             var result = await scope.Run("host", "doctor");
-            result.Succeeded();
+            result.Exited(HostExit());
             Assert.Contains("[--]", result.Output);
             Assert.DoesNotContain("is missing", result.Output);
             Assert.DoesNotContain("Fix: delete", result.Output);
@@ -1174,7 +1175,7 @@ public sealed class StaleTunnelTests
             $"# {TestScope.Key(3)} dtssh-client-dt-old\n{TestScope.Key(4)} my other dtssh-client-dt-old\n");
         var before = Snapshot(home);
         var doctor = await scope.Run("current", "doctor");
-        doctor.Succeeded();
+        doctor.Exited(HostExit());
         Assert.Contains("[ok] service tunnel new-host.usw2", doctor.Output);
         Assert.DoesNotContain("legacy", doctor.Output, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("version-1", doctor.Output);
@@ -1215,9 +1216,104 @@ public sealed class StaleTunnelTests
         new SimulationState { ListReply = reply }.Save(scope.StatePath);
 
         var result = await scope.Run("host", "doctor");
-        result.Succeeded();
+        result.Exited(1);
         Assert.Contains("[!!] service tunnel gone-tunnel.usw2 is missing", result.Output);
         Assert.Contains($"Fix: delete {saved}", result.Output);
+    }
+
+    [Fact]
+    public async Task DoctorCountsAMissingSshOnlyOnAMachineThatConnects()
+    {
+        using var scope = new TestScope();
+        // Only ssh-keygen, which every role needs, and which doctor only looks for.
+        var tools = Directory.CreateDirectory(Path.Combine(scope.Root, "tools without ssh")).FullName;
+        File.WriteAllText(Path.Combine(tools, "ssh-keygen" + (OperatingSystem.IsWindows() ? ".exe" : "")), "");
+        scope.SearchPath = tools;
+
+        var fresh = await scope.Run("client", "doctor");
+        fresh.Succeeded();
+        Assert.Contains("[--] ssh: not found (needed only to connect)", fresh.Output);
+
+        scope.UseRole("client");
+        Directory.CreateDirectory(Paths.ClientDir());
+        File.WriteAllText(KeyStore.ClientIdentityPath + ".pub", TestScope.Key(1) + "\n");
+        var client = await scope.Run("client", "doctor");
+        client.Exited(1);
+        Assert.Contains("[!!] ssh: not found (needed only to connect)", client.Output);
+    }
+
+    [Fact]
+    public async Task DoctorCountsAMissingSshdOnlyOnAHost()
+    {
+        using var scope = new TestScope();
+        scope.UseRole("client");
+        Directory.CreateDirectory(Paths.ClientDir());
+        File.WriteAllText(KeyStore.ClientIdentityPath + ".pub", TestScope.Key(1) + "\n");
+        scope.UseRole("host");
+        Directory.CreateDirectory(Paths.HostDir());
+        File.WriteAllText(HostAuthorizations.FilePath, TestScope.Key(2) + "\n");
+
+        var client = await scope.Run("client", "doctor");
+        var host = await scope.Run("host", "doctor");
+        client.Succeeded();
+        host.Exited(HostExit());
+        Assert.Contains("approvals: 1 client", host.Output);
+        if (HostExit() == 1)
+        {
+            Assert.Contains("[--] sshd:", client.Output);
+            Assert.Contains("[!!] sshd:", host.Output);
+        }
+    }
+
+    [Fact]
+    public async Task DoctorCountsApprovalsItCantRead()
+    {
+        using var scope = new TestScope();
+        scope.UseRole("host");
+        Directory.CreateDirectory(Paths.HostDir());
+        File.WriteAllText(HostAuthorizations.FilePath, "not a key\n");
+        var result = await scope.Run("host", "doctor");
+        result.Exited(1);
+        Assert.Contains("approvals: [!!]", result.Output);
+    }
+
+    [Fact]
+    public void DoctorTellsRolesApartFromSavedState()
+    {
+        using var scope = new TestScope();
+        scope.UseRole("roles");
+        Assert.Equal((false, false), DoctorCommand.Roles());
+        var hostDir = Paths.HostDir();
+        foreach (var (file, host) in new[]
+        {
+            (KeyStore.ClientIdentityPath, false),
+            (KeyStore.ClientIdentityPath + ".pub", false),
+            (EnrollmentCommands.RequestPath, false),
+            (Path.Combine(hostDir, "ssh_host_ed25519_key"), true),
+            (Path.Combine(hostDir, "ssh_host_ed25519_key.pub"), true),
+            (HostAuthorizations.FilePath, true),
+            (Path.Combine(hostDir, "service-v2-dt-test.tunnel"), true),
+            (Path.Combine(hostDir, "service-dt-old.seed"), true),
+        })
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+            File.WriteAllText(file, "");
+            Assert.Equal((!host, host), DoctorCommand.Roles());
+            File.Delete(file);
+        }
+        Assert.Equal((false, false), DoctorCommand.Roles());
+        File.WriteAllText(scope.Config("roles"),
+            "# >>> dtssh dt-old >>>\nHost dt-old\n    ProxyCommand dtssh proxy old-host.usw2 --port 2222\n# <<< dtssh dt-old <<<\n");
+        Assert.Equal((true, false), DoctorCommand.Roles());
+    }
+
+    // A machine with host state has a problem when sshd is missing, which only Linux and macOS
+    // can be: Windows downloads a portable copy.
+    private static int HostExit()
+    {
+        if (OperatingSystem.IsWindows()) return 0;
+        try { Sshd.SshdPath(); return 0; }
+        catch (DtsshException) { return 1; }
     }
 
     private static string SavedRequest(TestScope scope) =>

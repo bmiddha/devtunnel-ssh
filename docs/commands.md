@@ -49,7 +49,7 @@ Run these on the machine you connect from.
 | Command | What it does |
 | --- | --- |
 | `dtssh login` | Sign in to Dev Tunnels. Downloads the `devtunnel` CLI if needed and passes extra flags to `devtunnel user login`, such as `-d` for device code sign-in. |
-| `dtssh doctor` | Check tools, saved tunnels and legacy SSH access. Changes nothing. |
+| `dtssh doctor` | Check tools, saved tunnels and legacy SSH access. Changes nothing, and exits 1 if it finds a problem. |
 | `dtssh version` | Print the version. |
 
 ## Environment variables
