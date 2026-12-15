@@ -16,7 +16,7 @@ internal static class DevtunnelCli
 {
     public static string Binary() => Resolve() ?? throw new DtsshException(
         "no trusted devtunnel CLI found; run `dtssh login` to download it, " +
-        "install it from https://aka.ms/devtunnels/download, or set DTSSH_DEVTUNNEL");
+        "install it from https://aka.ms/devtunnels, or set DTSSH_DEVTUNNEL");
 
     internal static string? Resolve(bool includeDefaults = true)
     {
@@ -108,7 +108,7 @@ internal static class DevtunnelCli
         if (!Downloads.TryGetValue(key == "windows/arm64" ? "windows/x64" : key, out var build))
             throw new DtsshException(
                 $"no devtunnel CLI download for {key}; install it from " +
-                "https://aka.ms/devtunnels/download or set DTSSH_DEVTUNNEL");
+                "https://aka.ms/devtunnels or set DTSSH_DEVTUNNEL");
 
         var url = $"https://tunnelsassetsprod.blob.core.windows.net/cli/{CliVersion}/{build.Asset}";
         var dir = Paths.BinDir();
@@ -160,7 +160,7 @@ internal static class DevtunnelCli
                                   e is OperationCanceledException && !ct.IsCancellationRequested)
         {
             throw new DtsshException($"could not install devtunnel {CliVersion}: {e.Message}; " +
-                "install it from https://aka.ms/devtunnels/download or set DTSSH_DEVTUNNEL to a trusted executable");
+                "install it from https://aka.ms/devtunnels or set DTSSH_DEVTUNNEL to a trusted executable");
         }
         finally
         {
