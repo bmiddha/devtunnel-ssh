@@ -78,22 +78,27 @@ if ! curl -fSL --proto '=https' --tlsv1.2 "$base/$asset" -o "$tmp/$asset"; then
   exit 1
 fi
 
-# Verify the checksum when the release publishes SHA256SUMS.txt.
-if curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt" 2>/dev/null; then
-  want="$(awk -v f="$asset" '$2==f || $2=="*"f {print $1}' "$tmp/SHA256SUMS.txt" | head -n1)"
-  if [ -n "$want" ]; then
-    if command -v sha256sum >/dev/null 2>&1; then
-      got="$(sha256sum "$tmp/$asset" | awk '{print $1}')"
-    else
-      got="$(shasum -a 256 "$tmp/$asset" | awk '{print $1}')"
-    fi
-    if [ "$want" != "$got" ]; then
-      echo "error: checksum mismatch for $asset (want $want, got $got)." >&2
-      exit 1
-    fi
-    echo "Checksum OK."
-  fi
+if ! curl -fsSL --proto '=https' --tlsv1.2 "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"; then
+  echo "error: could not download $base/SHA256SUMS.txt." >&2
+  exit 1
 fi
+want="$(awk -v f="$asset" '{ sub(/\r$/, "") }
+  NF == 2 && ($2 == f || $2 == "*" f) && length($1) == 64 && $1 ~ /^[[:xdigit:]]+$/ {print tolower($1)}
+' "$tmp/SHA256SUMS.txt")"
+if ! [[ "$want" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "error: expected exactly one SHA-256 checksum for $asset in SHA256SUMS.txt." >&2
+  exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+  got="$(sha256sum "$tmp/$asset" | awk '{print $1}')"
+else
+  got="$(shasum -a 256 "$tmp/$asset" | awk '{print $1}')"
+fi
+if [ "$want" != "$got" ]; then
+  echo "error: checksum mismatch for $asset (want $want, got $got)." >&2
+  exit 1
+fi
+echo "Checksum OK."
 
 install -m755 "$tmp/$asset" "$prefix/dtssh"
 echo "Installed: $prefix/dtssh"

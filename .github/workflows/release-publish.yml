@@ -125,6 +125,8 @@ jobs:
     permissions:
       contents: write
       actions: read
+      id-token: write
+      attestations: write
     steps:
       - name: 📥 Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -160,6 +162,14 @@ jobs:
           ls -la
           sha256sum dtssh-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Attest release binaries and checksums
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/dtssh-*
+            dist/SHA256SUMS.txt
+          create-storage-record: false
 
       - name: 🎉 Create GitHub release
         env:
