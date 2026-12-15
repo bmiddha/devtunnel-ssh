@@ -56,7 +56,7 @@ public sealed class RelayPolicyTests
         Environment.SetEnvironmentVariable("DTSSH_FAKE_FAIL", "port");
         var error = await Assert.ThrowsAsync<DtsshException>(() =>
             DevtunnelCli.CreateAsync(2222, null, ["dtssh"], "test"));
-        Assert.Contains("port create", error.Message);
+        Assert.Contains("could not add port", error.Message);
         Assert.Equal(["create", "port", "delete"], scope.Calls());
         Assert.Equal("other.usw2", Assert.Single(SimulationState.Load(scope.StatePath).Tunnels).TunnelId);
     }

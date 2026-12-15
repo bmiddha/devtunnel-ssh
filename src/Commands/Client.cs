@@ -626,7 +626,7 @@ internal static class ConfigCommand
         var tunnelId = f.Arg(0);
         if (string.IsNullOrEmpty(tunnelId) || args.Any(a => a is "-h" or "--help"))
         {
-            Console.Error.WriteLine("usage: dtssh config <tunnel-id> [--alias NAME]\nPrints the ssh_config block of an existing pairing. Use `dtssh pair` to create or change one.");
+            Console.Error.WriteLine("usage: dtssh config <tunnel-id> [--alias NAME]\nPrints the ssh_config block of an existing verified pairing. Use `dtssh pair` to create or change one.");
             return Task.FromResult(string.IsNullOrEmpty(tunnelId) ? 2 : 0);
         }
         SshInput.TunnelId(tunnelId);

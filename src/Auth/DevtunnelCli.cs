@@ -15,8 +15,8 @@ namespace Dtssh.Auth;
 internal static class DevtunnelCli
 {
     public static string Binary() => Resolve() ?? throw new DtsshException(
-        "trusted devtunnel CLI not found; run `dtssh login` (auto-downloads it), " +
-        "install from https://aka.ms/devtunnels/download, or set DTSSH_DEVTUNNEL");
+        "no trusted devtunnel CLI found; run `dtssh login` to download it, " +
+        "install it from https://aka.ms/devtunnels/download, or set DTSSH_DEVTUNNEL");
 
     internal static string? Resolve(bool includeDefaults = true)
     {
@@ -107,7 +107,7 @@ internal static class DevtunnelCli
         // Microsoft ships only the x64 CLI for Windows; ARM64 runs it under emulation.
         if (!Downloads.TryGetValue(key == "windows/arm64" ? "windows/x64" : key, out var build))
             throw new DtsshException(
-                $"no devtunnel CLI download available for {key}; install manually from " +
+                $"no devtunnel CLI download for {key}; install it from " +
                 "https://aka.ms/devtunnels/download or set DTSSH_DEVTUNNEL");
 
         var url = $"https://tunnelsassetsprod.blob.core.windows.net/cli/{CliVersion}/{build.Asset}";
@@ -124,7 +124,7 @@ internal static class DevtunnelCli
         // One download at a time: Windows can't replace a devtunnel.exe another process runs.
         await using var gate = await LockAsync(lockPath, ct).ConfigureAwait(false);
         if (!replace && TrustedBinary(dest) is { } ready) return ready;
-        Console.Error.WriteLine($"dtssh: no trusted devtunnel CLI found — downloading official build for {key}...");
+        Console.Error.WriteLine($"dtssh: no trusted devtunnel CLI found; downloading devtunnel {CliVersion} for {key}...");
         Log.Debugf("download: fetching devtunnel CLI from {0} -> {1}", url, dest);
 
         var tmp = Path.Combine(dir, "devtunnel-dl-" + Guid.NewGuid().ToString("N"));
@@ -160,7 +160,7 @@ internal static class DevtunnelCli
                                   e is OperationCanceledException && !ct.IsCancellationRequested)
         {
             throw new DtsshException($"could not install devtunnel {CliVersion}: {e.Message}; " +
-                "install devtunnel manually from https://aka.ms/devtunnels/download or set DTSSH_DEVTUNNEL to a trusted executable");
+                "install it from https://aka.ms/devtunnels/download or set DTSSH_DEVTUNNEL to a trusted executable");
         }
         finally
         {
@@ -265,7 +265,7 @@ internal static class DevtunnelCli
         using var zip = ZipFile.OpenRead(zipPath);
         var entry = zip.Entries.FirstOrDefault(e =>
             Path.GetFileName(e.FullName) == "devtunnel" && !e.FullName.EndsWith('/'))
-            ?? throw new InvalidDataException("devtunnel binary not found inside downloaded zip");
+            ?? throw new InvalidDataException("the downloaded zip has no devtunnel binary");
         using var src = entry.Open();
         using var outFile = Paths.CreatePrivateFile(dest);
         src.CopyTo(outFile);
@@ -297,7 +297,7 @@ internal static class DevtunnelCli
         var r = await Proc.RunAsync(binary, new[] { "token", tunnelId, "--scopes", scope, "-j" }, ct)
             .ConfigureAwait(false);
         if (!r.Ok)
-            throw new DtsshException($"issue {scope} token for {tunnelId}{Detail(r)}");
+            throw new DtsshException($"could not get a {scope} token for tunnel {tunnelId}{Detail(r)}");
 
         try
         {
@@ -339,7 +339,7 @@ internal static class DevtunnelCli
     {
         SshInput.TunnelId(tunnelId);
         var r = await Proc.RunAsync(binary ?? Binary(), new[] { "show", tunnelId, "-j" }, ct).ConfigureAwait(false);
-        if (!r.Ok) throw new DtsshException($"devtunnel show failed for {tunnelId}{Detail(r)}; check your account and connection");
+        if (!r.Ok) throw new DtsshException($"could not look up tunnel {tunnelId}{Detail(r)}; check your account and connection");
         var tunnel = ParseTunnel(r.Stdout) ?? ParseSkippingText(r.Stdout, ParseTunnel, redact: true)
             ?? throw new DtsshException($"could not parse tunnel details for {tunnelId}");
         SshInput.TunnelId(FullId(tunnel));
@@ -350,14 +350,14 @@ internal static class DevtunnelCli
     {
         SshInput.TunnelId(tunnelId);
         var r = await Proc.RunAsync(Binary(), new[] { "delete", tunnelId, "-f" }, ct).ConfigureAwait(false);
-        if (!r.Ok) throw new DtsshException($"devtunnel delete {tunnelId}{Detail(r)}");
+        if (!r.Ok) throw new DtsshException($"could not delete tunnel {tunnelId}{Detail(r)}");
     }
 
     public static async Task<IReadOnlyList<CliTunnel>> ListByLabelAsync(string label, CancellationToken ct = default)
     {
         var listing = await ListWithStatusAsync(label, ct).ConfigureAwait(false);
         if (!listing.Complete)
-            throw new DtsshException("incomplete devtunnel list reply; retry before relying on the results");
+            throw new DtsshException("devtunnel returned an incomplete list; retry");
         return listing.Tunnels;
     }
 
@@ -386,7 +386,7 @@ internal static class DevtunnelCli
         var r = await Proc.RunAsync(Binary(),
             new[] { "list", "--labels", label, "-j" }, ct).ConfigureAwait(false);
         if (!r.Ok)
-            throw new DtsshException($"devtunnel list failed{Detail(r)} (are you logged in? run `dtssh login`)");
+            throw new DtsshException($"could not list tunnels{Detail(r)} (are you logged in? run `dtssh login`)");
         var trimmed = r.StdoutTrim;
         if (trimmed.Length == 0) return new Listing([], false);
         // A normal first-run banner precedes a whole reply, not a recovered fragment.
@@ -468,7 +468,7 @@ internal static class DevtunnelCli
             try { await DeleteAsync(id, cleanup.Token).ConfigureAwait(false); }
             catch (Exception e) when (e is DtsshException or OperationCanceledException or IOException or System.ComponentModel.Win32Exception)
             {
-                Console.Error.WriteLine($"dtssh: could not delete the new tunnel; check `devtunnel delete {id}`");
+                Console.Error.WriteLine($"dtssh: could not delete the new tunnel; run `devtunnel delete {id}`");
             }
             throw;
         }
@@ -484,7 +484,7 @@ internal static class DevtunnelCli
         if (!string.IsNullOrEmpty(description)) { args.Add("--description"); args.Add(description!); }
 
         var r = await Proc.RunAsync(Binary(), args, ct).ConfigureAwait(false);
-        if (!r.Ok) throw new DtsshException($"devtunnel create{Detail(r)}");
+        if (!r.Ok) throw new DtsshException($"could not create a tunnel{Detail(r)}");
         var t = ParseTunnel(r.Stdout) ?? ParseSkippingText(r.Stdout, ParseTunnel)
             ?? throw new DtsshException("could not parse created tunnel id");
         var id = FullId(t);
@@ -498,7 +498,7 @@ internal static class DevtunnelCli
         SshInput.TunnelId(tunnelId);
         var result = await Proc.RunAsync(Binary(),
             new[] { "update", tunnelId, "--description", description, "-j" }, ct).ConfigureAwait(false);
-        if (!result.Ok) throw new DtsshException($"devtunnel update failed{Detail(result)}");
+        if (!result.Ok) throw new DtsshException($"could not update tunnel {tunnelId}{Detail(result)}");
     }
 
     public static async Task PortCreateAsync(string tunnelId, int port, CancellationToken ct = default)
@@ -508,7 +508,7 @@ internal static class DevtunnelCli
         var r = await Proc.RunAsync(Binary(),
             new[] { "port", "create", tunnelId, "-p", port.ToString(), "--protocol", "auto" }, ct)
             .ConfigureAwait(false);
-        if (!r.Ok) throw new DtsshException($"devtunnel port create {tunnelId} :{port}{Detail(r)}");
+        if (!r.Ok) throw new DtsshException($"could not add port {port} to tunnel {tunnelId}{Detail(r)}");
     }
 
     // The CLI may report the cluster apart from the name.
