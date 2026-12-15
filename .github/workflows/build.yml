@@ -24,10 +24,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: "26"
           package-manager-cache: false
@@ -37,6 +37,27 @@ jobs:
 
       - name: Typecheck scripts
         run: npm --prefix scripts run typecheck
+
+  # The test project builds the fake devtunnel CLI as a fixture.
+  tests:
+    name: 🧪 tests (${{ matrix.os }})
+    if: ${{ inputs.ref == '' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-15, windows-2022]
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: ⚙️ Set up .NET 10 SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: 🧪 Run managed tests
+        run: dotnet test tests/Dtssh.Tests/Dtssh.Tests.csproj -c Release -p:PublishAot=false
 
   build:
     name: 🏗️ ${{ matrix.rid }}
@@ -52,12 +73,12 @@ jobs:
           - { os: windows-11-arm,   rid: win-arm64 }
     steps:
       - name: 📥 Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
 
       - name: ⚙️ Set up .NET 10 SDK
-        uses: actions/setup-dotnet@v6
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: "10.0.x"
 
@@ -91,8 +112,27 @@ jobs:
             chmod +x "dist/dtssh-${{ matrix.rid }}"
           fi
 
+      # Option parsing in the trimmed native binary, checked before any setup can run.
+      # An explicit ref older than a harness skips that harness; branch CI always runs both.
+      - name: 🧪 Smoke-test the native binary
+        shell: bash
+        env:
+          RID: ${{ matrix.rid }}
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          exe="dist/dtssh-$RID"
+          if [ -f "$exe.exe" ]; then exe="$exe.exe"; fi
+          for t in HostOptions ServiceInstall; do
+            if [ -n "$REF" ] && ! grep -qF -- '--cli-smoke' "tests/$t/Program.cs" 2>/dev/null; then
+              echo "::warning::$t has no --cli-smoke harness at this ref; skipped"
+              continue
+            fi
+            dotnet run --project "tests/$t" -c Release -- --cli-smoke "$exe"
+          done
+
       - name: ⬆️ Upload binary artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dtssh-${{ matrix.rid }}
           path: dist/*
