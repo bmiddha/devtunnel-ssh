@@ -85,7 +85,7 @@ internal sealed class TestScope : IDisposable
     {
         Assert.True(File.Exists(Binary()), "Missing dtssh build: " + Binary());
         Assert.True(File.Exists(FakeCli()), "Missing fake CLI build: " + FakeCli());
-        return await Execute(Binary(), args, new Dictionary<string, string>
+        var environment = new Dictionary<string, string>
         {
             ["DTSSH_HOME"] = Home(role),
             ["DTSSH_SSH_CONFIG"] = Config(role),
@@ -97,11 +97,16 @@ internal sealed class TestScope : IDisposable
             ["DTSSH_FAKE_FAIL"] = FailOperations,
             ["DTSSH_DEBUG"] = "1",
             ["DTSSH_DIRECT"] = "",
-        });
+        };
+        if (SearchPath is not null) environment["PATH"] = SearchPath;
+        return await Execute(Binary(), args, environment);
     }
 
     // Comma-separated fake CLI operations that should fail, such as "list".
     public string FailOperations { get; set; } = "";
+
+    // PATH for dtssh, to hide a tool such as ssh; null keeps the test runner's.
+    public string? SearchPath { get; set; }
 
     public void RemoveTunnel(string id)
     {
@@ -202,4 +207,5 @@ internal sealed record ProcessResult(int Code, string Output, string Error)
 {
     public void Succeeded() => Assert.True(Code == 0, $"exit={Code}\nstdout:\n{Output}\nstderr:\n{Error}");
     public void Failed() => Assert.True(Code != 0, $"unexpected success:\n{Output}\n{Error}");
+    public void Exited(int code) => Assert.True(Code == code, $"exit={Code}, expected {code}\nstdout:\n{Output}\nstderr:\n{Error}");
 }
