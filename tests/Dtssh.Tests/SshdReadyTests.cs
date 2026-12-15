@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using Dtssh.Commands;
 using Dtssh.Infra;
 using Dtssh.Ssh;
@@ -9,6 +10,9 @@ namespace Dtssh.Tests;
 
 public sealed class SshdReadyTests
 {
+    [DllImport("libc")]
+    private static extern int kill(int pid, int signal);
+
     [Theory]
     [InlineData(2)]
     [InlineData(15)]
@@ -17,10 +21,52 @@ public sealed class SshdReadyTests
         if (OperatingSystem.IsWindows()) return;
         using var child = Process.Start(new ProcessStartInfo(TestScope.FakeCli(),
             ["--signal-test", TestScope.Binary(), signal.ToString()])
-            { UseShellExecute = false, RedirectStandardError = true })!;
+            { UseShellExecute = false, RedirectStandardError = true, RedirectStandardOutput = true })!;
         var errors = child.StandardError.ReadToEndAsync();
-        await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(25));
+        var group = child.StandardOutput.ReadLineAsync();
+        try
+        {
+            // An orphaned supervisor can keep stderr open even after the fixture exits.
+            await Task.WhenAll(child.WaitForExitAsync(), errors, group).WaitAsync(TimeSpan.FromSeconds(25));
+        }
+        catch (TimeoutException)
+        {
+            if (group.IsCompletedSuccessfully && int.TryParse(await group, out var pid) && pid > 1)
+                kill(-pid, 9);
+            if (!child.HasExited) child.Kill();
+            throw;
+        }
         Assert.True(child.ExitCode == 0, await errors);
+    }
+
+    [Fact]
+    public async Task UnixSupervisorStopsTheWholeListenerTree()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        using var supervisor = Process.Start(new ProcessStartInfo(TestScope.Binary(),
+            ["__supervise", "--ps", "--", "/bin/sh", "-c", "/bin/sleep 60 & echo ready >&2; wait"])
+        {
+            UseShellExecute = false, RedirectStandardInput = true,
+            RedirectStandardOutput = true, RedirectStandardError = true,
+        })!;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        try
+        {
+            Assert.Equal("ready", await supervisor.StandardError.ReadLineAsync().WaitAsync(timeout.Token));
+            supervisor.StandardInput.Close();
+            await supervisor.WaitForExitAsync(timeout.Token);
+            // The grandchild inherits stderr. EOF proves it didn't survive its parent.
+            Assert.Empty(await supervisor.StandardError.ReadToEndAsync().WaitAsync(timeout.Token));
+            Assert.Equal(0, supervisor.ExitCode);
+        }
+        finally
+        {
+            if (!supervisor.HasExited || timeout.IsCancellationRequested)
+            {
+                if (supervisor.Id > 1) kill(-supervisor.Id, 9);
+                if (!supervisor.HasExited) supervisor.Kill();
+            }
+        }
     }
 
     [Fact]

@@ -99,6 +99,7 @@ internal static class Program
         {
             RedirectStandardInput = true, RedirectStandardOutput = true, UseShellExecute = false,
         })!;
+        Console.WriteLine(supervisor.Id);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
         try
         {
@@ -124,7 +125,14 @@ internal static class Program
         finally
         {
             supervisor.StandardInput.Close();
-            await supervisor.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(6));
+            try { await supervisor.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(6)); }
+            catch (TimeoutException)
+            {
+                // The supervisor isolated its own group with setsid, outside the fixture's.
+                if (supervisor.Id > 1) kill(-supervisor.Id, 9);
+                if (!supervisor.HasExited) supervisor.Kill();
+                throw;
+            }
         }
     }
 
