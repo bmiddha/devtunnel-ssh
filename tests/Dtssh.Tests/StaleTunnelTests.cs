@@ -417,6 +417,181 @@ public sealed class StaleTunnelTests
     private static List<(string, string)> Pairings() =>
         SshConfigFile.List().Select(e => (e.Alias, e.TunnelId)).Order().ToList();
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task SkippedMetadataDoesNotVacateASavedTunnel(bool legacy, bool pairedSpare)
+    {
+        using var scope = new TestScope();
+        scope.AddHost("old.usw2", TestScope.Key(1), "dt-build");
+        (await scope.Run("client", "discover")).Succeeded();
+        if (pairedSpare)
+        {
+            scope.AddHost("other.usw2", TestScope.Key(2), "DT-BUILD");
+            (await scope.Run("client", "pair", "other.usw2", "--host-key",
+                SshPublicKey.Parse(TestScope.Key(2)).Fingerprint, "--alias", "spare")).Succeeded();
+        }
+        scope.UseRole("client");
+        var state = SimulationState.Load(scope.StatePath);
+        var description = JsonEncodedText.Encode(legacy ? OldTunnel("old.usw2").Description : "ordinary text");
+        var count = legacy ? "" : ",\"hostConnections\":1";
+        var old = $$"""{"tunnelId":"old","clusterId":"usw2","description":"{{description}}"{{count}}}""";
+        var other = HostRow("other.usw2", 1, alias: "DT-BUILD", key: 2);
+        var next = HostRow("new.usw2", 1, alias: "dt-build");
+        var independent = HostRow("lab.usw2", 1, alias: "dt-lab", key: 3);
+        foreach (var reply in new[] { $"[{old},{other},{next},{independent}]", $"[{independent},{next},{other},{old}]" })
+        {
+            state.ListReply = reply;
+            state.Save(scope.StatePath);
+            var before = Snapshot(scope.Home("client"));
+            var listed = await scope.Run("client", "discover", "--list");
+            listed.Failed();
+            Assert.DoesNotContain("available dt-build ", listed.Output);
+            AssertListed(listed, "dt-lab", "lab.usw2");
+            Assert.Contains("old.usw2 is still listed", listed.Error);
+            AssertRedacted(listed);
+            Assert.Equal(before, Snapshot(scope.Home("client")));
+            var setup = await scope.Run("client", "discover");
+            setup.Failed();
+            Assert.Contains("old.usw2 is still listed", setup.Error);
+            AssertRedacted(setup);
+            Assert.Contains(("dt-build", "old.usw2"), Pairings());
+            Assert.Contains(("dt-lab", "lab.usw2"), Pairings());
+            Assert.Contains((pairedSpare ? "spare" : "DT-BUILD-other", "other.usw2"), Pairings());
+            Assert.DoesNotContain(Pairings(), p => p.Item2 == "new.usw2");
+        }
+
+        // A skipped bare ID is still uncertain, even with zero connections. A qualified
+        // explicit zero permits the move, but the skipped record itself is never paired.
+        string Offline(string id) => $$"""{"tunnelId":"{{id}}","description":"{{description}}","hostConnections":0}""";
+        state.ListReply = $"[{next},{Offline("old")},{other}]";
+        state.Save(scope.StatePath);
+        var uncertain = await scope.Run("client", "discover");
+        uncertain.Failed();
+        Assert.Contains("missing cluster", uncertain.Error);
+        Assert.Contains(("dt-build", "old.usw2"), Pairings());
+        state.ListReply = $"[{next},{Offline("old.usw2")},{other}]";
+        state.Save(scope.StatePath);
+        var moved = await scope.Run("client", "discover");
+        moved.Failed(); // Still warns about skipped metadata.
+        Assert.Contains("updated  dt-build", moved.Output);
+        Assert.Contains(("dt-build", "new.usw2"), Pairings());
+        Assert.DoesNotContain(Pairings(), p => p.Item2 == "old.usw2");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DistinctBareSiblingGetsAFreshNameWithoutReplacingASavedCluster(bool bareFirst)
+    {
+        using var scope = new TestScope();
+        scope.AddHost("one.usw2", TestScope.Key(1), "dt-build");
+        (await scope.Run("client", "discover")).Succeeded();
+        scope.UseRole("client");
+        var one = HostRow("one.usw2", 1, alias: "dt-build");
+        var two = HostRow("two", 1, alias: "dt-build", key: 2);
+        var state = SimulationState.Load(scope.StatePath);
+        state.ListReply = bareFirst ? $"[{two},{one}]" : $"[{one},{two}]";
+        state.Save(scope.StatePath);
+        for (var run = 0; run < 2; run++)
+        {
+            var listed = await scope.Run("client", "discover", "--list");
+            listed.Succeeded();
+            AssertListed(listed, "dt-build", "one.usw2");
+            AssertListed(listed, "dt-build-two", "two");
+            (await scope.Run("client", "discover")).Succeeded();
+            Assert.Equal(new[] { ("dt-build", "one.usw2"), ("dt-build-two", "two") }, Pairings());
+            Assert.Equal(TestScope.Key(1), SshConfigFile.PinnedKey("dt-build").key);
+            Assert.Equal(TestScope.Key(2), SshConfigFile.PinnedKey("dt-build-two").key);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task MovingOneBindingKeepsTheOtherForAnOfflineTunnel(bool spareFirst, bool newFirst)
+    {
+        using var scope = new TestScope();
+        scope.AddHost("old.usw2", TestScope.Key(1), "dt-box");
+        foreach (var alias in spareFirst ? new[] { "spare", "dt-build" } : new[] { "dt-build", "spare" })
+            (await scope.Run("client", "pair", "old.usw2", "--alias", alias, "--host-key",
+                SshPublicKey.Parse(TestScope.Key(1)).Fingerprint)).Succeeded();
+        scope.UseRole("client");
+        var old = HostRow("old.usw2", 0, alias: "dt-box");
+        var next = HostRow("new.usw2", 1, alias: "dt-build");
+        new SimulationState { ListReply = newFirst ? $"[{next},{old}]" : $"[{old},{next}]" }.Save(scope.StatePath);
+        for (var run = 0; run < 2; run++)
+        {
+            var listed = await scope.Run("client", "discover", "--list");
+            listed.Succeeded();
+            AssertListed(listed, "spare", "old.usw2");
+            AssertListed(listed, "dt-build", "new.usw2");
+            (await scope.Run("client", "discover")).Succeeded();
+            Assert.Equal(new[] { ("dt-build", "new.usw2"), ("spare", "old.usw2") }, Pairings());
+            Assert.False(SshConfigFile.PinnedKey("dt-box").ok);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task UnterminatedBindingDoesNotReleaseTheOfflineTunnel(bool newFirst)
+    {
+        using var scope = new TestScope();
+        scope.AddHost("old.usw2", TestScope.Key(1), "dt-box");
+        (await scope.Run("client", "pair", "old.usw2", "--alias", "dt-build", "--host-key",
+            SshPublicKey.Parse(TestScope.Key(1)).Fingerprint)).Succeeded();
+        scope.UseRole("client");
+        var path = scope.Config("client");
+        File.WriteAllText(path, File.ReadAllText(path).Replace("# <<< dtssh dt-build <<<\n", ""));
+        var config = File.ReadAllBytes(path);
+        var pins = File.ReadAllBytes(SshConfigFile.KnownHostsPath());
+        var old = HostRow("old.usw2", 0, alias: "dt-box");
+        var next = HostRow("new.usw2", 1, alias: "dt-build");
+        new SimulationState { ListReply = newFirst ? $"[{next},{old}]" : $"[{old},{next}]" }.Save(scope.StatePath);
+        for (var run = 0; run < 2; run++)
+        {
+            var listed = await scope.Run("client", "discover", "--list");
+            var result = await scope.Run("client", "discover");
+            listed.Failed();
+            Assert.Equal(("refused", "dt-build"), Shown(listed, "new.usw2"));
+            Assert.Contains("unterminated managed SSH block", listed.Error);
+            result.Failed();
+            Assert.Contains("unterminated managed SSH block", result.Error);
+            Assert.Equal(config, File.ReadAllBytes(path));
+            Assert.Equal(pins, File.ReadAllBytes(SshConfigFile.KnownHostsPath()));
+            Assert.Equal(new[] { ("dt-build", "old.usw2") }, Pairings());
+        }
+    }
+
+    [Fact]
+    public async Task FailedMoveAfterPreviewDoesNotInstallADependentAlias()
+    {
+        using var scope = new TestScope();
+        using var cli = scope.InProcess("client");
+        var key = TestScope.Key(1);
+        (scope.Entry("dt-build", key) with { TunnelId = "old.usw2" }).Install();
+        var config = File.ReadAllBytes(scope.Config("client"));
+        var hosts = new[]
+        {
+            new Discover.Host("old.usw2", new Discover.Meta("dt-box", 2222, "testuser", key, ""), 0),
+            new Discover.Host("new.usw2", new Discover.Meta("dt-build", 2222, "testuser", key, ""), 1),
+        };
+        var plan = DiscoverCommand.Plan(hosts, Discover.Resolve(hosts).resolved);
+        Assert.Contains(plan, p => p.Step == DiscoverCommand.Step.SetUp && p.R.Alias == "dt-box");
+
+        // Losing the pin after planning makes the move fail at execution time.
+        File.WriteAllText(SshConfigFile.KnownHostsPath(), "");
+        Assert.Equal(1, await DiscoverCommand.SetUpAsync(plan, "client", true, 0, default));
+        Assert.Equal(config, File.ReadAllBytes(scope.Config("client")));
+        Assert.Empty(File.ReadAllBytes(SshConfigFile.KnownHostsPath()));
+        Assert.Equal(new[] { ("dt-build", "old.usw2") }, Pairings());
+    }
+
     // A claim that would be refused (another key, or no pin to compare) never releases the
     // pairing it claims, so the offline tunnel keeps its one pairing and gets no second one.
     [Theory]

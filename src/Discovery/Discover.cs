@@ -62,8 +62,10 @@ internal static class Discover
         }
     }
 
-    // A discovered, connectable dtssh tunnel.
-    public sealed record Host(string TunnelId, Meta Meta, int? HostConnections)
+    // A skipped tunnel still supplies evidence about an existing route, never a pairing.
+    public record ListedTunnel(string TunnelId, int? HostConnections);
+
+    public sealed record Host(string TunnelId, Meta Meta, int? HostConnections) : ListedTunnel(TunnelId, HostConnections)
     {
         public bool Live => HostConnections > 0;
 
@@ -83,34 +85,37 @@ internal static class Discover
     public sealed record Resolved(string Alias, Host Host, bool Ambiguous, bool Unconfirmed);
 
     // Enumerates dtssh-labelled tunnels and decodes their pairing metadata.
-    public static async Task<(List<Host> hosts, int skipped, bool complete)> ListAsync(CancellationToken ct = default)
+    public static async Task<(List<ListedTunnel> tunnels, int skipped, bool complete)> ListAsync(CancellationToken ct = default)
     {
         var listing = await DevtunnelCli.ListWithStatusAsync(Label, ct).ConfigureAwait(false);
         var complete = listing.Complete;
-        var hosts = new List<Host>();
+        var tunnels = new List<ListedTunnel>();
         var skipped = 0;
         foreach (var t in listing.Tunnels)
         {
-            if (!Meta.TryDecode(t.Description, out var m))
+            var eligible = Meta.TryDecode(t.Description, out var m);
+            if (!eligible)
             {
                 if (string.IsNullOrWhiteSpace(t.Description)) complete = false;
                 Console.Error.WriteLine(Skipped(t));
                 skipped++;
-                continue;
             }
             var id = DevtunnelCli.FullId(t);
             try { SshInput.TunnelId(id); }
             catch (DtsshException)
             {
-                Console.Error.WriteLine("dtssh: skipped a host with an invalid tunnel ID.");
-                complete = false;
+                if (eligible)
+                {
+                    Console.Error.WriteLine("dtssh: skipped a host with an invalid tunnel ID.");
+                    complete = false;
+                }
                 continue;
             }
             if (t.HostConnections < 0) complete = false;
-            hosts.Add(new Host(id, m, t.HostConnections));
+            tunnels.Add(eligible ? new Host(id, m, t.HostConnections) : new ListedTunnel(id, t.HostConnections));
         }
-        Log.Debugf("discover: found {0} dtssh host(s)", hosts.Count);
-        return (hosts, skipped, complete);
+        Log.Debugf("discover: found {0} dtssh host(s)", tunnels.OfType<Host>().Count());
+        return (tunnels, skipped, complete);
     }
 
     // Diagnostics only. Never deserialize a legacy key or accept it for pairing.
