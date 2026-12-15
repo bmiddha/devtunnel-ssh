@@ -250,7 +250,7 @@ Clients log in only with keys in this host's approved list. By default
 (--approval auto) the host adds each client that `dtssh discover` or
 `dtssh request` published on your devtunnel account, checking once a
 minute. That trusts the account: anyone who can sign in to it can log in
-here, as with upstream dtssh. With --approval manual, no client can log in
+here, as in dtssh 0.2.x. With --approval manual, no client can log in
 until you approve it here (`dtssh requests`, `dtssh approve`), and clients
 pair using the host fingerprint printed at startup, which `dtssh host-key`
 also shows. `dtssh revoke` works in both modes, and a revoked key is never

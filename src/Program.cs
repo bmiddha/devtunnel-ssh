@@ -112,7 +112,7 @@ UTILITIES:
     version     Print version.
 
 Automatic approval (the default) trusts your devtunnel account: anyone who can
-sign in to it can log in to its hosts, as with upstream dtssh. No private key
+sign in to it can log in to its hosts, as in dtssh 0.2.x. No private key
 is ever published. See `dtssh host --help` for the stricter manual mode.
 
 EXAMPLES:
