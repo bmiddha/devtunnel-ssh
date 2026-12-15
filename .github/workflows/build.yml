@@ -56,11 +56,13 @@ jobs:
 
       - name: ⚙️ Set up .NET 10 SDK
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
         with:
-          dotnet-version: "10.0.x"
+          global-json-file: global.json
 
       - name: 🧪 Run managed tests
-        run: dotnet test tests/Dtssh.Tests/Dtssh.Tests.csproj -c Release -p:PublishAot=false
+        run: dotnet test tests/Dtssh.Tests/Dtssh.Tests.csproj -c Release
 
       # Offline programs; each skips checks its OS can't run.
       - name: 🧪 Run regression programs
@@ -99,8 +101,10 @@ jobs:
 
       - name: ⚙️ Set up .NET 10 SDK
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
         with:
-          dotnet-version: "10.0.x"
+          global-json-file: global.json
 
       # The prebuilt Apple crypto PAL (libSystem.Security.Cryptography.Native.Apple.a)
       # shipped in the .NET runtime pack force-loads Swift overlay symbols that older
@@ -115,8 +119,11 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
 
+      - name: Restore locked dependencies
+        run: dotnet restore Dtssh.csproj --locked-mode -r ${{ matrix.rid }} -p:PublishAot=true
+
       - name: 📦 Publish (NativeAOT, ${{ matrix.rid }})
-        run: dotnet publish -c Release -r ${{ matrix.rid }} -p:PublishAot=true
+        run: dotnet publish -c Release -r ${{ matrix.rid }} -p:PublishAot=true --no-restore
 
       # Collect the single native binary under a per-RID name so the six
       # matrix uploads don't collide.

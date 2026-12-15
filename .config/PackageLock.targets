@@ -1,0 +1,12 @@
+<Project>
+  <PropertyGroup>
+    <NuGetLockFilePath Condition="'$(NuGetLockFilePath)' == ''">packages.lock.json</NuGetLockFilePath>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <RestoreLockedMode Condition="'$(CI)' == 'true'">true</RestoreLockedMode>
+  </PropertyGroup>
+
+  <!-- NuGet can create a missing lock file even in locked mode. -->
+  <Target Name="RequirePackageLock" BeforeTargets="CollectPackageReferences" Condition="'$(RestoreLockedMode)' == 'true'">
+    <Error Condition="!Exists('$(NuGetLockFilePath)')" Text="Locked restore requires $(NuGetLockFilePath)." />
+  </Target>
+</Project>

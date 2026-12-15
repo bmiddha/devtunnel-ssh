@@ -22,8 +22,8 @@
       groupName: "GitHub Actions",
     },
     {
-      description: "Keep the global.json SDK pin and the setup-dotnet channel in one PR",
-      matchDepNames: ["dotnet-sdk", ".NET SDK"],
+      description: "Keep the global.json SDK pin separate from NuGet updates",
+      matchDepNames: ["dotnet-sdk"],
       groupName: ".NET SDK",
       groupSlug: "dotnet-sdk",
     },
@@ -39,18 +39,6 @@
   ],
 
   customManagers: [
-    {
-      customType: "regex",
-      description: "Update the .NET SDK release channel used by setup-dotnet",
-      managerFilePatterns: ["/^\\.github/workflows/[^/]+\\.ya?ml$/"],
-      matchStrings: [
-        "dotnet-version:\\s*[\"'](?<currentValue>\\d+\\.\\d+)\\.x[\"']",
-      ],
-      depNameTemplate: ".NET SDK",
-      packageNameTemplate: "dotnet-sdk",
-      datasourceTemplate: "custom.dotnet-release-channels",
-      versioningTemplate: "loose",
-    },
     {
       customType: "regex",
       description: "Update portable OpenSSH Win64 release and checksum",
@@ -78,13 +66,6 @@
   ],
 
   customDatasources: {
-    "dotnet-release-channels": {
-      defaultRegistryUrlTemplate:
-        "https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json",
-      transformTemplates: [
-        "{\"releases\": $map($lookup($, 'releases-index')[$lookup($, 'support-phase') != 'preview'], function($release) { {\"version\": $lookup($release, 'channel-version'), \"releaseTimestamp\": $lookup($release, 'latest-release-date'), \"sourceUrl\": \"https://github.com/dotnet/sdk\"} }), \"sourceUrl\": \"https://github.com/dotnet/sdk\"}",
-      ],
-    },
     "win32-openssh-win64": {
       defaultRegistryUrlTemplate:
         "https://api.github.com/repos/PowerShell/Win32-OpenSSH/releases?per_page=100",
