@@ -171,19 +171,26 @@ internal static class DevtunnelCli
 
         DtsshException UnsafeBinDir()
         {
-            var bad = OperatingSystem.IsWindows() ? null : Paths.UnsafeAncestor(dir);
-            if (bad is null)
+            if (OperatingSystem.IsWindows())
                 return new($"cannot install devtunnel in {dir}; check directory ownership and write permissions or set DTSSH_DEVTUNNEL to a trusted executable");
-            var owner = OperatingSystem.IsWindows() ? null : Paths.OwnerId(bad);
+            const string alternatives = "set DTSSH_HOME to a private directory or DTSSH_DEVTUNNEL to a trusted executable";
+            if (Paths.UnsafeAncestor(dir) is not { } bad)
+                return new($"cannot install devtunnel in {dir}; {alternatives}");
+            var owner = Paths.OwnerId(bad);
             if (owner != Paths.CurrentUserId())
-                return new($"cannot install devtunnel in {dir}: other users can modify {bad} (owned by uid {owner?.ToString() ?? "unknown"}); " +
-                    "set DTSSH_HOME to a private directory or DTSSH_DEVTUNNEL to a trusted executable");
-            var fix = "chmod go-w " + ShellQuote(bad);
-            // Where the repair didn't run, a copy others could replace would become trusted once the
-            // directory is fixed. Remove only that file, or the link standing in for bin.
-            var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Paths.CacheRoot()));
-            if (bad == root || bad == Path.Combine(root, "bin"))
-                fix += " && rm -f " + ShellQuote(new DirectoryInfo(dir).LinkTarget is null ? ManagedPath() : dir);
+                return new($"cannot install devtunnel in {dir}: other users can modify {bad} (owned by uid {owner?.ToString() ?? "unknown"}); {alternatives}");
+            var bin = Path.GetFullPath(dir);
+            var root = Path.GetDirectoryName(bin)!;
+            string fix;
+            if (bad == root || bad == bin)
+            {
+                // Check bin at recovery time, after its parent is private. DTSSH_HOME may be
+                // the user's home, so never remove a whole directory or follow a replaced bin.
+                var sealRoot = bad == root ? "chmod go-w \"$d\" && " : "";
+                fix = $"(d={ShellQuote(root)} && {sealRoot}if [ -L \"$d/bin\" ]; then rm -f \"$d/bin\"; " +
+                    "elif [ -d \"$d/bin\" ]; then chmod go-w \"$d/bin\" && rm -f \"$d/bin/devtunnel\"; fi)";
+            }
+            else fix = "chmod go-w " + ShellQuote(bad);
             return new($"cannot install devtunnel in {dir}: other users can modify {bad}; run `{fix}` or set DTSSH_DEVTUNNEL to a trusted executable");
         }
     }

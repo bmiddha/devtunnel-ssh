@@ -36,11 +36,14 @@ for `devtunnel`, then downloads it if needed. Set `DTSSH_DEVTUNNEL` to
 override lookup with an absolute path. Use a regular executable in a directory
 that only you or system administrators can modify. Links and their targets
 must both be trusted. Linux private user groups (local files or NSS) are
-supported. On Linux, dtssh removes group write from its own directories,
-deletes the old copy and downloads a fresh one; downloads run one at a time.
-Elsewhere, or when anyone can write there, it stops and names the commands to
-run. On macOS, dtssh skips group-writable Homebrew paths and uses its own
-download instead.
+supported. On Linux x64 and arm64, dtssh removes group write from its own
+directories, deletes the old copy and downloads a fresh one. Downloads run
+one at a time.
+On other Unix systems, or when anyone can write there, dtssh stops. If it
+prints a repair command, run the whole command before retrying. If dtssh
+can't verify the parent directories, set `DTSSH_HOME` to a private directory
+or `DTSSH_DEVTUNNEL` to a trusted executable instead. On macOS, dtssh skips
+group-writable Homebrew paths and uses its own download instead.
 
 ## Use it
 

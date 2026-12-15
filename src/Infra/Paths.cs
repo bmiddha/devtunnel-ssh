@@ -359,7 +359,8 @@ internal static class Paths
 
     internal static uint CurrentUserId() => GetEffectiveUserId();
 
-    // The outermost existing directory on dir's path that other users could modify.
+    // Only suggest fixing the outermost writable directory if its parents, including
+    // any link targets, prevent others from replacing it.
     [UnsupportedOSPlatform("windows")]
     internal static string? UnsafeAncestor(string dir)
     {
@@ -370,10 +371,11 @@ internal static class Paths
         chain.Reverse();
         try
         {
-            return chain.FirstOrDefault(d => d.LinkTarget is null &&
-                !UnixOwnerOnlyWrites(d.FullName, ancestor: d.FullName != leaf))?.FullName;
+            var bad = chain.FirstOrDefault(d => d.LinkTarget is null &&
+                !UnixOwnerOnlyWrites(d.FullName, ancestor: d.FullName != leaf));
+            return bad is not null && SafeAncestors(bad.Parent, 0) ? bad.FullName : null;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException) { return null; }
     }
 
     // macOS ACLs can grant writes the mode hides. Recheck them on any inode or metadata change.
