@@ -40,7 +40,7 @@ Run these on the machine you connect from.
 | `dtssh identity` | Show this client's public key and fingerprint. |
 | `dtssh list` | List this client's aliases. |
 | `dtssh remove <alias>` | Remove an alias and its pinned host key. The client key stays. |
-| `dtssh config <tunnel-id>` | Print the SSH config block of an existing pairing. |
+| `dtssh config <tunnel-id>` | Print the SSH config block of an existing verified pairing. |
 | `dtssh connect <alias> [ssh args...]` | Run `ssh` with the alias. |
 | `dtssh proxy` | The `ProxyCommand` that `discover` and `pair` write to your SSH config. |
 

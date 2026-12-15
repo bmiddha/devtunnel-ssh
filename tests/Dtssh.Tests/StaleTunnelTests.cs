@@ -75,11 +75,11 @@ public sealed class StaleTunnelTests
 
         var requests = await scope.Run("host", "requests");
         requests.Failed();
-        Assert.Contains("devtunnel list failed: simulated failure: list (are you logged in?", requests.Error);
+        Assert.Contains("could not list tunnels: simulated failure: list (are you logged in?", requests.Error);
         var pair = await scope.Run("client", "pair", "host-one.usw2", "--host-key",
             SshPublicKey.Parse(TestScope.Key(1)).Fingerprint);
         pair.Failed();
-        Assert.Contains("devtunnel show failed for host-one.usw2: simulated failure: show;", pair.Error);
+        Assert.Contains("could not look up tunnel host-one.usw2: simulated failure: show;", pair.Error);
     }
 
     [Fact]

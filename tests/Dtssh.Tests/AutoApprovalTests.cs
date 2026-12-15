@@ -153,7 +153,7 @@ public sealed class AutoApprovalTests
             await loop.WaitAsync(TimeSpan.FromSeconds(30));
 
             var lines = log.ToString().Split('\n');
-            Assert.Single(lines, l => l.Contains("couldn't check for client requests: devtunnel list failed"));
+            Assert.Single(lines, l => l.Contains("couldn't check for client requests: could not list tunnels"));
             Assert.Single(lines, l => l.Contains("automatic approval is working again"));
             Assert.Single(lines, l => l.Contains($"automatically approved {key.Fingerprint} (late client)"));
         }
