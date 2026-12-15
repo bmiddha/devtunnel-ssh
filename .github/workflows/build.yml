@@ -164,3 +164,48 @@ jobs:
           name: dtssh-${{ matrix.rid }}
           path: dist/*
           if-no-files-found: error
+
+  # Real sshd, launchd and Task Scheduler under throwaway names; no tunnel or account.
+  live:
+    name: 🔌 live (${{ matrix.os }})
+    if: ${{ inputs.ref == '' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-15, windows-2022]
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: ⚙️ Set up .NET 10 SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
+        with:
+          global-json-file: global.json
+
+      # Without PAM, sshd rejects key logins to locked ("!") accounts.
+      - name: 🐧 Install sshd
+        if: runner.os == 'Linux'
+        run: |
+          command -v sshd >/dev/null || { sudo apt-get update && sudo apt-get install -y openssh-server; }
+          u=$(id -un)
+          if sudo getent shadow "$u" | cut -d: -f2 | grep -q '^!'; then sudo usermod -p '*' "$u"; fi
+
+      - name: 🔑 Real sshd
+        env:
+          DTSSH_TEST_REAL_SSHD: "1"
+        run: dotnet test tests/Dtssh.Tests/Dtssh.Tests.csproj -c Release --blame-hang-timeout 90s --filter "FullyQualifiedName~Dtssh.Tests.RealSshd"
+
+      - name: 🍎 launchd
+        if: runner.os == 'macOS'
+        run: dotnet run --project tests/ServiceInstall -c Release -- --launchd-smoke
+
+      - name: 🪟 Task Scheduler
+        if: runner.os == 'Windows'
+        run: dotnet run --project tests/ServiceInstall -c Release -- --scheduler-smoke
+
+      - name: 🪟 Upgrade older tasks
+        if: runner.os == 'Windows'
+        run: dotnet run --project tests/ServiceInstall -c Release -- --legacy-scheduler-smoke

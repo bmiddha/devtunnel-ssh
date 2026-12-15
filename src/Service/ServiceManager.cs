@@ -235,7 +235,8 @@ internal sealed class SystemdManager : IServiceManager
 // --- macOS: launchd LaunchAgent ---
 internal sealed class LaunchdManager : IServiceManager
 {
-    private const string Label = "com.bmiddha.dtssh-host";
+    // Only the launchd smoke test changes this, to a throwaway label.
+    internal static string Label { get; set; } = "com.bmiddha.dtssh-host";
     private readonly uint _uid;
     private readonly string _home;
 
