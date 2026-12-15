@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Collections;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -245,9 +246,9 @@ internal static class ChildLifetime
     {
         internal readonly record struct Entry(int Ppid, string Start, bool Zombie);
 
-        // libproc can look up known pids directly, without another system-wide snapshot.
+        // macOS can look up known pids directly, without another system-wide snapshot.
         public Dictionary<int, Entry> Read(IEnumerable<int>? knownPids = null) => OperatingSystem.IsMacOS()
-            ? Darwin.Read(knownPids ?? Darwin.Pids()) : ps ? ReadPs() : ReadProc();
+            ? Darwin.Read(knownPids) : ps ? ReadPs() : ReadProc();
 
         private static Dictionary<int, Entry> ReadProc()
         {
@@ -268,56 +269,68 @@ internal static class ChildLifetime
 
         // On macOS the runtime's SIGCHLD handler can hold the process-start lock until a
         // stopped child exits. Never spawn ps (even for --ps) between SIGSTOP and SIGKILL.
+        // sysctl, unlike libproc, also reports other users' processes, so a walk passes
+        // through them to this user's processes below.
         private static class Darwin
         {
-            private const string LibProc = "/usr/lib/libproc.dylib";
-            private const int ProcPidTBsdInfo = 3, BsdInfoSize = 136, Zombie = 5, Eintr = 4;
+            private const int CtlKern = 1, KernProc = 14, KernProcAll = 0, KernProcPid = 1;
+            private const int Zombie = 5, Eintr = 4, Enomem = 12;
 
-            // sys/proc_info.h: struct proc_bsdinfo (Darwin arm64 and x86_64).
-            [StructLayout(LayoutKind.Explicit, Size = BsdInfoSize)]
-            private struct BsdInfo
-            {
-                [FieldOffset(4)] public int Status;
-                [FieldOffset(12)] public int Pid;
-                [FieldOffset(16)] public int Ppid;
-                [FieldOffset(120)] public ulong StartSeconds;
-                [FieldOffset(128)] public ulong StartMicroseconds;
-            }
+            // sys/sysctl.h: struct kinfo_proc (Darwin arm64 and x86_64): kp_proc.p_starttime,
+            // p_stat and p_pid, then kp_eproc (at 296).e_ppid.
+            private const int Size = 648, StartSeconds = 0, StartMicroseconds = 8, Stat = 36, Pid = 40, Ppid = 560;
 
-            [DllImport(LibProc, SetLastError = true)]
-            private static extern int proc_listallpids([Out] int[] pids, int bytes);
+            [DllImport("libc", SetLastError = true)]
+            private static extern int sysctl(int[] name, uint length, [Out] byte[]? old, ref nuint oldLength, IntPtr value, nuint valueLength);
 
-            [DllImport(LibProc, SetLastError = true)]
-            private static extern int proc_pidinfo(int pid, int flavor, ulong arg, out BsdInfo info, int bytes);
-
-            internal static ArraySegment<int> Pids()
-            {
-                // The buffer size is in bytes, but proc_listallpids returns a count of pids.
-                var pids = new int[1024];
-                while (true)
-                {
-                    var count = proc_listallpids(pids, pids.Length * sizeof(int));
-                    if (count > 0 && count < pids.Length) return new(pids, 0, count);
-                    if (count >= pids.Length) pids = new int[checked(pids.Length * 2)];
-                    else if (Marshal.GetLastPInvokeError() != Eintr)
-                        throw new Win32Exception(Marshal.GetLastPInvokeError(), "could not list processes");
-                }
-            }
-
-            internal static Dictionary<int, Entry> Read(IEnumerable<int> pids)
+            internal static Dictionary<int, Entry> Read(IEnumerable<int>? pids)
             {
                 var result = new Dictionary<int, Entry>();
+                if (pids is null)
+                {
+                    var all = Query([CtlKern, KernProc, KernProcAll], 0);
+                    for (var at = 0; at + Size <= all.Length; at += Size) Add(result, all.AsSpan(at, Size));
+                    return result;
+                }
                 foreach (var pid in pids)
                 {
-                    if (pid <= 1) continue;
-                    BsdInfo info;
-                    int size;
-                    do { size = proc_pidinfo(pid, ProcPidTBsdInfo, 0, out info, BsdInfoSize); }
-                    while (size <= 0 && Marshal.GetLastPInvokeError() == Eintr);
-                    if (size != BsdInfoSize || info.Pid != pid) continue; // exited or inaccessible
-                    result[pid] = new(info.Ppid, $"{info.StartSeconds}:{info.StartMicroseconds}", info.Status == Zombie);
+                    // An empty reply means it exited.
+                    if (pid > 1 && Query([CtlKern, KernProc, KernProcPid, pid], Size) is { Length: Size } one) Add(result, one);
                 }
                 return result;
+            }
+
+            private static void Add(Dictionary<int, Entry> result, ReadOnlySpan<byte> info)
+            {
+                var pid = BinaryPrimitives.ReadInt32LittleEndian(info[Pid..]);
+                if (pid <= 1) return;
+                result[pid] = new(BinaryPrimitives.ReadInt32LittleEndian(info[Ppid..]),
+                    $"{BinaryPrimitives.ReadInt64LittleEndian(info[StartSeconds..])}:{BinaryPrimitives.ReadInt32LittleEndian(info[StartMicroseconds..])}",
+                    info[Stat] == Zombie);
+            }
+
+            // length 0 asks sysctl for the size first.
+            private static byte[] Query(int[] name, nuint length)
+            {
+                while (true)
+                {
+                    if (length == 0)
+                    {
+                        if (sysctl(name, (uint)name.Length, null, ref length, IntPtr.Zero, 0) != 0)
+                        {
+                            if (Marshal.GetLastPInvokeError() == Eintr) { length = 0; continue; }
+                            throw new Win32Exception(Marshal.GetLastPInvokeError(), "could not list processes");
+                        }
+                        length += 16 * Size; // room for processes started since
+                    }
+                    var buffer = new byte[checked((int)length)];
+                    if (sysctl(name, (uint)name.Length, buffer, ref length, IntPtr.Zero, 0) == 0)
+                        return buffer.AsSpan(0, (int)length).ToArray();
+                    var error = Marshal.GetLastPInvokeError();
+                    if (error == Enomem) length = (nuint)buffer.Length * 2;
+                    else if (error == Eintr) length = (nuint)buffer.Length;
+                    else throw new Win32Exception(error, "could not list processes");
+                }
             }
         }
 

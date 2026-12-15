@@ -13,6 +13,56 @@ public sealed class SshdReadyTests
     [DllImport("libc")]
     private static extern int kill(int pid, int signal);
 
+    [DllImport("libc")]
+    private static extern uint getuid();
+
+    // Needs passwordless sudo, so it runs only with DTSSH_TEST_SUDO=1 (CI sets it).
+    [Fact]
+    public async Task UnixSupervisorReachesProcessesBelowAnotherUsersProcess()
+    {
+        if (OperatingSystem.IsWindows() || Environment.GetEnvironmentVariable("DTSSH_TEST_SUDO") != "1") return;
+        var dir = Path.Combine(Path.GetTempPath(), "dtssh-uid-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var marker = Path.Combine(dir, "pid");
+        // root's sudo runs a shell as this user again, which records its pid and becomes sleep.
+        var script = $"/usr/bin/sudo -n /usr/bin/sudo -n -u '#{getuid()}' /bin/sh -c 'echo $$ > \"$0\"; exec /bin/sleep 60' " +
+            $"'{marker}' & echo ready >&2; wait";
+        using var supervisor = Process.Start(new ProcessStartInfo(TestScope.Binary(),
+            ["__supervise", "--poll", "--", "/bin/sh", "-c", script])
+        {
+            UseShellExecute = false, RedirectStandardInput = true,
+            RedirectStandardOutput = true, RedirectStandardError = true,
+        })!;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var pid = 0;
+        try
+        {
+            Assert.Equal("ready", await supervisor.StandardError.ReadLineAsync().WaitAsync(timeout.Token));
+            while (!(File.Exists(marker) && int.TryParse(File.ReadAllText(marker).Trim(), out pid)))
+                await Task.Delay(50, timeout.Token);
+            supervisor.StandardInput.Close();
+            await supervisor.WaitForExitAsync(timeout.Token);
+            // sudo stops itself when its command is stopped, so the killed sleep may stay a zombie.
+            while (await RunningAsync(pid)) await Task.Delay(50, timeout.Token);
+        }
+        finally
+        {
+            if (timeout.IsCancellationRequested && pid > 1) kill(pid, 9);
+            if (!supervisor.HasExited)
+            {
+                kill(-supervisor.Id, 9);
+                supervisor.Kill();
+            }
+            // "[e]xec" matches the root sudo processes but not this command's own arguments.
+            await Proc.RunAsync("/usr/bin/sudo", ["-n", "pkill", "-9", "-f", "[e]xec /bin/sleep 60 " + marker]);
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private static async Task<bool> RunningAsync(int pid) => kill(pid, 0) == 0 &&
+        (await Proc.RunAsync("/bin/ps", ["-o", "stat=", "-p", pid.ToString()])).Stdout.Trim() is { Length: > 0 } stat &&
+        stat[0] != 'Z';
+
     [Theory]
     [InlineData(2)]
     [InlineData(15)]

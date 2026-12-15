@@ -43,6 +43,9 @@ jobs:
     name: 🧪 tests (${{ matrix.os }})
     if: ${{ inputs.ref == '' }}
     runs-on: ${{ matrix.os }}
+    # Tests that need another user's process use the runners' passwordless sudo.
+    env:
+      DTSSH_TEST_SUDO: "1"
     strategy:
       fail-fast: false
       matrix:
