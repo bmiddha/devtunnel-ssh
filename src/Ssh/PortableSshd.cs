@@ -81,7 +81,7 @@ internal static class PortableSshdInstaller
         var url = ReleaseBase + "/" + asset.Archive;
 
         Console.Error.WriteLine(
-            $"dtssh: portable OpenSSH not found - downloading {Version} for " +
+            $"dtssh: no portable OpenSSH found; downloading OpenSSH {Version} for " +
             $"{RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant()}...");
         Log.Debugf("download: fetching portable OpenSSH from {0} -> {1}", url, installDir);
 

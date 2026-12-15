@@ -12,16 +12,12 @@ using Dtssh.Infra;
 
 namespace Dtssh.Service;
 
-// Registers dtssh as a per-user, auto-restarting background service so a host
-// machine keeps itself reachable over a dev tunnel without a human running
-// `dtssh host` in a terminal. Each platform uses its native per-user supervisor,
-// all configured to restart on failure (auto-recovery) and start at login:
+// Runs `dtssh host` under each platform's per-user supervisor, without administrator
+// rights, starting it at login and restarting it on failure:
 //
 //   Linux    systemd user unit    (~/.config/systemd/user/dtssh-host.service)
 //   macOS    launchd LaunchAgent  (~/Library/LaunchAgents/com.bmiddha.dtssh-host.plist)
 //   Windows  Task Scheduler task  (\dtssh-host, logon trigger, restart-on-failure)
-//
-// No administrator privileges are required. Ported from the Go internal/service.
 internal sealed record ServiceConfig(string Exe, IReadOnlyList<string> HostArgs, IReadOnlyList<string> Env);
 
 internal interface IServiceManager
@@ -48,16 +44,15 @@ internal static class ServiceManager
         throw new DtsshException("dtssh service is not supported on this platform");
     }
 
-    // The file the service writes stdout/stderr to on platforms that use file
-    // redirection (macOS, Windows). systemd uses journald instead.
+    // macOS and Windows services log here; systemd uses the journal.
     public static string LogPath() => Path.Combine(Paths.LogsDir(), Name + ".log");
 
     // Set for the host by every installed service.
     private const string SupervisedVariable = "DTSSH_SERVICE";
     internal const string SupervisedEnv = SupervisedVariable + "=1";
 
-    // Captures the current interactive PATH so the installed service can locate
-    // the devtunnel/ssh tooling that was resolvable at install time.
+    // The service gets the installing shell's PATH, DTSSH_HOME and DTSSH_DEVTUNNEL, so it finds
+    // the same tools and state.
     public static IReadOnlyList<string> DefaultEnv()
     {
         var env = new List<string> { SupervisedEnv };
@@ -69,23 +64,22 @@ internal static class ServiceManager
     }
 }
 
-// Shared process helpers for the service managers.
 internal static class Svc
 {
     // Runs supervisor commands; offline checks stand in a fake supervisor here.
     internal static Func<string, string[], ProcResult> Exec { get; set; } =
         (name, args) => Proc.RunAsync(name, args).GetAwaiter().GetResult();
 
-    // Runs a command, streaming output to the user's stderr; throws on failure.
+    // Copies the command's output to stderr; throws on failure.
     public static void Run(string name, params string[] args)
     {
         var r = Exec(name, args);
         if (r.Stdout.Length > 0) Console.Error.Write(r.Stdout);
         if (r.Stderr.Length > 0) Console.Error.Write(r.Stderr);
-        if (!r.Ok) throw new DtsshException($"{name} {args.FirstOrDefault()}: exit {r.ExitCode}");
+        if (!r.Ok) throw new DtsshException($"`{name} {string.Join(' ', args)}` exited with code {r.ExitCode}");
     }
 
-    // Runs a best-effort command, returning success and discarding output.
+    // Discards the output; false on any failure.
     public static bool TryRun(string name, params string[] args)
     {
         try { return Exec(name, args).Ok; }
@@ -102,12 +96,10 @@ internal static class Svc
         return i >= 0 ? (e[..i], e[(i + 1)..]) : (e, "");
     }
 
-    // Prints the tail of a log file, or a hint if it does not exist.
     public static void TailFile(string path)
     {
         if (!File.Exists(path)) throw new DtsshException($"no log at {path} yet");
-        // The running service keeps the log open for writing, so share read+write
-        // to avoid a sharing violation on Windows ("used by another process").
+        // The running host keeps the log open for writing; Windows refuses a read that doesn't share it.
         byte[] bytes;
         bool partial;
         using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read,
@@ -184,13 +176,13 @@ internal sealed class SystemdManager : IServiceManager
     public void Install(ServiceConfig cfg)
     {
         if (Proc.Which("systemctl") is null)
-            throw new DtsshException("systemctl not found; this Linux system does not use systemd (a user service cannot be installed)");
+            throw new DtsshException("systemctl not found; `dtssh service` needs systemd on Linux");
         var path = UnitPath();
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllText(path, Render(cfg));
         Svc.Run("systemctl", "--user", "daemon-reload");
         if (!Svc.TryRun("loginctl", "enable-linger"))
-            Console.Error.WriteLine("dtssh: note: could not enable lingering; the service runs only while you are logged in (run `loginctl enable-linger $USER` to change this).");
+            Console.Error.WriteLine("dtssh: could not enable lingering, so the service runs only while you're logged in; run `loginctl enable-linger $USER` to fix this.");
         Svc.Run("systemctl", "--user", "enable", "--now", Unit);
     }
 
@@ -473,7 +465,7 @@ internal static class ServiceTask
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            Console.Error.WriteLine($"dtssh: cannot open {launch.Log}: {e.Message}");
+            Console.Error.WriteLine($"dtssh: could not open {launch.Log}: {e.Message}");
             return 1;
         }
         var log = TextWriter.Synchronized(new StreamWriter(file, new UTF8Encoding(false)) { AutoFlush = true });
@@ -703,7 +695,7 @@ internal sealed class SchtasksManager(Func<string, string?>? readTask = null) : 
     {
         var xml = ReadTask() ?? throw new DtsshException("Windows task not found; run `dtssh service install`");
         if (LegacyShape(xml) is not null)
-            Console.Error.WriteLine("dtssh: old Windows launcher; reinstall with `dtssh service install`");
+            Console.Error.WriteLine("dtssh: this Windows task uses an old launcher; reinstall it with `dtssh service install`");
         return xml;
     }
 
