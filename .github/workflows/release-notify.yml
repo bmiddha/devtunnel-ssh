@@ -14,8 +14,6 @@ on:
         type: boolean
         default: false
     secrets:
-      RELEASE_APP_ID:
-        required: true
       RELEASE_APP_PRIVATE_KEY:
         required: true
   workflow_dispatch:
@@ -63,7 +61,7 @@ jobs:
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          app-id: ${{ secrets.RELEASE_APP_ID }}
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: read
           permission-pull-requests: write
