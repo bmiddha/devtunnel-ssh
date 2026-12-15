@@ -32,7 +32,8 @@ Both installers download a prebuilt binary from the latest
 OpenSSH `ssh` and `ssh-keygen` are required. Linux/macOS
 hosts also need `sshd`; Windows hosts use the pinned portable OpenSSH download.
 dtssh checks `PATH`, its own cache, `~/bin` and (on Unix) `/usr/local/bin`
-for `devtunnel`, then downloads it if needed. Set `DTSSH_DEVTUNNEL` to
+for `devtunnel`, then downloads a pinned Microsoft build if needed and checks
+its SHA-256 before extraction or execution. Set `DTSSH_DEVTUNNEL` to
 override lookup with an absolute path. Use a regular executable in a directory
 that only you or system administrators can modify. Links and their targets
 must both be trusted. Linux private user groups (local files or NSS) are
