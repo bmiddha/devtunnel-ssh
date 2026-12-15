@@ -78,60 +78,57 @@ dtssh — seamless SSH over Microsoft Dev Tunnels
 USAGE:
     dtssh <command> [options]
 
-HOST COMMANDS (run on the machine you want to reach):
-    host        Expose this machine for SSH over a dev tunnel. By default it
-                lets in clients on your devtunnel account automatically;
-                --approval manual makes you approve each one.
-    service     Run the host as an auto-restarting user service (install,
-                uninstall, start, stop, status, logs).
-    requests    List clients asking to log in.
-    approve     Let a client log in, after checking its fingerprint.
-    approvals   List clients approved (and revoked) on this host.
-    revoke      Stop a client logging in to this host, and keep it out.
-    host-key    Show this host's fingerprint, for clients to check.
+HOST COMMANDS (run on the machine you connect to):
+    host        Serve SSH over a dev tunnel. Approves clients on your devtunnel
+                account automatically; with --approval manual, use `dtssh approve`.
+    service     Run the host as a user service that restarts automatically
+                (install, uninstall, start, stop, restart, status, logs).
+    requests    List client requests on your devtunnel account.
+    approve     Approve a client request after checking its fingerprint.
+    approvals   List the clients approved and revoked on this host.
+    revoke      Revoke a client and block it from automatic approval.
+    host-key    Print this host's fingerprint.
 
 SETUP:
-    login       Log into Microsoft Dev Tunnels (auto-downloads the devtunnel
-                CLI if missing); passes flags through to `devtunnel user login`.
+    login       Sign in to Dev Tunnels, downloading the devtunnel CLI if missing.
+                Flags pass through to `devtunnel user login`.
 
 CLIENT COMMANDS (run on the machine you connect from):
-    discover    Set up 'ssh <alias>' for every host on your devtunnel account,
-                and ask them to let this client in (--list only lists them).
-    identity    Show this client's public key and fingerprint.
-    request     Ask hosts to let this client log in (sends its public key).
-    pair        Set up 'ssh <alias>' after checking the host's fingerprint.
-                Choose --alias NAME for names outside the dt- namespace.
-    list        List the host aliases dtssh currently manages.
-    remove      Remove a managed alias and pin, retaining the client identity.
-    connect     Thin ssh wrapper: dtssh connect <alias> [ssh args...]
-    proxy       OpenSSH ProxyCommand (wired up by discover and pair).
+    discover    Set up `ssh <alias>` for every host on your devtunnel account and
+                publish this client's request (--list only lists the hosts).
+    identity    Print this client's public key and fingerprint.
+    request     Publish this client's public key for hosts to approve.
+    pair        Set up `ssh <alias>` for one host after checking its fingerprint.
+    list        List the aliases dtssh manages.
+    remove      Remove an alias and its pinned host key; keeps the client key.
+    connect     Run ssh: dtssh connect <alias> [ssh args...]
+    proxy       OpenSSH ProxyCommand (set up by discover and pair).
 
 UTILITIES:
-    config      Print an already verified pairing's ssh_config block.
+    config      Print the ssh_config block of an existing verified pairing.
     doctor      Check tools, saved tunnels and legacy SSH access (read-only).
-    version     Print version.
+    version     Print the version.
 
 Automatic approval (the default) trusts your devtunnel account: anyone who can
-sign in to it can log in to its hosts, as in dtssh 0.2.x. No private key
-is ever published. See `dtssh host --help` for the stricter manual mode.
+sign in to it can log in to its hosts. Private keys are never published.
+For manual approval, see `dtssh host --help`.
 
 EXAMPLES:
-    # First-time setup on each machine (auto-downloads the devtunnel CLI,
-    # then logs you in):
+    # On each machine:
     dtssh login
 
-    # On the host (or keep it up with: dtssh service install):
+    # On the host (or run it as a service: dtssh service install):
     dtssh host
 
-    # On the client, then connect within about a minute:
+    # On the client; the host approves it within about a minute:
     dtssh discover
     ssh dt-myhost
 
-    # Stricter: approve each client, and check each host's key yourself.
-    dtssh host --approval manual                       # on the host
-    dtssh request                                      # on the client
-    dtssh approve <request-id> --fingerprint SHA256:...   # on the host
-    dtssh pair <tunnel-id> --host-key SHA256:... --alias <chosen-name>  # on the client
+    # Manual approval and host-key checks:
+    dtssh host --approval manual                                  # host
+    dtssh request                                                 # client
+    dtssh approve <request-id> --fingerprint SHA256:...           # host
+    dtssh pair <tunnel-id> --host-key SHA256:... --alias <name>   # client
 
 """);
 }

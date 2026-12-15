@@ -40,7 +40,7 @@ internal sealed record SshPublicKey(string Line, string Fingerprint, string Comm
     public static void ValidateFingerprint(string fingerprint)
     {
         if (fingerprint.Length != 50 || !fingerprint.StartsWith("SHA256:", StringComparison.Ordinal))
-            throw new DtsshException("expected a full SHA256: public-key fingerprint");
+            throw new DtsshException("expected a full SHA256:... fingerprint");
         try
         {
             var bytes = Convert.FromBase64String(fingerprint[7..] + "=");
@@ -49,13 +49,13 @@ internal sealed record SshPublicKey(string Line, string Fingerprint, string Comm
                 return;
         }
         catch (FormatException) { }
-        throw new DtsshException("invalid SHA256: public-key fingerprint");
+        throw new DtsshException("invalid SHA256 fingerprint");
     }
 
     public void RequireFingerprint(string expected)
     {
         ValidateFingerprint(expected);
         if (Fingerprint != expected)
-            throw new DtsshException("public-key fingerprint does not match; no trust was granted");
+            throw new DtsshException("fingerprint does not match; nothing was changed");
     }
 }

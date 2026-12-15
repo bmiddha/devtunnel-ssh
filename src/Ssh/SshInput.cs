@@ -36,13 +36,13 @@ internal static class SshInput
     public static void TunnelId(string value)
     {
         if (string.IsNullOrEmpty(value) || value.Length > 200)
-            throw new DtsshException("invalid tunnel id");
+            throw new DtsshException("invalid tunnel ID");
         var parts = value.Split('.');
         if (parts.Length > 2 || parts.Any(p =>
                 p.Length == 0 || !char.IsAsciiLetterOrDigit(p[0]) ||
                 !char.IsAsciiLetterOrDigit(p[^1]) ||
                 p.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-')))
-            throw new DtsshException("invalid tunnel id");
+            throw new DtsshException("invalid tunnel ID");
     }
 
     public static void Name(string value)

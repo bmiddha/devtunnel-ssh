@@ -39,7 +39,7 @@ internal static class KeyStore
             ?? throw new DtsshException("ssh-keygen not found in PATH: install OpenSSH");
 
         if (File.Exists(pair.PrivatePath) != File.Exists(pair.PublicPath))
-            throw new DtsshException("incomplete local key pair; restore it or explicitly replace it and re-enroll");
+            throw new DtsshException($"incomplete key pair at {pair.PrivatePath}; restore the missing file, or delete both to create a new key, which must then be approved or paired again");
         if (!File.Exists(pair.PrivatePath))
         {
             var result = await Proc.RunAsync(keygen,

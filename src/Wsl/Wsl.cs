@@ -56,7 +56,7 @@ internal static class Wsl
     {
         var dir = StartupDir();
         if (!Directory.Exists(dir))
-            throw new Auth.DtsshException($"windows Startup folder not found ({dir})");
+            throw new Auth.DtsshException($"Windows Startup folder not found ({dir})");
         // Window style 0 runs wsl.exe hidden; False doesn't wait, so logon isn't blocked.
         var script = $"CreateObject(\"WScript.Shell\").Run \"wsl.exe -d {VbsEscape(distro)} -e /bin/true\", 0, False\r\n";
         var path = Path.Combine(dir, BootScriptName);
@@ -75,7 +75,7 @@ internal static class Wsl
         var r = Infra.Proc.RunAsync("cmd.exe", new[] { "/c", "echo %" + name + "%" }).GetAwaiter().GetResult();
         var v = r.Stdout.TrimEnd('\r', '\n', ' ');
         if (v.Length == 0 || v == "%" + name + "%")
-            throw new Auth.DtsshException($"windows env %{name}% is empty");
+            throw new Auth.DtsshException($"Windows environment variable %{name}% is empty");
         return v;
     }
 

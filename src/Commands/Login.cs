@@ -14,21 +14,20 @@ internal static class LoginCommand
 
     private static void PrintUsage() => Console.Error.Write(
 """
-dtssh login — log into Microsoft Dev Tunnels
+dtssh login — sign in to Microsoft Dev Tunnels
 
 USAGE:
     dtssh login [devtunnel-login-flags]
 
-Ensures the devtunnel CLI is installed and then runs `devtunnel user login`.
-Any flags are passed straight through, for example:
+Downloads the devtunnel CLI if missing, then runs `devtunnel user login`
+with the given flags:
 
-    dtssh login              # browser auth (default)
-    dtssh login -d           # device-code auth (headless hosts)
+    dtssh login              # browser sign-in (default)
+    dtssh login -d           # device code (headless machines)
     dtssh login -g           # GitHub account
     dtssh login -e           # Entra ID / Microsoft account
 
-You must be logged in before `dtssh host`, `dtssh service` or `dtssh discover`
-can reach your tunnels.
+`dtssh host`, `dtssh service` and `dtssh discover` need you signed in.
 
 """);
 }

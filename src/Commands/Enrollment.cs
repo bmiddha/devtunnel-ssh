@@ -14,31 +14,26 @@ internal static class EnrollmentCommands
     public static async Task<int> RequestAsync(string[] args)
     {
         if (Help(args, """
-            dtssh request — ask hosts to let this client log in
+            dtssh request — publish this client's public key for hosts to approve
 
             USAGE:
                 dtssh request [--name NAME] [--new]
 
-            Publishes this client's public key on your devtunnel account, so hosts
-            can approve it. The private key never leaves this machine.
-            `dtssh discover` does this too, as part of setting up every host.
+            Publishes this client's public key on your devtunnel account as a
+            request; the private key stays on this machine. `dtssh discover` does
+            this too. Hosts in automatic mode (the default) approve it within about
+            a minute; a host started with --approval manual needs `dtssh approve`.
 
-            Hosts in automatic mode (the default) approve requests on their own
-            account within about a minute. A host started with --approval manual
-            approves nothing by itself: it decides, with `dtssh approve`.
-
-            Running it again updates the same request, for example to rename it.
-            If that request has expired or been deleted, it publishes a new one
-            for the same key; hosts that approved this client still allow it.
+            Running it again updates the same request. If that request has expired
+            or been deleted, it publishes a new one for the same key; hosts that
+            approved this client still allow it.
 
             OPTIONS:
-                --name NAME   label that hosts see in `dtssh requests` (default:
-                              this computer's host name). Hosts approve by
-                              fingerprint, so the name is only a hint.
-                --new         publish a new request even if the saved one still
-                              exists
+                --name NAME   name hosts see in `dtssh requests` (default: this
+                              computer's host name); hosts approve by fingerprint
+                --new         publish a new request even if the saved one exists
 
-            Prints the request ID, this client's fingerprint and the exact
+            Prints the request ID, this client's fingerprint and the
             `dtssh approve` command for hosts in manual mode.
             """)) return 0;
         var flags = Flags.Parse(args, "new");
@@ -59,7 +54,7 @@ internal static class EnrollmentCommands
         Console.WriteLine($"Client fingerprint: {key.Fingerprint}");
         Console.WriteLine("Hosts in automatic mode (the default) let this client log in within about a minute.");
         Console.WriteLine(published.Replaced is null
-            ? "On each host started with --approval manual that should let this client log in, run:"
+            ? "On each host started with --approval manual, run:"
             : "Hosts that already approved this client still allow it. On any other host started with --approval manual, run:");
         Console.WriteLine($"    dtssh approve {id} --fingerprint {key.Fingerprint}");
         return 0;
@@ -109,20 +104,19 @@ internal static class EnrollmentCommands
     public static async Task<int> RequestsAsync(string[] args)
     {
         if (Help(args, """
-            dtssh requests — list clients asking to log in
+            dtssh requests — list client requests
 
             USAGE:
                 dtssh requests
 
-            Run on a host. Lists every client request on your devtunnel account,
-            one per line: REQUEST-ID  FINGERPRINT  NAME. Listing approves nothing,
-            and clients that are already approved are listed too (see
-            `dtssh approvals`). A host in automatic mode approves each of these
-            within about a minute, except keys revoked on it.
+            Run on a host. Lists the client requests on your devtunnel account, one
+            per line: REQUEST-ID  FINGERPRINT  NAME. Approved clients are listed too
+            (see `dtssh approvals`); listing approves nothing. A host in automatic
+            mode approves each request within about a minute, except revoked keys.
 
             Anyone who can use your devtunnel account can publish a request, with
-            any name. Before approving one by hand, check its fingerprint against
-            the one shown on the client itself.
+            any name. Before approving one by hand, check its fingerprint on the
+            client itself.
             """)) return 0;
         _ = await DevtunnelCli.EnsureBinaryAsync().ConfigureAwait(false);
         var tunnels = await DevtunnelCli.ListByLabelAsync(EnrollmentRequest.Label).ConfigureAwait(false);
@@ -139,33 +133,32 @@ internal static class EnrollmentCommands
             catch (DtsshException e)
             {
                 invalid = true;
-                Console.Error.WriteLine($"dtssh: skipped an invalid public-key request: {e.Message}");
+                Console.Error.WriteLine($"dtssh: skipped an invalid request: {e.Message}");
             }
         }
-        if (tunnels.Count == 0) Console.WriteLine("dtssh: no public-key requests found.");
+        if (tunnels.Count == 0) Console.WriteLine("dtssh: no requests found.");
         return invalid ? 1 : 0;
     }
 
     public static async Task<int> ApproveAsync(string[] args)
     {
         if (Help(args, """
-            dtssh approve — let a client log in to this host
+            dtssh approve — approve a client on this host
 
             USAGE:
                 dtssh approve <request-id> --fingerprint SHA256:...
 
-            Adds the client's public key to this host's approved keys. Get the
-            fingerprint from the client's own screen: `dtssh request` prints it
-            with the request ID, and `dtssh identity` prints it too. dtssh checks
-            that the request's key has exactly that fingerprint, so a renamed or
-            swapped request can't be approved by mistake.
+            Run on a host. Adds the request's public key to this host's approved
+            keys if it has exactly that fingerprint, so a renamed or swapped
+            request can't be approved by mistake. Read the fingerprint on the
+            client itself: `dtssh request` and `dtssh identity` print it.
 
-            New SSH logins from that client work right away, without restarting
-            the host. Undo it with `dtssh revoke`. Approving a client that was
-            revoked also lets automatic approval include it again.
+            New logins from that client work right away, without restarting the
+            host. Approving a revoked key also lets automatic approval include it
+            again. Undo with `dtssh revoke`.
             """)) return 0;
         var flags = Flags.ParseStrict(args, 1, ["fingerprint"]);
-        var id = flags.Arg(0) ?? throw new DtsshException("approve requires a request id");
+        var id = flags.Arg(0) ?? throw new DtsshException("approve requires a request ID");
         SshInput.TunnelId(id);
         if (!flags.Has("fingerprint"))
             throw new DtsshException("approve requires --fingerprint SHA256:..., the fingerprint shown on the client");
@@ -187,10 +180,10 @@ internal static class EnrollmentCommands
             USAGE:
                 dtssh approvals
 
-            Lists each approved key, one per line: FINGERPRINT  NAME. The name is
-            the one its request had when it was approved. To remove one, pass its
-            fingerprint to `dtssh revoke`. Revoked keys are listed after them:
-            automatic approval never adds those back.
+            Lists approved keys, one per line: FINGERPRINT  NAME, where NAME is the
+            request's name when it was approved. Revoked keys follow; automatic
+            approval never adds them back. To remove a key, pass its fingerprint
+            to `dtssh revoke`.
             """)) return Task.FromResult(0);
         var keys = HostAuthorizations.List();
         foreach (var key in keys) Console.WriteLine($"{key.Fingerprint}  {key.Comment}");
@@ -207,25 +200,24 @@ internal static class EnrollmentCommands
     public static Task<int> RevokeAsync(string[] args)
     {
         if (Help(args, """
-            dtssh revoke — stop a client logging in to this host
+            dtssh revoke — revoke a client on this host
 
             USAGE:
                 dtssh revoke SHA256:...
 
-            Removes one approved key from this host, by its fingerprint (see
-            `dtssh approvals`). New logins with that key fail right away; SSH
-            sessions already open stay open. Revoke it on every host that approved
-            it: deleting the client's request revokes nothing.
+            Run on a host. Removes an approved key by its fingerprint (see
+            `dtssh approvals`) and blocks it from automatic approval, even while
+            its request stays on the account. This also works for a request that
+            isn't approved yet (see `dtssh requests`). New logins with the key fail
+            right away; open SSH sessions stay open.
 
-            The key also stays blocked from automatic approval, even though its
-            request is still on the account. That works for a request that hasn't
-            been approved yet too (see `dtssh requests`). To allow the key again,
-            approve it explicitly with `dtssh approve`.
+            Deleting the client's request revokes nothing: revoke the key on every
+            host that approved it. `dtssh approve` allows it again.
             """)) return Task.FromResult(0);
         if (args.Length != 1) throw new DtsshException("revoke requires exactly one fingerprint");
         var removed = HostAuthorizations.Revoke(args[0], out var newlyBlocked);
         if (removed)
-            Console.WriteLine($"dtssh: revoked {args[0]}; new logins using that key are denied. Existing sessions are unchanged.");
+            Console.WriteLine($"dtssh: revoked {args[0]}; new logins using that key are denied, open sessions stay open.");
         else if (newlyBlocked)
             Console.WriteLine($"dtssh: {args[0]} wasn't approved on this host; it's now blocked from automatic approval.");
         else
@@ -242,8 +234,8 @@ internal static class EnrollmentCommands
                 dtssh identity
 
             Prints this client's public key and fingerprint, creating the key the
-            first time. The private key stays on this machine. Hosts check this
-            fingerprint before approving the client.
+            first time. The private key stays on this machine. Hosts that approve
+            clients manually check this fingerprint.
             """)) return 0;
         var pair = await KeyStore.EnsureClientIdentityAsync().ConfigureAwait(false);
         var key = SshPublicKey.Parse(pair.ReadPublicKey());
@@ -255,17 +247,16 @@ internal static class EnrollmentCommands
     public static async Task<int> HostKeyAsync(string[] args)
     {
         if (Help(args, """
-            dtssh host-key — show this host's fingerprint
+            dtssh host-key — print this host's fingerprint
 
             USAGE:
                 dtssh host-key
 
-            Run on the host. Prints the fingerprint of the key that this host's SSH
-            server uses, creating the key the first time. `dtssh host` prints it too.
+            Run on the host. Prints the fingerprint of this host's SSH server key,
+            creating the key the first time. `dtssh host` prints it too.
 
-            Clients need it for `dtssh pair --host-key`. Read it here, at the
-            host's own screen or over a connection you already trust, not from
-            anything the devtunnel account supplies.
+            Clients pass it to `dtssh pair --host-key`. Read it on the host or over
+            a connection you already trust, not from the devtunnel account.
             """)) return 0;
         var pair = await KeyStore.EnsureHostKeyAsync().ConfigureAwait(false);
         Console.WriteLine(SshPublicKey.Parse(pair.ReadPublicKey()).Fingerprint);
@@ -280,29 +271,28 @@ internal static class EnrollmentCommands
             USAGE:
                 dtssh pair <tunnel-id> --host-key SHA256:... [--alias NAME] [--replace]
 
-            Checks the host key published for that tunnel against the fingerprint
-            you give, then adds an alias to your SSH config and pins the key.
-            Lookup installs the devtunnel CLI if missing. No SSH state is written
-            before name and fingerprint checks. This is the stricter alternative to
-            `dtssh discover`, which pins the key your devtunnel account publishes.
+            Run on a client. Checks that the host key published for the tunnel has
+            the fingerprint you give, then adds an alias to your SSH config and pins
+            the key. No SSH state changes until the name and fingerprint check out.
+            Unlike `dtssh discover`, it doesn't trust the key your devtunnel account
+            publishes. Downloads the devtunnel CLI if missing.
 
             Get the tunnel ID from `dtssh discover --list` or the host's
-            `dtssh host` output. Get the fingerprint on the host itself, from
-            `dtssh host` or `dtssh host-key`. Pairing doesn't let you log in by
-            itself: the host must also approve this client, automatically once
-            `dtssh request` has published its key, or with `dtssh approve` on a
-            host started with --approval manual.
+            `dtssh host` output, and the fingerprint on the host from `dtssh host`
+            or `dtssh host-key`. The host must also approve this client:
+            automatically once `dtssh request` has published its key, or with
+            `dtssh approve` on a host started with --approval manual.
 
             OPTIONS:
                 --host-key FP   the host's fingerprint, read on the host (required)
-                --alias NAME    choose the SSH name; required unless the host suggests
-                                dt- followed by letters, digits, '-' or '_'
+                --alias NAME    SSH name; required unless the host publishes dt-
+                                followed by letters, digits, '-' or '_'
                 --replace       replace this alias's existing pairing, such as after
                                 the host's key or tunnel changed; check the new
                                 fingerprint on the host first
             """)) return 0;
         var flags = Flags.ParseStrict(args, 1, ["host-key", "alias"], "replace");
-        var id = flags.Arg(0) ?? throw new DtsshException("pair requires a tunnel id");
+        var id = flags.Arg(0) ?? throw new DtsshException("pair requires a tunnel ID");
         SshInput.TunnelId(id);
         if (!flags.Has("host-key"))
             throw new DtsshException("pair requires --host-key SHA256:..., the fingerprint shown on the host");
@@ -313,10 +303,10 @@ internal static class EnrollmentCommands
         var tunnel = await DevtunnelCli.ShowRequiredAsync(id, binary: binary).ConfigureAwait(false);
         if (tunnel.Labels?.Contains(Discover.Label) != true ||
             !Discover.Meta.TryDecode(tunnel.Description, out var meta))
-            throw new DtsshException("pair requires valid, seed-free version-2 host metadata; legacy pairing is not supported");
+            throw new DtsshException("the tunnel has no valid version-2 host metadata; seed-based pairing is not supported");
         SshPublicKey.Parse(meta.HostPub).RequireFingerprint(expected);
         if (!flags.Has("alias") && !DiscoverCommand.IsDtsshAlias(meta.Alias))
-            throw new DtsshException("choose an SSH name with --alias NAME; only dt- names without dots can be used by default");
+            throw new DtsshException("choose an SSH name with --alias NAME; the host's published name isn't dt- followed by letters, digits, '-' or '_'");
         var entry = new SshConfigFile.Entry
         {
             Alias = flags.Str("alias", meta.Alias),
@@ -332,9 +322,9 @@ internal static class EnrollmentCommands
         entry.Install(flags.Bool("replace", false));
         Console.WriteLine($"dtssh: paired {entry.Alias} with verified host {expected}.");
         Console.WriteLine($"Client fingerprint: {SshPublicKey.Parse(client.ReadPublicKey()).Fingerprint}");
-        Console.WriteLine("The host must also approve this client before SSH login is possible:");
-        Console.WriteLine("automatically once `dtssh request` has published it, or with `dtssh approve`");
-        Console.WriteLine("on a host started with --approval manual.");
+        Console.WriteLine("The host must also approve this client: automatically once `dtssh request`");
+        Console.WriteLine("has published its key, or with `dtssh approve` on a host started with");
+        Console.WriteLine("--approval manual.");
         return 0;
     }
 
@@ -344,7 +334,7 @@ internal static class EnrollmentCommands
     private static EnrollmentRequest DecodeRequest(CliTunnel tunnel)
     {
         if (tunnel.Labels?.Contains(EnrollmentRequest.Label) != true)
-            throw new DtsshException("the tunnel is not a version-2 public-key request");
+            throw new DtsshException("the tunnel is not a version-2 request");
         return EnrollmentRequest.Decode(tunnel.Description);
     }
 

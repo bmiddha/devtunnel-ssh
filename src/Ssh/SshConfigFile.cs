@@ -88,7 +88,7 @@ internal static partial class SshConfigFile
                 matches.Any(e => e.PairingVersion != 2 || !e.Pinned ||
                     e.TunnelId != TunnelId || e.Port != Port || e.User != User ||
                     !SamePath(e.IdentityFile, IdentityFile))))
-                throw new DtsshException("existing pairing differs; verify the host and use pair --replace to change it");
+                throw new DtsshException("this alias is already paired differently; check the host's fingerprint and use `dtssh pair --replace`");
 
             var existing = File.Exists(cfgPath) ? File.ReadAllText(cfgPath) : "";
             var aliasToRemove = matches.Count == 1 ? matches[0].Alias : Alias;
