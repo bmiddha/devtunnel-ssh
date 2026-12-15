@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Dtssh.Infra;
@@ -62,18 +63,15 @@ internal static class DevtunnelCli
         return Path.Combine(Paths.BinDir(), name);
     }
 
-    // Official Microsoft Dev Tunnels CLI direct-download aka.ms links, keyed by
-    // "os/arch". macOS variants are zip archives; the rest are raw executables.
-    private static readonly Dictionary<string, string> DownloadUrls = new()
+    // Pin the downloaded bytes (the entire archive on macOS), not the mutable latest links.
+    private const string CliVersion = "1.0.2214+1f0bfebb14";
+    private static readonly Dictionary<string, (string Asset, string Sha256)> Downloads = new()
     {
-        ["windows/x64"] = "https://aka.ms/TunnelsCliDownload/win-x64",
-        // Microsoft does not publish a native Windows ARM64 CLI; use the x64
-        // build through Windows' built-in x64 emulation.
-        ["windows/arm64"] = "https://aka.ms/TunnelsCliDownload/win-x64",
-        ["osx/arm64"] = "https://aka.ms/TunnelsCliDownload/osx-arm64-zip",
-        ["osx/x64"] = "https://aka.ms/TunnelsCliDownload/osx-x64-zip",
-        ["linux/x64"] = "https://aka.ms/TunnelsCliDownload/linux-x64",
-        ["linux/arm64"] = "https://aka.ms/TunnelsCliDownload/linux-arm64",
+        ["windows/x64"] = ("devtunnel.exe", "BBE17882BED44487A9404D04FA12AE46DDAEBE5F51B634D6B57B8BE98CC2842A"),
+        ["osx/arm64"] = ("osx-arm64-devtunnel-zip", "1BE7018494BD448C6DCB43CB51B26E9024A26551D4FC1C9A4E1900B82F9759CC"),
+        ["osx/x64"] = ("osx-x64-devtunnel-zip", "958F7969A056A41A396479597F686042047C824BC6D5F3923F9130604463BD5D"),
+        ["linux/x64"] = ("linux-x64-devtunnel", "CD6E57213281B8FA41962E827E0068E0292601A3BF622250A774FC5956904B0A"),
+        ["linux/arm64"] = ("linux-arm64-devtunnel", "DEE0AC5E3867906D0E995F1F316B565F7052AD251983ED27F5D31A08A5270F5E"),
     };
 
     private static string PlatformKey()
@@ -97,26 +95,28 @@ internal static class DevtunnelCli
     public static Task<string> EnsureBinaryAsync(CancellationToken ct = default) => EnsureBinaryAsync(ct, null);
 
     internal static async Task<string> EnsureBinaryAsync(CancellationToken ct,
-        Func<string, Stream, CancellationToken, Task>? download)
+        Func<string, Stream, CancellationToken, Task>? download, string? expectedSha256 = null)
     {
         if (Resolve() is { } found) return found;
         // dtssh 0.3.0 under umask 002 left its directories group-writable. Make them private,
         // deleting the managed copy first: one others could have replaced must never become trusted.
         if (Paths.CanRepairManagedBin) Paths.RepairManagedBin();
-        return await DownloadAsync(ct, download, replace: false).ConfigureAwait(false);
+        return await DownloadAsync(ct, download, replace: false, expectedSha256).ConfigureAwait(false);
     }
 
     // Fetches the official devtunnel CLI for the current platform into dtssh's managed bin
     // dir and returns its path. Without replace, a trusted copy installed meanwhile is kept.
-    public static async Task<string> DownloadAsync(CancellationToken ct = default,
-        Func<string, Stream, CancellationToken, Task>? download = null, bool replace = true)
+    internal static async Task<string> DownloadAsync(CancellationToken ct = default,
+        Func<string, Stream, CancellationToken, Task>? download = null, bool replace = true, string? expectedSha256 = null)
     {
         var key = PlatformKey();
-        if (!DownloadUrls.TryGetValue(key, out var url))
+        // Microsoft ships only the x64 CLI for Windows; ARM64 runs it under emulation.
+        if (!Downloads.TryGetValue(key == "windows/arm64" ? "windows/x64" : key, out var build))
             throw new DtsshException(
                 $"no devtunnel CLI download available for {key}; install manually from " +
                 "https://aka.ms/devtunnels/download or set DTSSH_DEVTUNNEL");
 
+        var url = $"https://tunnelsassetsprod.blob.core.windows.net/cli/{CliVersion}/{build.Asset}";
         var dir = Paths.BinDir();
         if (!Path.IsPathFullyQualified(dir) || !Paths.CanMakePrivateDir(dir)) throw UnsafeBinDir();
         Paths.EnsureDir(dir);
@@ -140,6 +140,14 @@ internal static class DevtunnelCli
             await using (var file = Paths.CreatePrivateFile(tmp))
                 await (download ?? FetchAsync)(url, file, ct).ConfigureAwait(false);
 
+            await using (var input = File.OpenRead(tmp))
+            {
+                var actual = Convert.ToHexString(await SHA256.HashDataAsync(input, ct).ConfigureAwait(false));
+                var expected = download is not null && expectedSha256 is not null ? expectedSha256 : build.Sha256;
+                if (actual != expected)
+                    throw new InvalidDataException($"SHA-256 mismatch for {build.Asset} (expected {expected}, got {actual})");
+            }
+
             // macOS ships the CLI inside a zip; everything else is a raw executable.
             if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
                 ExtractZipBinary(tmp, staged);
@@ -155,6 +163,12 @@ internal static class DevtunnelCli
             // stdout, which would corrupt the first `-j` parse. Warm it up once
             // (discarding output) so real commands see clean JSON.
             try { await Proc.RunAsync(dest, new[] { "--version" }, ct).ConfigureAwait(false); } catch { }
+        }
+        catch (Exception e) when (e is HttpRequestException or IOException or InvalidDataException ||
+                                  e is OperationCanceledException && !ct.IsCancellationRequested)
+        {
+            throw new DtsshException($"could not install devtunnel {CliVersion}: {e.Message}; " +
+                "install devtunnel manually from https://aka.ms/devtunnels/download or set DTSSH_DEVTUNNEL to a trusted executable");
         }
         finally
         {
@@ -247,9 +261,11 @@ internal static class DevtunnelCli
 
     private static async Task FetchAsync(string url, Stream file, CancellationToken ct)
     {
-        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
-        await using var stream = await http.GetStreamAsync(url, ct).ConfigureAwait(false);
-        await stream.CopyToAsync(file, ct).ConfigureAwait(false);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromMinutes(10));
+        using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+        await using var stream = await http.GetStreamAsync(url, timeout.Token).ConfigureAwait(false);
+        await stream.CopyToAsync(file, timeout.Token).ConfigureAwait(false);
     }
 
     private static void ExtractZipBinary(string zipPath, string dest)
@@ -257,7 +273,7 @@ internal static class DevtunnelCli
         using var zip = ZipFile.OpenRead(zipPath);
         var entry = zip.Entries.FirstOrDefault(e =>
             Path.GetFileName(e.FullName) == "devtunnel" && !e.FullName.EndsWith('/'))
-            ?? throw new DtsshException("devtunnel binary not found inside downloaded zip");
+            ?? throw new InvalidDataException("devtunnel binary not found inside downloaded zip");
         using var src = entry.Open();
         using var outFile = Paths.CreatePrivateFile(dest);
         src.CopyTo(outFile);

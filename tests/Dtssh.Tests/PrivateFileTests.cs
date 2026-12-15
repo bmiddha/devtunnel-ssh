@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using Dtssh.Auth;
 using Dtssh.Infra;
@@ -187,7 +188,8 @@ public sealed class PrivateFileTests
             Assert.Null(Paths.OwnerId(Paths.CacheRoot()));
             Assert.False(Paths.RepairManagedBin());
             Assert.False(Directory.Exists(Paths.CacheRoot()));
-            Assert.Equal(DevtunnelCli.ManagedPath(), await DevtunnelCli.EnsureBinaryAsync(default, (_, s, ct) => CopyCli(scope, s, ct)));
+            var cli = new FakeDownload(scope);
+            Assert.Equal(DevtunnelCli.ManagedPath(), await DevtunnelCli.EnsureBinaryAsync(default, cli.Copy, cli.Sha256));
         }
         finally
         {
@@ -216,12 +218,13 @@ public sealed class PrivateFileTests
             Environment.SetEnvironmentVariable("PATH", "");
             Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", null);
             Assert.Null(DevtunnelCli.Resolve());
-            await Assert.ThrowsAsync<IOException>(() =>
+            await Assert.ThrowsAsync<DtsshException>(() =>
                 DevtunnelCli.EnsureBinaryAsync(default, (_, _, _) => throw new IOException("offline")));
             Assert.True(Paths.IsPrivateDir(Paths.BinDir()));
             Assert.False(File.Exists(managed));
             Assert.Null(DevtunnelCli.Resolve());
-            Assert.Equal(managed, await DevtunnelCli.EnsureBinaryAsync(default, (_, s, ct) => CopyCli(scope, s, ct)));
+            var cli = new FakeDownload(scope);
+            Assert.Equal(managed, await DevtunnelCli.EnsureBinaryAsync(default, cli.Copy, cli.Sha256));
             Assert.Equal(File.ReadAllBytes(scope.CliPath), File.ReadAllBytes(managed));
         }
         finally
@@ -252,7 +255,8 @@ public sealed class PrivateFileTests
         Paths.EnsureDir(Paths.BinDir());
         var lockPath = Path.Combine(Paths.BinDir(), "devtunnel.lock");
         var created = scope.Home("created-by-lock");
-        Task Download() => DevtunnelCli.DownloadAsync(download: (_, s, ct) => CopyCli(scope, s, ct));
+        var cli = new FakeDownload(scope);
+        Task Download() => DevtunnelCli.DownloadAsync(download: cli.Copy, expectedSha256: cli.Sha256);
         async Task DownloadWhileHeld(string held)
         {
             await using var holder = new FileStream(held, FileMode.Open, FileAccess.Read, FileShare.None);
@@ -355,20 +359,20 @@ public sealed class PrivateFileTests
         // A user private group makes the group bit harmless, so the copy stays trusted.
         var trusted = DevtunnelCli.TrustedBinary(managed) is not null;
         var (path, binary) = (Environment.GetEnvironmentVariable("PATH"), Environment.GetEnvironmentVariable("DTSSH_DEVTUNNEL"));
-        var calls = 0;
+        var cli = new FakeDownload(scope);
         try
         {
             Environment.SetEnvironmentVariable("PATH", "");
             Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", null);
-            Assert.Equal(managed, await DevtunnelCli.EnsureBinaryAsync(default, (_, s, ct) => { calls++; return CopyCli(scope, s, ct); }));
-            Assert.Equal(managed, await DevtunnelCli.EnsureBinaryAsync(default, (_, s, ct) => { calls++; return CopyCli(scope, s, ct); }));
+            Assert.Equal(managed, await DevtunnelCli.EnsureBinaryAsync(default, cli.Copy, cli.Sha256));
+            Assert.Equal(managed, await DevtunnelCli.EnsureBinaryAsync(default, cli.Copy, cli.Sha256));
         }
         finally
         {
             Environment.SetEnvironmentVariable("PATH", path);
             Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", binary);
         }
-        Assert.Equal(trusted ? 0 : 1, calls);
+        Assert.Equal(trusted ? 0 : 1, cli.Calls);
         if (!trusted)
         {
             Assert.False(File.GetUnixFileMode(Paths.CacheRoot()).HasFlag(UnixFileMode.GroupWrite));
@@ -399,17 +403,17 @@ public sealed class PrivateFileTests
         File.SetUnixFileMode(root, (UnixFileMode)rootMode);
         if (rootMode == 0x1fd && OperatingSystem.IsLinux() && Paths.UnixOwnerOnlyWrites(root)) return;
         var (path, binary) = (Environment.GetEnvironmentVariable("PATH"), Environment.GetEnvironmentVariable("DTSSH_DEVTUNNEL"));
-        var calls = 0;
+        var cli = new FakeDownload(scope);
         try
         {
             Environment.SetEnvironmentVariable("PATH", "");
             Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", null);
-            var e = await Assert.ThrowsAsync<DtsshException>(() => DevtunnelCli.EnsureBinaryAsync(default, (_, s, ct) => { calls++; return CopyCli(scope, s, ct); }));
+            var e = await Assert.ThrowsAsync<DtsshException>(() => DevtunnelCli.EnsureBinaryAsync(default, cli.Copy, cli.Sha256));
             Assert.Contains($"other users can modify {(rootMode == 0x1c0 ? bin : root)}; run `", e.Message);
             Assert.Contains("chmod go-w", e.Message);
             Assert.Contains("rm -f \"$d/bin/devtunnel\"", e.Message);
             Assert.EndsWith("or set DTSSH_DEVTUNNEL to a trusted executable", e.Message);
-            Assert.Equal(0, calls);
+            Assert.Equal(0, cli.Calls);
             Assert.Null(DevtunnelCli.TrustedBinary(managed));
             Assert.Null(DevtunnelCli.Resolve());
             Assert.True(File.Exists(managed));
@@ -418,14 +422,14 @@ public sealed class PrivateFileTests
             RunAdvice(e.Message);
             Assert.False(File.Exists(managed));
             Assert.Equal("keep", File.ReadAllText(other));
-            Assert.Equal(managed, await DevtunnelCli.EnsureBinaryAsync(default, (_, s, ct) => { calls++; return CopyCli(scope, s, ct); }));
+            Assert.Equal(managed, await DevtunnelCli.EnsureBinaryAsync(default, cli.Copy, cli.Sha256));
         }
         finally
         {
             Environment.SetEnvironmentVariable("PATH", path);
             Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", binary);
         }
-        Assert.Equal(1, calls);
+        Assert.Equal(1, cli.Calls);
         Assert.Equal(File.ReadAllBytes(scope.CliPath), File.ReadAllBytes(managed));
         Assert.False(File.Exists(managed + ".ran"));
     }
@@ -536,29 +540,43 @@ public sealed class PrivateFileTests
     public async Task ConcurrentFirstUseDownloadsOnce()
     {
         using var scope = new TestScope();
-        var calls = 0;
-        async Task Download(string _, Stream stream, CancellationToken ct)
+        var cli = new FakeDownload(scope);
+        async Task Download(string url, Stream stream, CancellationToken ct)
         {
-            Interlocked.Increment(ref calls);
             await Task.Delay(500, ct);
-            await CopyCli(scope, stream, ct);
+            await cli.Copy(url, stream, ct);
         }
-        var first = DevtunnelCli.DownloadAsync(download: Download, replace: false);
-        var second = DevtunnelCli.DownloadAsync(download: Download, replace: false);
+        var first = DevtunnelCli.DownloadAsync(download: Download, replace: false, expectedSha256: cli.Sha256);
+        var second = DevtunnelCli.DownloadAsync(download: Download, replace: false, expectedSha256: cli.Sha256);
         Assert.All(await Task.WhenAll(first, second), p => Assert.Equal(DevtunnelCli.ManagedPath(), p));
-        Assert.Equal(1, calls);
+        Assert.Equal(1, cli.Calls);
     }
 
-    private static async Task CopyCli(TestScope scope, Stream stream, CancellationToken ct)
+    private sealed class FakeDownload
     {
-        await using var input = File.OpenRead(scope.CliPath);
-        if (OperatingSystem.IsMacOS())
+        private readonly byte[] _bytes;
+        public string Sha256 { get; }
+        public int Calls;
+
+        public FakeDownload(TestScope scope)
         {
-            using var zip = new System.IO.Compression.ZipArchive(stream, System.IO.Compression.ZipArchiveMode.Create, true);
-            await using var entry = zip.CreateEntry("devtunnel").Open();
-            await input.CopyToAsync(entry, ct);
+            _bytes = File.ReadAllBytes(scope.CliPath);
+            if (OperatingSystem.IsMacOS())
+            {
+                using var stream = new MemoryStream();
+                using (var zip = new System.IO.Compression.ZipArchive(stream, System.IO.Compression.ZipArchiveMode.Create))
+                using (var entry = zip.CreateEntry("devtunnel").Open())
+                    entry.Write(_bytes);
+                _bytes = stream.ToArray();
+            }
+            Sha256 = Convert.ToHexString(SHA256.HashData(_bytes));
         }
-        else await input.CopyToAsync(stream, ct);
+
+        public Task Copy(string url, Stream stream, CancellationToken ct)
+        {
+            Interlocked.Increment(ref Calls);
+            return stream.WriteAsync(_bytes, ct).AsTask();
+        }
     }
 
     [Fact]
@@ -618,7 +636,7 @@ public sealed class PrivateFileTests
         using var scope = new TestScope();
         var managed = DevtunnelCli.ManagedPath();
         var dir = Paths.BinDir();
-        await Assert.ThrowsAsync<IOException>(() => DevtunnelCli.DownloadAsync(download: (_, stream, _) =>
+        await Assert.ThrowsAsync<DtsshException>(() => DevtunnelCli.DownloadAsync(download: (_, stream, _) =>
         {
             var temp = Assert.Single(Directory.GetFiles(dir, "devtunnel-dl-*"));
             Assert.Throws<IOException>(() => Paths.CreatePrivateFile(temp));
@@ -635,12 +653,39 @@ public sealed class PrivateFileTests
             var source = Path.ChangeExtension(scope.CliPath, ext);
             File.Copy(source, Path.Combine(dir, Path.GetFileName(source)));
         }
-        await DevtunnelCli.DownloadAsync(download: (_, stream, ct) => CopyCli(scope, stream, ct));
+        var cli = new FakeDownload(scope);
+        await DevtunnelCli.DownloadAsync(download: cli.Copy, expectedSha256: cli.Sha256);
         Assert.Equal(managed, DevtunnelCli.TrustedBinary(managed));
-        await Assert.ThrowsAsync<IOException>(() =>
+        await Assert.ThrowsAsync<DtsshException>(() =>
             DevtunnelCli.DownloadAsync(download: (_, _, _) => throw new IOException("offline")));
         Assert.Equal(File.ReadAllBytes(scope.CliPath), File.ReadAllBytes(managed));
         Assert.Empty(Directory.GetFiles(dir, "devtunnel-dl-*"));
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("empty")]
+    [InlineData("mismatch")]
+    [InlineData("interrupted")]
+    [InlineData("timeout")]
+    public async Task FailedDownloadNeverReplacesManagedCli(string failure)
+    {
+        using var scope = new TestScope();
+        var managed = DevtunnelCli.ManagedPath();
+        PrivateFiles.WriteAllText(managed, "original");
+        var error = await Assert.ThrowsAsync<DtsshException>(() => DevtunnelCli.DownloadAsync(download: (url, stream, _) =>
+        {
+            Assert.StartsWith("https://tunnelsassetsprod.blob.core.windows.net/cli/", url);
+            if (failure == "missing") throw new HttpRequestException("404");
+            if (failure != "empty") stream.Write("incomplete"u8);
+            if (failure == "interrupted") throw new IOException("connection closed");
+            if (failure == "timeout") throw new TaskCanceledException("timeout");
+            return Task.CompletedTask;
+        }));
+        if (failure is "empty" or "mismatch") Assert.Contains("SHA-256 mismatch", error.Message);
+        Assert.Contains("DTSSH_DEVTUNNEL", error.Message);
+        Assert.Equal("original", File.ReadAllText(managed));
+        Assert.Empty(Directory.GetFiles(Paths.BinDir(), "devtunnel-dl-*"));
     }
 
     [Theory]
