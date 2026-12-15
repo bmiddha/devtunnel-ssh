@@ -1,7 +1,7 @@
 name: 🎉 release (publish)
 
 # Runs when a `chore(release): vX` pull request (label `release`) is merged into
-# the default branch. Instead of rebuilding, it reuses the artifacts that
+# main. Instead of rebuilding, it reuses the artifacts that
 # build.yml already produced for the merge commit (the push-to-main build run),
 # waiting for that run to finish if it is still in progress. Then it tags the
 # commit and publishes the GitHub Release with changelog-based notes.
@@ -25,9 +25,10 @@ permissions:
 jobs:
   wait-build:
     name: ⏳ Wait for build
-    # Only for merged release PRs.
+    # Only for release PRs merged into main (the only branch build.yml builds on push).
     if: >-
       github.event.pull_request.merged == true &&
+      github.event.pull_request.base.ref == 'main' &&
       contains(github.event.pull_request.labels.*.name, 'release')
     runs-on: ubuntu-latest
     permissions:
@@ -35,6 +36,15 @@ jobs:
     outputs:
       run_id: ${{ steps.find.outputs.run_id }}
     steps:
+      - name: Validate release base
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          if [ "$BASE_REF" != "main" ]; then
+            echo "::error::release publication requires the literal main branch"; exit 1
+          fi
+
       - name: ⏳ Wait for build.yml to finish on the release commit
         id: find
         env:
@@ -46,7 +56,7 @@ jobs:
           # Poll for up to ~60 minutes (180 * 20s).
           for i in $(seq 1 180); do
             read -r run_id status conclusion < <(
-              gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?head_sha=$SHA&event=push" \
+              gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?head_sha=$SHA&event=push&branch=main" \
                 --jq '.workflow_runs[0] // empty | "\(.id) \(.status) \(.conclusion)"'
             ) || true
             if [ -z "${run_id:-}" ]; then
@@ -79,13 +89,15 @@ jobs:
     steps:
       - name: 🔑 Mint GitHub App token
         id: app-token
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
 
       - name: 📥 Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.merge_commit_sha }}
           fetch-depth: 0
@@ -115,15 +127,15 @@ jobs:
       actions: read
     steps:
       - name: 📥 Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.tag.outputs.tag }}
           fetch-depth: 0
 
       - name: 🧰 Install git-cliff
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
-          tool: git-cliff
+          tool: git-cliff@2.14.2
 
       - name: 📝 Generate release notes
         run: |
@@ -133,7 +145,7 @@ jobs:
           cat RELEASE_NOTES.md
 
       - name: ⬇️ Download built binaries
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: dtssh-*
           path: dist
