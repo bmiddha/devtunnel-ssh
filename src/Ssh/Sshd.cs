@@ -19,6 +19,7 @@ internal sealed class Sshd
     public string BinaryPath { get; init; } = "";
     public string? SftpServerPath { get; init; }
     public IReadOnlyDictionary<string, string>? Environment { get; init; }
+    public string? Account { get; init; }
     // Cleared by ValidateAsync for an sshd older than OpenSSH 9.8; see RenderConfig.
     public bool ExemptLoopbackFromPenalties { get; private set; } = true;
 
@@ -86,6 +87,9 @@ internal sealed class Sshd
         b.Append("PasswordAuthentication no\n");
         b.Append("KbdInteractiveAuthentication no\n");
         b.Append("PermitRootLogin no\n");
+        var account = Account ?? HostAccount.Name();
+        // Older sshd splits at '@'; '?' is safe because a non-root sshd can only log in its own user.
+        b.Append($"AllowUsers {account.Replace('@', '?')}\n");
         // UsePAM is not supported by Windows OpenSSH; emit it only elsewhere.
         if (!OperatingSystem.IsWindows())
             b.Append("UsePAM no\n");
