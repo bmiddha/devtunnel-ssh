@@ -52,6 +52,7 @@ internal static class Relay
             AccessToken = accessToken,
             TokenScopes = new[] { scope },
             IncludePorts = true,
+            IncludeAccessControl = scope == TunnelAccessScopes.Manage,
         };
         var tunnel = await mgmt.GetTunnelAsync(stub, options, ct).ConfigureAwait(false)
             ?? throw new DtsshException($"tunnel {tunnelId} not found or access denied");
@@ -60,6 +61,32 @@ internal static class Relay
         tunnel.AccessTokens ??= new Dictionary<string, string>();
         tunnel.AccessTokens[scope] = accessToken;
         return tunnel;
+    }
+
+    internal static async Task<Tunnel> FetchForHostingAsync(
+        TunnelManagementClient mgmt, string id, string hostToken, bool reused, CancellationToken ct)
+    {
+        if (!reused)
+            return await FetchTunnelAsync(mgmt, id, hostToken, TunnelAccessScopes.Host, ct).ConfigureAwait(false);
+
+        // Check and host the same snapshot. The relay must never receive the management token.
+        var token = await DevtunnelCli.IssueTokenAsync(id, TunnelAccessScopes.Manage, ct).ConfigureAwait(false);
+        var tunnel = await FetchTunnelAsync(mgmt, id, token, TunnelAccessScopes.Manage, ct).ConfigureAwait(false);
+        ValidateAccess(tunnel);
+        tunnel.AccessTokens = new Dictionary<string, string> { [TunnelAccessScopes.Host] = hostToken };
+        return tunnel;
+    }
+
+    internal static void ValidateAccess(Tunnel tunnel)
+    {
+        // Owner access is implicit. Tokens can't tell whether a named grant is the owner.
+        static bool HasGrant(TunnelAccessControl acl) =>
+            acl.Entries is null || acl.Entries.Any(e => e is null || !e.IsDeny);
+
+        if (tunnel.AccessControl is null || HasGrant(tunnel.AccessControl) ||
+            tunnel.Ports?.Any(p => p?.AccessControl is { } acl && HasGrant(acl)) == true)
+            throw new DtsshException("cannot verify owner-only access to the reused tunnel; " +
+                "check tunnel and port grants or create a new private tunnel and re-pair");
     }
 
     // Connects an in-process relay host for a tunnel, authorized solely by a
@@ -101,8 +128,11 @@ internal static class Relay
     internal static void ValidateHostedPorts(Tunnel tunnel, int sshPort)
     {
         SshInput.Port(sshPort);
-        if (tunnel.Ports is null || tunnel.Ports.Length != 1 || tunnel.Ports[0].PortNumber != sshPort)
+        if (tunnel.Ports is not [{ } port] || port.PortNumber != sshPort)
             throw new DtsshException("a dtssh host tunnel must contain only its configured SSH port");
+        if (!string.IsNullOrEmpty(port.Protocol) &&
+            !new[] { TunnelProtocol.Auto, TunnelProtocol.Tcp, "ssh" }.Contains(port.Protocol, StringComparer.OrdinalIgnoreCase))
+            throw new DtsshException("the configured SSH port must use auto, tcp or ssh");
     }
 
     // Shared token-refresh handler: asynchronously re-issues a scope-appropriate

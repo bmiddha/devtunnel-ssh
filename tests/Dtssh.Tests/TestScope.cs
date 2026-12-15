@@ -143,7 +143,7 @@ internal sealed class TestScope : IDisposable
     private static string Configuration => new DirectoryInfo(AppContext.BaseDirectory).Parent!.Name;
     private static string Extension => OperatingSystem.IsWindows() ? ".exe" : "";
 
-    private static string Binary() => Environment.GetEnvironmentVariable("DTSSH_TEST_BINARY") ??
+    internal static string Binary() => Environment.GetEnvironmentVariable("DTSSH_TEST_BINARY") ??
         Path.Combine(Repository(), "bin", Configuration, "net10.0", "dtssh" + Extension);
 
     public static string FakeCli() => Path.Combine(Repository(), "tests", "FakeDevtunnel", "bin", Configuration,

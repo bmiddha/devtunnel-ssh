@@ -273,6 +273,12 @@ Run `dtssh <command> --help` for options. Set `DTSSH_DEBUG=1` for diagnostics.
 a dev tunnel in-process via the
 [Dev Tunnels SDK](https://github.com/microsoft/dev-tunnels). Its tunnel must contain
 only the configured SSH port; connections to other forwarded ports are rejected.
+Before reusing a tunnel, dtssh checks that neither the tunnel nor its port
+grants access to others. It refuses reuse if it can't verify access.
+Hosting starts only after the dedicated `sshd` owns the loopback listeners
+and answers with an SSH banner. If `sshd` exits, dtssh stops the relay.
+On Linux, stopping an interactive host also ends processes started in its
+SSH sessions, including `tmux` and `nohup` jobs.
 Every client therefore reaches `sshd` from loopback, so dtssh exempts loopback from
 OpenSSH's per-source penalties (OpenSSH 9.8 and later). Otherwise a few failed
 logins by any one client, or by anyone who can connect to the tunnel, would lock

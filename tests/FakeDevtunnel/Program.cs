@@ -1,3 +1,8 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Dtssh.Commands;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -7,9 +12,13 @@ internal static class Program
 {
     private static int Main(string[] args)
     {
+        if (!OperatingSystem.IsWindows() && args is ["--signal-test", var binary, "2" or "15"])
+            return SignalTestAsync(binary, int.Parse(args[2])).GetAwaiter().GetResult();
         // Stands in for `sshd -t -f <config>` too: DTSSH_FAKE_SSHD=new accepts any config, old
         // rejects PerSourcePenaltyExemptList as sshd before OpenSSH 9.8 does, broken rejects all.
         var sshd = Environment.GetEnvironmentVariable("DTSSH_FAKE_SSHD");
+        if (sshd == "listen" && args is ["-D", "-e", "-f", var settings])
+            return Listen(settings);
         if (!string.IsNullOrEmpty(sshd) && args is ["-t", "-f", var config])
         {
             var text = File.ReadAllText(config);
@@ -33,6 +42,12 @@ internal static class Program
         var tunnel = state.Tunnels.FirstOrDefault(t => t.TunnelId == id);
         switch (args[0])
         {
+            case "delete":
+                if (args is not ["delete", _, "-f"]) return Fail("confirmation required");
+                if (tunnel is null) return Fail("test resource not found");
+                state.Tunnels.Remove(tunnel);
+                state.Save(path);
+                return 0;
             case "create":
                 tunnel = new SimulatedTunnel
                 {
@@ -67,6 +82,63 @@ internal static class Program
                 return Fail("fake service refuses this operation: " + args[0]);
         }
         Console.WriteLine(JsonSerializer.Serialize(new TunnelEnvelope { Tunnel = tunnel }, FakeJson.Default.TunnelEnvelope));
+        return 0;
+    }
+
+    [DllImport("libc")]
+    private static extern int setsid();
+
+    [DllImport("libc")]
+    private static extern int kill(int pid, int signal);
+
+    private static async Task<int> SignalTestAsync(string binary, int signal)
+    {
+        var group = setsid();
+        if (group <= 1 || group != Environment.ProcessId) return Fail("could not isolate test group");
+        using var supervisor = Process.Start(new ProcessStartInfo(binary, ["__supervise", "--", "/bin/sleep", "30"])
+        {
+            RedirectStandardInput = true, RedirectStandardOutput = true, UseShellExecute = false,
+        })!;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        try
+        {
+            var ready = await supervisor.StandardOutput.ReadLineAsync(timeout.Token);
+            if (ready?.Split(' ') is not ["started", var pid]) return Fail("supervisor: " + ready);
+            using var listener = Process.GetProcessById(int.Parse(pid));
+            using var lifetime = new CancellationTokenSource();
+            using var watch = HostShutdown.CancelOnExit(supervisor, lifetime);
+            using var relay = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+            var stopped = await HostShutdown.WaitForShutdownAsync(async (done, _) =>
+            {
+                if (kill(-group, signal) != 0) throw new IOException("could not signal test group");
+                await done.WaitAsync(timeout.Token);
+                await Task.Delay(150, timeout.Token);
+                if (listener.HasExited) throw new IOException("listener received the terminal signal");
+                // Simulate the child exiting while relay cleanup is still in flight.
+                supervisor.StandardInput.Close();
+                await supervisor.WaitForExitAsync(timeout.Token);
+                lifetime.Token.ThrowIfCancellationRequested();
+            }, relay);
+            return stopped && lifetime.IsCancellationRequested && listener.HasExited ? 0 : Fail("unclean shutdown");
+        }
+        finally
+        {
+            supervisor.StandardInput.Close();
+            await supervisor.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(6));
+        }
+    }
+
+    private static int Listen(string settings)
+    {
+        var port = int.Parse(File.ReadAllText(settings));
+        using var v4 = new TcpListener(IPAddress.Loopback, port);
+        using var v6 = Socket.OSSupportsIPv6 ? new TcpListener(IPAddress.IPv6Loopback, port) : null;
+        v4.Start();
+        try { v6?.Start(); }
+        catch (SocketException e) when (e.SocketErrorCode == SocketError.AddressNotAvailable) { }
+        using (var client = v4.AcceptTcpClient())
+            client.GetStream().Write("SSH-2.0-test\r\n"u8);
+        for (var i = 0; i < 600 && File.Exists(settings); i++) Thread.Sleep(50);
         return 0;
     }
 
