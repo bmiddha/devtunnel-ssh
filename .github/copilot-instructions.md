@@ -20,6 +20,15 @@ approve automatically or explicitly. It's a single **.NET 10 NativeAOT** CLI
   (dispatch: git-cliff version bump → opens a `chore(release)` PR),
   `release-publish.yml` (on release-PR merge: tag → build → publish),
   `conventional.yml` (PR check).
+- `README.md` is for users: install, getting started, everyday tasks and
+  migration. Reference material lives in `docs/`: `trust.md`, `service.md`,
+  `upgrading.md`, `troubleshooting.md`, `commands.md`, `how-it-works.md` and
+  `development.md`. Don't name a page `docs/security.md`: GitHub treats it as
+  the repository's security policy.
+  Keep the README short and link to `docs/`. Release notes link to the README
+  anchor `#migration-from-seed-based-pairing`, so keep that heading.
+- Update the README or `docs/` page that covers a behavior when you change it,
+  along with the command's `--help` text.
 
 ## NativeAOT rules (important)
 - All JSON must go through the source-gen `DtsshSerializerContext` (`src/Json/`);
