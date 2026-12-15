@@ -22,10 +22,9 @@ lock files with `dotnet restore tests/Dtssh.Tests/Dtssh.Tests.csproj --force-eva
 
 ## Tests
 
-None of the tests sign in, create tunnels, install services or open SSH
-listeners. They use synthetic metadata, temporary keys, a fake `devtunnel`
-CLI and an isolated SSH config. OpenSSH is used only to generate keys and to
-check generated configuration.
+Tests use a fake `devtunnel` CLI and isolated SSH state. None sign in to
+Dev Tunnels or create tunnels. By default they don't install services or
+open SSH listeners.
 
 Managed tests:
 
@@ -49,6 +48,10 @@ locally with `dotnet run --project tests/<name> -c Release`:
 
 `HostOptions` and `ServiceInstall` also take `--cli-smoke <path-to-dtssh>` to
 check a built binary, as CI does after publishing.
+
+CI's `live` job uses temporary keys and service names. `DTSSH_TEST_REAL_SSHD=1`
+enables loopback SSH tests. `ServiceInstall` takes `--launchd-smoke` on macOS
+or `--scheduler-smoke` and `--legacy-scheduler-smoke` on Windows.
 
 For manual experiments, set `DTSSH_HOME`, `DTSSH_SSH_CONFIG` and
 `DTSSH_SSH_AUTHORIZED_KEYS` so dtssh doesn't touch your real state.

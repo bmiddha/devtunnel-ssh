@@ -26,6 +26,12 @@ internal static class Program
         }
         if (args is ["--task-noop", ..]) return 0;
         if (args is ["--task-sleep"]) { Thread.Sleep(Timeout.Infinite); return 0; }
+        // The launchd smoke's agent: records each launch, then runs until stopped.
+        if (args is ["host", "--launchd-probe", var launches])
+        {
+            File.AppendAllText(launches, $"launched {Environment.ProcessId}\n");
+            Thread.Sleep(Timeout.Infinite);
+        }
         // Stands in for a v0.3.0 `dtssh host` under the task's cmd.exe.
         // Live probe only: drives SchtasksManager against a throwaway task.
         if (args is ["--probe", var probeTask, var op, .. var rest] && probeTask.StartsWith("\\dtssh-probe-", StringComparison.Ordinal))
@@ -84,6 +90,11 @@ internal static class Program
             if (args is ["--legacy-scheduler-smoke"])
             {
                 await LegacySchedulerSmokeAsync(root);
+                return 0;
+            }
+            if (args is ["--launchd-smoke"])
+            {
+                await LaunchdSmokeAsync(root);
                 return 0;
             }
             if (args is ["--cli-smoke", var exe])
@@ -1040,6 +1051,76 @@ internal static class Program
         var result = await Proc.RunAsync("schtasks.exe", args);
         Ensure(result.Ok, $"schtasks {string.Join(' ', args)}: exit {result.ExitCode}\n{result.Stdout}{result.Stderr}");
         return result.Stdout;
+    }
+
+    [DllImport("libc")]
+    private static extern uint getuid();
+
+    // Real launchd with a throwaway label (never the real agent): stop must not relaunch,
+    // start and restart must run one new host, uninstall must remove the agent.
+    private static async Task LaunchdSmokeAsync(string root)
+    {
+        if (!OperatingSystem.IsMacOS()) throw new PlatformNotSupportedException("launchd requires macOS");
+        var label = LaunchdManager.Label;
+        LaunchdManager.Label = "com.bmiddha.dtssh-probe-" + Guid.NewGuid().ToString("N");
+        var target = $"gui/{getuid()}/{LaunchdManager.Label}";
+        var manager = new LaunchdManager();
+        var launches = Path.Combine(root, "launches.txt");
+        async Task<bool> Loaded() => (await Proc.RunAsync("launchctl", ["print", target])).Ok;
+        // Waits for a new launch, then lets launchd settle (install's kickstart -k replaces
+        // its RunAtLoad launch). Only the newest launch may still run.
+        (int Pid, int Count) Launched(int atLeast)
+        {
+            WaitLines(launches, atLeast);
+            Thread.Sleep(TimeSpan.FromSeconds(3));
+            var pids = ReadLines(launches)!.Select(l => int.Parse(l.Split(' ')[1])).ToArray();
+            Ensure(pids[..^1].All(p => Exited(p)), "an earlier host is still running");
+            Ensure(!Exited(pids[^1], 0), "the host is not running");
+            return (pids[^1], pids.Length);
+        }
+        void Quiet(int count, string step)
+        {
+            Thread.Sleep(TimeSpan.FromSeconds(8)); // ThrottleInterval is 5 s.
+            Ensure(ReadLines(launches)?.Length == count, $"{step}: launchd relaunched the host");
+        }
+        try
+        {
+            // The agent runs this framework-dependent probe without `dotnet run`'s environment.
+            var dotnet = Path.GetFullPath(Path.Combine(
+                System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory(), "..", "..", ".."));
+            manager.Install(new ServiceConfig(Exe(), ["--launchd-probe", launches],
+                ["DTSSH_HOME=" + root, "DOTNET_ROOT=" + dotnet]));
+            var (first, count) = Launched(1);
+            Ensure(await Loaded(), "install did not load the agent");
+            Console.WriteLine($"PASS launchd install: {target} loaded, host {first} running");
+
+            manager.Stop();
+            Ensure(Exited(first) && !await Loaded(), "stop left the host or agent");
+            Quiet(count, "stop");
+            Console.WriteLine("PASS launchd stop: host ended, agent unloaded, no relaunch");
+
+            manager.Start();
+            var (second, started) = Launched(count + 1);
+            Ensure(started == count + 1 && await Loaded(), "start did not run one host");
+            Console.WriteLine($"PASS launchd start: host {second} running");
+
+            manager.Restart();
+            var (third, restarted) = Launched(started + 1);
+            Ensure(restarted == started + 1 && Exited(second) && await Loaded(), "restart did not replace the host");
+            Console.WriteLine($"PASS launchd restart: host {second} replaced by {third}");
+
+            manager.Uninstall();
+            Ensure(Exited(third) && !await Loaded() && !File.Exists(manager.UnitPath()), "uninstall left the host or agent");
+            Quiet(restarted, "uninstall");
+            Console.WriteLine("PASS launchd uninstall: host ended, agent unloaded, plist removed, no relaunch");
+        }
+        finally
+        {
+            if (await Loaded()) await Proc.RunAsync("launchctl", ["bootout", target]);
+            if (File.Exists(manager.UnitPath())) File.Delete(manager.UnitPath());
+            await Proc.RunAsync("launchctl", ["enable", target]);
+            LaunchdManager.Label = label;
+        }
     }
 
     private static async Task LegacySchedulerSmokeAsync(string root)

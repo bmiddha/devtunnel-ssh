@@ -12,8 +12,8 @@ internal static class Program
 {
     private static int Main(string[] args)
     {
-        if (!OperatingSystem.IsWindows() && args is ["--signal-test", var binary, "2" or "15"])
-            return SignalTestAsync(binary, int.Parse(args[2])).GetAwaiter().GetResult();
+        if (!OperatingSystem.IsWindows() && args is ["--signal-test", var binary, "2" or "15", .. var server] && server.Length is 0 or 2)
+            return SignalTestAsync(binary, int.Parse(args[2]), server).GetAwaiter().GetResult();
         // Stands in for `sshd -t -f <config>` too: DTSSH_FAKE_SSHD=new accepts any config, old
         // rejects PerSourcePenaltyExemptList as sshd before OpenSSH 9.8 does, broken rejects all.
         var sshd = Environment.GetEnvironmentVariable("DTSSH_FAKE_SSHD");
@@ -91,21 +91,31 @@ internal static class Program
     [DllImport("libc")]
     private static extern int kill(int pid, int signal);
 
-    private static async Task<int> SignalTestAsync(string binary, int signal)
+    // With [sshd, config], runs that real sshd and signals once stdin says "go", so the
+    // test can open a session first.
+    private static async Task<int> SignalTestAsync(string binary, int signal, string[] sshd)
     {
         var group = setsid();
         if (group <= 1 || group != Environment.ProcessId) return Fail("could not isolate test group");
-        using var supervisor = Process.Start(new ProcessStartInfo(binary, ["__supervise", "--", "/bin/sleep", "30"])
+        string[] command = sshd is [var path, var config]
+            ? ["__supervise", "--", path, "-D", "-e", "-f", config]
+            : ["__supervise", "--", "/bin/sleep", "30"];
+        using var supervisor = Process.Start(new ProcessStartInfo(binary, command)
         {
             RedirectStandardInput = true, RedirectStandardOutput = true, UseShellExecute = false,
         })!;
         Console.WriteLine(supervisor.Id);
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(sshd.Length == 0 ? 12 : 45));
         try
         {
             var ready = await supervisor.StandardOutput.ReadLineAsync(timeout.Token);
             if (ready?.Split(' ') is not ["started", var pid]) return Fail("supervisor: " + ready);
             using var listener = Process.GetProcessById(int.Parse(pid));
+            if (sshd.Length != 0)
+            {
+                Console.WriteLine("ready");
+                if (await Console.In.ReadLineAsync(timeout.Token) != "go") return Fail("test did not say go");
+            }
             using var lifetime = new CancellationTokenSource();
             using var watch = HostShutdown.CancelOnExit(supervisor, lifetime);
             using var relay = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
