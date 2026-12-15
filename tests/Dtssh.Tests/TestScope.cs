@@ -17,10 +17,22 @@ internal sealed class TestScope : IDisposable
     public string Root { get; } = Path.Combine(Path.GetTempPath(), "dtssh-tests-" + Guid.NewGuid().ToString("N"));
     public string StatePath => Path.Combine(Root, "service.json");
     public string LogPath => Path.Combine(Root, "calls.jsonl");
+    public string CliPath => Path.Combine(Root, "tools", Path.GetFileName(FakeCli()));
 
     public TestScope()
     {
         Directory.CreateDirectory(Root);
+        // Tests expect a private root whatever the umask or group.
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(Root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        // Build trees may be writable by other users. Run the fake from a private fixture.
+        var tools = Path.GetDirectoryName(CliPath)!;
+        PrivateFiles.EnsureDirectory(tools);
+        foreach (var file in Directory.GetFiles(Path.GetDirectoryName(FakeCli())!, "FakeDevtunnel*"))
+        {
+            var copy = Path.Combine(tools, Path.GetFileName(file));
+            File.Copy(file, copy);
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(copy, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        }
         new SimulationState().Save(StatePath);
         UseRole("unit");
     }
@@ -79,7 +91,7 @@ internal sealed class TestScope : IDisposable
             ["DTSSH_SSH_CONFIG"] = Config(role),
             ["DTSSH_SSH_AUTHORIZED_KEYS"] = Path.Combine(Profile(role), ".ssh", "authorized_keys"),
             [OperatingSystem.IsWindows() ? "USERPROFILE" : "HOME"] = Home(role),
-            ["DTSSH_DEVTUNNEL"] = FakeCli(),
+            ["DTSSH_DEVTUNNEL"] = CliPath,
             ["DTSSH_FAKE_STATE"] = StatePath,
             ["DTSSH_FAKE_LOG"] = LogPath,
             ["DTSSH_FAKE_FAIL"] = FailOperations,
@@ -111,12 +123,12 @@ internal sealed class TestScope : IDisposable
         var names = new[] { "DTSSH_DEVTUNNEL", "DTSSH_FAKE_STATE", "DTSSH_FAKE_LOG", "DTSSH_FAKE_FAIL" };
         var old = names.ToDictionary(n => n, Environment.GetEnvironmentVariable);
         UseRole(role);
-        Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", FakeCli());
+        Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", CliPath);
         Environment.SetEnvironmentVariable("DTSSH_FAKE_STATE", StatePath);
         Environment.SetEnvironmentVariable("DTSSH_FAKE_LOG", LogPath);
         Environment.SetEnvironmentVariable("DTSSH_FAKE_FAIL", "");
         // Never let an in-process call reach a real devtunnel CLI.
-        Assert.Equal(FakeCli(), Auth.DevtunnelCli.Binary());
+        Assert.Equal(CliPath, Auth.DevtunnelCli.Binary());
         return new Restore(() =>
         {
             foreach (var (name, value) in old) Environment.SetEnvironmentVariable(name, value);
@@ -175,7 +187,13 @@ internal sealed class TestScope : IDisposable
     {
         Environment.SetEnvironmentVariable("DTSSH_HOME", oldHome);
         Environment.SetEnvironmentVariable("DTSSH_SSH_CONFIG", oldConfig);
-        Directory.Delete(Root, recursive: true);
+        // Windows may retain a short-lived image mapping just after the fake CLI exits.
+        for (var attempt = 0; ; attempt++)
+        {
+            try { Directory.Delete(Root, recursive: true); break; }
+            catch (IOException e) when (OperatingSystem.IsWindows() && (e.HResult & 0xffff) == 32 && attempt < 8)
+            { Thread.Sleep(50); }
+        }
     }
 }
 

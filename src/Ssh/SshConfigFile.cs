@@ -100,8 +100,24 @@ internal static partial class SshConfigFile
             if (dryRun) return cfgPath;
             // OpenSSH uses the first value. Keep the verified binding before user defaults.
             var updated = block + remainder;
-            PinHostKey(Alias, HostPublicKey);
-            PrivateFiles.WriteAllText(cfgPath, updated, protectDirectory: false);
+            var pins = KnownHostsPath();
+            PrivateFiles.RejectLink(pins);
+            var previous = File.Exists(pins) ? File.ReadAllBytes(pins) : null;
+            PinHostKey(Alias, HostPublicKey, previous is null ? null : Encoding.UTF8.GetString(previous).TrimStart('\uFEFF'));
+            try { PrivateFiles.WriteAllText(cfgPath, updated, protectDirectory: false); }
+            catch
+            {
+                try
+                {
+                    if (previous is null) File.Delete(pins);
+                    else PrivateFiles.WriteAllBytes(pins, previous);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or DtsshException)
+                {
+                    Console.Error.WriteLine($"dtssh: could not restore {pins}: {e.Message}");
+                }
+                throw;
+            }
             return cfgPath;
         }
     }
@@ -195,13 +211,13 @@ internal static partial class SshConfigFile
         }
     }
 
-    private static void PinHostKey(string alias, string pub)
+    private static void PinHostKey(string alias, string pub, string? previous)
     {
         SshInput.Alias(alias);
         var line = alias + " " + SshPublicKey.Parse(pub).Line;
         var kh = KnownHostsPath();
-        var kept = File.Exists(kh)
-            ? PrivateFiles.ReadAllText(kh).Split('\n')
+        var kept = previous is not null
+            ? previous.Split('\n')
                 .Where(l => l.Length > 0 && !l.StartsWith(alias + " ", StringComparison.OrdinalIgnoreCase))
                 .ToList()
             : new List<string>();
