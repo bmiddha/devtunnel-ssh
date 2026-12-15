@@ -3,6 +3,28 @@
 All notable changes to this project are documented here. This file is generated
 from [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org).
+## [0.3.0] ([compare](https://github.com/bmiddha/devtunnel-ssh/compare/v0.2.4...v0.3.0)) - 2026-12-15
+
+### 🚀 Features
+
+- Approve the account's own requests and set up hosts in one step ([59304d8](https://github.com/bmiddha/devtunnel-ssh/commit/59304d8052c485921ffdd03d2aad851df0bacab3))
+
+### 🐛 Bug Fixes
+
+- Require host approval and pinned keys for SSH enrollment ([b6eb15e](https://github.com/bmiddha/devtunnel-ssh/commit/b6eb15efbfff43d89e0be2f82f598e3fa4f09cac))
+- Recover from saved tunnels that expired or were deleted ([e5f9e31](https://github.com/bmiddha/devtunnel-ssh/commit/e5f9e314ccc51e46bd6fb60ed8495db844143b23))
+- *(pair)* Require an explicit name outside the discovery namespace ([a1ca527](https://github.com/bmiddha/devtunnel-ssh/commit/a1ca527d9502426f36facfca61369210fa65d821))
+- *(doctor)* Identify obsolete pairing state without changing it ([662b6ea](https://github.com/bmiddha/devtunnel-ssh/commit/662b6eab04e59a9e3b2811a19ae53d861450788e))
+- *(discovery)* Keep uncertain lists from changing saved pairings ([bf0335d](https://github.com/bmiddha/devtunnel-ssh/commit/bf0335dfc0fdf59dd6bb2264e81f612c1a567a5c))
+- *(pair)* Bootstrap the tunnel CLI before looking up a host ([034fc9c](https://github.com/bmiddha/devtunnel-ssh/commit/034fc9c1080c9c92a68cdfee9863cc8c3e48750b))
+- *(discovery)* Preserve saved routes on partial host listings ([98fe78d](https://github.com/bmiddha/devtunnel-ssh/commit/98fe78d61de1f68530712e2fd2fca371b5fdd528))
+- *(discovery)* Plan pairing updates from one snapshot ([2acf5b3](https://github.com/bmiddha/devtunnel-ssh/commit/2acf5b38e7782eea8b92af7a2236619257573431))
+- *(discovery)* Let an offline tunnel's pairing follow its host ([7c7772e](https://github.com/bmiddha/devtunnel-ssh/commit/7c7772e4acf4a5a1170ec8f0d4f17a1ea3b77432))
+- *(discovery)* Give each alias one tunnel and keep refused claims from releasing pairings ([0c2fe36](https://github.com/bmiddha/devtunnel-ssh/commit/0c2fe36b429a09b4fbf66fec87d9f9c99483b077))
+- *(discovery)* Preserve listed holders and apply moves before reassignment ([dcc138e](https://github.com/bmiddha/devtunnel-ssh/commit/dcc138ec86956f8cbd075c6eec73c04b89db3d7d))
+- *(discovery)* Explain how to handle tunnels without descriptions ([a048608](https://github.com/bmiddha/devtunnel-ssh/commit/a048608532e53a7a2486d8e162c6ce4cff369670))
+
+
 ## [0.2.4] ([compare](https://github.com/bmiddha/devtunnel-ssh/compare/v0.2.3...v0.2.4)) - 2026-12-03
 
 ### 🐛 Bug Fixes
