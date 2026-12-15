@@ -47,13 +47,18 @@ internal static class ProxyCommand
         string tunnelId, int port, string token, Stream stdin, Stream stdout)
     {
         using var parent = ParentExitMonitor.Start();
+        Discovery.HostKey.RequirePairing(tunnelId, port);
+        // A first download can take longer than setup may; only ssh exiting cancels it.
+        if (string.IsNullOrEmpty(token))
+        {
+            try { await DevtunnelCli.EnsureBinaryAsync(parent.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (parent.Token.IsCancellationRequested) { return 0; }
+        }
         using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         using var setupCts = CancellationTokenSource.CreateLinkedTokenSource(
             parent.Token,
             timeoutCts.Token);
         var ct = setupCts.Token;
-
-        Discovery.HostKey.RequirePairing(tunnelId, port);
 
         try
         {

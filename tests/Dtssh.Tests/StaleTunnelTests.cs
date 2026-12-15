@@ -894,12 +894,12 @@ public sealed class StaleTunnelTests
         var old = names.ToDictionary(n => n, Environment.GetEnvironmentVariable);
         try
         {
-            Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", TestScope.FakeCli());
+            Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", scope.CliPath);
             Environment.SetEnvironmentVariable("DTSSH_FAKE_STATE", scope.StatePath);
             Environment.SetEnvironmentVariable("DTSSH_FAKE_LOG", scope.LogPath);
             Environment.SetEnvironmentVariable("DTSSH_FAKE_FAIL", "");
             // Never let this in-process call reach a real devtunnel CLI.
-            Assert.Equal(TestScope.FakeCli(), DevtunnelCli.Binary());
+            Assert.Equal(scope.CliPath, DevtunnelCli.Binary());
 
             await HostCommand.RequireReusableTunnelAsync("host-one.usw2", meta, savedPath, default);
             scope.RemoveTunnel("host-one.usw2");

@@ -22,7 +22,8 @@ internal static class PrivateFiles
         else
         {
             const UnixFileMode mode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
-            Directory.CreateDirectory(path, mode);
+            // CreateDirectory(path, mode) gives missing parents the umask default, so create them first.
+            Paths.EnsureDir(path);
             File.SetUnixFileMode(path, mode);
         }
     }
@@ -52,7 +53,10 @@ internal static class PrivateFiles
         return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
     }
 
-    public static void WriteAllText(string path, string contents, bool protectDirectory = true)
+    public static void WriteAllText(string path, string contents, bool protectDirectory = true) =>
+        WriteAllBytes(path, Encoding.UTF8.GetBytes(contents), protectDirectory);
+
+    public static void WriteAllBytes(string path, byte[] contents, bool protectDirectory = true)
     {
         var directory = Path.GetDirectoryName(Path.GetFullPath(path))!;
         if (protectDirectory || !Directory.Exists(directory))
@@ -77,9 +81,7 @@ internal static class PrivateFiles
                     FileShare.None, 4096, FileOptions.None, FileSecurity())
                 : new FileStream(temporary, options))
             {
-                using var writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true);
-                writer.Write(contents);
-                writer.Flush();
+                stream.Write(contents);
                 stream.Flush(flushToDisk: true);
             }
             File.Move(temporary, path, overwrite: true);

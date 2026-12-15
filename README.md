@@ -31,7 +31,16 @@ Both installers download a prebuilt binary from the latest
 [GitHub Release](https://github.com/bmiddha/devtunnel-ssh/releases).
 OpenSSH `ssh` and `ssh-keygen` are required. Linux/macOS
 hosts also need `sshd`; Windows hosts use the pinned portable OpenSSH download.
-The `devtunnel` CLI is auto-downloaded if no installed copy is available.
+dtssh checks `PATH`, its own cache, `~/bin` and (on Unix) `/usr/local/bin`
+for `devtunnel`, then downloads it if needed. Set `DTSSH_DEVTUNNEL` to
+override lookup with an absolute path. Use a regular executable in a directory
+that only you or system administrators can modify. Links and their targets
+must both be trusted. Linux private user groups (local files or NSS) are
+supported. On Linux, dtssh removes group write from its own directories,
+deletes the old copy and downloads a fresh one; downloads run one at a time.
+Elsewhere, or when anyone can write there, it stops and names the commands to
+run. On macOS, dtssh skips group-writable Homebrew paths and uses its own
+download instead.
 
 ## Use it
 

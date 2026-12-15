@@ -13,25 +13,46 @@ namespace Dtssh.Auth;
 // long-lived host/client connections run in-process on the DevTunnels SDK.
 internal static class DevtunnelCli
 {
-    private static string? cached;
+    public static string Binary() => Resolve() ?? throw new DtsshException(
+        "trusted devtunnel CLI not found; run `dtssh login` (auto-downloads it), " +
+        "install from https://aka.ms/devtunnels/download, or set DTSSH_DEVTUNNEL");
 
-    // Resolves the devtunnel executable, honouring DTSSH_DEVTUNNEL.
-    public static string Binary()
+    internal static string? Resolve(bool includeDefaults = true)
     {
-        if (cached is not null) return cached;
-
         var env = Environment.GetEnvironmentVariable("DTSSH_DEVTUNNEL");
-        if (!string.IsNullOrEmpty(env)) return cached = env;
+        if (!string.IsNullOrEmpty(env))
+            return TrustedBinary(env) ?? throw new DtsshException(
+                "DTSSH_DEVTUNNEL must be an absolute path to a trusted executable in a private directory");
 
-        var onPath = Which("devtunnel");
-        if (onPath is not null) return cached = onPath;
+        return Candidates(includeDefaults).Select(TrustedBinary).FirstOrDefault(path => path is not null);
+    }
 
-        foreach (var c in DefaultLocations())
-            if (File.Exists(c)) return cached = c;
-
-        throw new DtsshException(
-            "devtunnel CLI not found; run `dtssh login` (auto-downloads it), " +
-            "install from https://aka.ms/devtunnels/download, or set DTSSH_DEVTUNNEL");
+    internal static string? TrustedBinary(string path)
+    {
+        if (!Path.IsPathFullyQualified(path) || !File.Exists(path)) return null;
+        try
+        {
+            var file = new FileInfo(path);
+            for (var depth = 0; file.Attributes.HasFlag(FileAttributes.ReparsePoint); depth++)
+            {
+                if (depth >= 32 || file.DirectoryName is not { } parent || !Paths.IsPrivateDir(parent) ||
+                    !Paths.TrustedLink(file.FullName) || file.ResolveLinkTarget(false) is not FileInfo target)
+                    return null;
+                file = target;
+            }
+            if (!file.Exists || file.DirectoryName is not { } dir) return null;
+            if (!Paths.IsPrivateDir(dir)) return null;
+            if (OperatingSystem.IsWindows())
+                return file.Extension.Equals(".exe", StringComparison.OrdinalIgnoreCase) &&
+                    Paths.OwnerOnlyWrites(file.GetAccessControl()) ? file.FullName : null;
+            const UnixFileMode execute = UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute;
+            if ((file.UnixFileMode & execute) == 0 || !Paths.UnixOwnerOnlyWrites(file.FullName)) return null;
+            return file.FullName;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     public static string ManagedPath()
@@ -72,15 +93,22 @@ internal static class DevtunnelCli
     // managed bin dir if it is not already available. Progress is written to
     // stderr. Used by login/host/discover/service so first-time setup needs no
     // manual CLI install.
-    public static async Task<string> EnsureBinaryAsync(CancellationToken ct = default)
+    public static Task<string> EnsureBinaryAsync(CancellationToken ct = default) => EnsureBinaryAsync(ct, null);
+
+    internal static async Task<string> EnsureBinaryAsync(CancellationToken ct,
+        Func<string, Stream, CancellationToken, Task>? download)
     {
-        try { return Binary(); }
-        catch (DtsshException) { return await DownloadAsync(ct).ConfigureAwait(false); }
+        if (Resolve() is { } found) return found;
+        // dtssh 0.3.0 under umask 002 left its directories group-writable. Make them private,
+        // deleting the managed copy first: one others could have replaced must never become trusted.
+        if (Paths.CanRepairManagedBin) Paths.RepairManagedBin();
+        return await DownloadAsync(ct, download, replace: false).ConfigureAwait(false);
     }
 
-    // Fetches the official devtunnel CLI for the current platform into dtssh's
-    // managed bin dir and returns its path, replacing any existing copy.
-    public static async Task<string> DownloadAsync(CancellationToken ct = default)
+    // Fetches the official devtunnel CLI for the current platform into dtssh's managed bin
+    // dir and returns its path. Without replace, a trusted copy installed meanwhile is kept.
+    public static async Task<string> DownloadAsync(CancellationToken ct = default,
+        Func<string, Stream, CancellationToken, Task>? download = null, bool replace = true)
     {
         var key = PlatformKey();
         if (!DownloadUrls.TryGetValue(key, out var url))
@@ -88,42 +116,132 @@ internal static class DevtunnelCli
                 $"no devtunnel CLI download available for {key}; install manually from " +
                 "https://aka.ms/devtunnels/download or set DTSSH_DEVTUNNEL");
 
-        Paths.EnsureDir(Paths.BinDir());
+        var dir = Paths.BinDir();
+        if (!Path.IsPathFullyQualified(dir) || !Paths.CanMakePrivateDir(dir)) throw UnsafeBinDir();
+        Paths.EnsureDir(dir);
+        if (!Paths.IsPrivateDir(dir)) throw UnsafeBinDir();
         var dest = ManagedPath();
-        Console.Error.WriteLine($"dtssh: devtunnel CLI not found — downloading official build for {key}...");
+        var lockPath = Path.Combine(dir, "devtunnel.lock");
+        // Others could plant the lock while bin was group-writable. bin is private now, so
+        // nothing can replace the entry between this check and the open.
+        if (!OperatingSystem.IsWindows()) RemovePlantedLock(lockPath);
+
+        // One download at a time: Windows can't replace a devtunnel.exe another process runs.
+        await using var gate = await LockAsync(lockPath, ct).ConfigureAwait(false);
+        if (!replace && TrustedBinary(dest) is { } ready) return ready;
+        Console.Error.WriteLine($"dtssh: no trusted devtunnel CLI found — downloading official build for {key}...");
         Log.Debugf("download: fetching devtunnel CLI from {0} -> {1}", url, dest);
 
-        var tmp = Path.Combine(Paths.BinDir(), "devtunnel-dl-" + Guid.NewGuid().ToString("N"));
+        var tmp = Path.Combine(dir, "devtunnel-dl-" + Guid.NewGuid().ToString("N"));
+        var staged = tmp + ".bin";
         try
         {
-            using (var http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) })
-            await using (var stream = await http.GetStreamAsync(url, ct).ConfigureAwait(false))
-            await using (var file = File.Create(tmp))
-                await stream.CopyToAsync(file, ct).ConfigureAwait(false);
+            await using (var file = Paths.CreatePrivateFile(tmp))
+                await (download ?? FetchAsync)(url, file, ct).ConfigureAwait(false);
 
             // macOS ships the CLI inside a zip; everything else is a raw executable.
             if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
-                ExtractZipBinary(tmp, dest);
+                ExtractZipBinary(tmp, staged);
             else
-                File.Copy(tmp, dest, overwrite: true);
+                File.Move(tmp, staged);
 
-            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-                try { File.SetUnixFileMode(dest, (UnixFileMode)0b111_101_101); } catch { }
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(staged, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            File.Move(staged, dest, overwrite: true);
+            if (TrustedBinary(dest) is null) throw UnsafeBinDir();
 
             // Freshly downloaded devtunnel prints a one-time first-run notice to
             // stdout, which would corrupt the first `-j` parse. Warm it up once
             // (discarding output) so real commands see clean JSON.
-            cached = dest;
             try { await Proc.RunAsync(dest, new[] { "--version" }, ct).ConfigureAwait(false); } catch { }
         }
         finally
         {
-            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            foreach (var path in new[] { tmp, staged })
+            {
+                try { File.Delete(path); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                { Console.Error.WriteLine($"dtssh: could not remove temporary download: {e.Message}"); }
+            }
         }
 
-        cached = dest;
         Console.Error.WriteLine($"dtssh: devtunnel CLI installed at {dest}");
         return dest;
+
+        DtsshException UnsafeBinDir()
+        {
+            var bad = OperatingSystem.IsWindows() ? null : Paths.UnsafeAncestor(dir);
+            if (bad is null)
+                return new($"cannot install devtunnel in {dir}; check directory ownership and write permissions or set DTSSH_DEVTUNNEL to a trusted executable");
+            var owner = OperatingSystem.IsWindows() ? null : Paths.OwnerId(bad);
+            if (owner != Paths.CurrentUserId())
+                return new($"cannot install devtunnel in {dir}: other users can modify {bad} (owned by uid {owner?.ToString() ?? "unknown"}); " +
+                    "set DTSSH_HOME to a private directory or DTSSH_DEVTUNNEL to a trusted executable");
+            var fix = "chmod go-w " + ShellQuote(bad);
+            // Where the repair didn't run, a copy others could replace would become trusted once the
+            // directory is fixed. Remove only that file, or the link standing in for bin.
+            var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Paths.CacheRoot()));
+            if (bad == root || bad == Path.Combine(root, "bin"))
+                fix += " && rm -f " + ShellQuote(new DirectoryInfo(dir).LinkTarget is null ? ManagedPath() : dir);
+            return new($"cannot install devtunnel in {dir}: other users can modify {bad}; run `{fix}` or set DTSSH_DEVTUNNEL to a trusted executable");
+        }
+    }
+
+    private static string ShellQuote(string path) =>
+        path.Length > 0 && path.All(c => char.IsAsciiLetterOrDigit(c) || "/._-+,:@%".Contains(c)) ? path : "'" + path.Replace("'", @"'\''") + "'";
+
+    // Waits only while another process holds the lock; any other failure is reported at once.
+    internal static async Task<FileStream> LockAsync(string path, CancellationToken ct)
+    {
+        var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None };
+        if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        var waited = false;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                var stream = new FileStream(path, options);
+                // The create mode is subject to umask; RemovePlantedLock keeps nothing but 0600.
+                if (!OperatingSystem.IsWindows())
+                {
+                    try { File.SetUnixFileMode(stream.SafeFileHandle, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
+                    catch { stream.Dispose(); throw; }
+                }
+                return stream;
+            }
+            catch (IOException e) when (Contended(e))
+            {
+                if (clock.Elapsed > TimeSpan.FromMinutes(10))
+                    throw new DtsshException($"timed out waiting for another devtunnel download ({path})");
+                if (!waited) Console.Error.WriteLine("dtssh: waiting for another devtunnel download to finish...");
+                waited = true;
+                await Task.Delay(250, ct).ConfigureAwait(false);
+            }
+        }
+    }
+
+    // Windows: sharing or lock violation. Unix: .NET reports flock's EWOULDBLOCK as the HResult.
+    internal static bool Contended(IOException e) => e.GetType() == typeof(IOException) &&
+        (OperatingSystem.IsWindows() ? (e.HResult & 0xFFFF) is 32 or 33 : e.HResult == (OperatingSystem.IsMacOS() ? 35 : 11));
+
+    // Keeps only the private, single-link file LockAsync creates. Anything else could be another
+    // user's file, a link, or a hard link to one of ours that someone else holds locked.
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    private static void RemovePlantedLock(string path)
+    {
+        if (Paths.LStat(path) is not { } st || (st.Mode & 0xF000) == 0x8000 && st.Uid == Paths.CurrentUserId() &&
+            (st.Mode & 0x3F) == 0 && st.Links == 1)
+            return;
+        Log.Debugf("download: removing untrusted lock entry {0}", path);
+        File.Delete(path); // unlink: never follows a link
+    }
+
+    private static async Task FetchAsync(string url, Stream file, CancellationToken ct)
+    {
+        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+        await using var stream = await http.GetStreamAsync(url, ct).ConfigureAwait(false);
+        await stream.CopyToAsync(file, ct).ConfigureAwait(false);
     }
 
     private static void ExtractZipBinary(string zipPath, string dest)
@@ -133,34 +251,19 @@ internal static class DevtunnelCli
             Path.GetFileName(e.FullName) == "devtunnel" && !e.FullName.EndsWith('/'))
             ?? throw new DtsshException("devtunnel binary not found inside downloaded zip");
         using var src = entry.Open();
-        using var outFile = File.Create(dest);
+        using var outFile = Paths.CreatePrivateFile(dest);
         src.CopyTo(outFile);
     }
 
-    private static IEnumerable<string> DefaultLocations()
+    private static IEnumerable<string> Candidates(bool includeDefaults)
     {
-        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var name = OperatingSystem.IsWindows() ? "devtunnel.exe" : "devtunnel";
+        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
+            if (Path.IsPathFullyQualified(dir)) yield return Path.Combine(dir, name);
         yield return ManagedPath();
-        yield return Path.Combine(home, "bin", "devtunnel");
-        yield return "/usr/local/bin/devtunnel";
-    }
-
-    private static string? Which(string exe)
-    {
-        var path = Environment.GetEnvironmentVariable("PATH");
-        if (string.IsNullOrEmpty(path)) return null;
-        var isWin = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
-        var names = isWin ? new[] { exe + ".exe", exe + ".cmd", exe } : new[] { exe };
-        foreach (var dir in path.Split(Path.PathSeparator))
-        {
-            if (string.IsNullOrEmpty(dir)) continue;
-            foreach (var n in names)
-            {
-                var full = Path.Combine(dir, n);
-                if (File.Exists(full)) return full;
-            }
-        }
-        return null;
+        if (!includeDefaults) yield break;
+        yield return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "bin", name);
+        if (!OperatingSystem.IsWindows()) yield return "/usr/local/bin/devtunnel";
     }
 
     // Runs `devtunnel user login` interactively, passing extra flags through.
@@ -177,7 +280,8 @@ internal static class DevtunnelCli
     public static async Task<string> IssueTokenAsync(string tunnelId, string scope, CancellationToken ct = default)
     {
         SshInput.TunnelId(tunnelId);
-        var r = await Proc.RunAsync(Binary(), new[] { "token", tunnelId, "--scopes", scope, "-j" }, ct)
+        var binary = await EnsureBinaryAsync(ct).ConfigureAwait(false);
+        var r = await Proc.RunAsync(binary, new[] { "token", tunnelId, "--scopes", scope, "-j" }, ct)
             .ConfigureAwait(false);
         if (!r.Ok)
             throw new DtsshException($"issue {scope} token for {tunnelId}: {r.StderrTrim}");

@@ -1,11 +1,640 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using Dtssh.Auth;
 using Dtssh.Infra;
+using Dtssh.Ssh;
 
 namespace Dtssh.Tests;
 
 public sealed class PrivateFileTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FailedConfigWriteRestoresPins(bool replace)
+    {
+        using var scope = new TestScope();
+        var config = Paths.SshConfigPath();
+        var pins = SshConfigFile.KnownHostsPath();
+        if (replace)
+        {
+            scope.Entry().Install();
+            scope.Entry("dt-other").Install();
+            File.WriteAllBytes(pins, [0xef, 0xbb, 0xbf, .. File.ReadAllBytes(pins), 0x0d, 0x0a]);
+            File.Delete(config);
+        }
+        var before = File.Exists(pins) ? File.ReadAllBytes(pins) : null;
+        Directory.CreateDirectory(config);
+        var error = Record.Exception(() => scope.Entry(hostKey: TestScope.Key(2)).Install(replace));
+        Assert.True(error is IOException or UnauthorizedAccessException, error?.ToString());
+        Assert.Equal(before, File.Exists(pins) ? File.ReadAllBytes(pins) : null);
+    }
+
+    [Fact]
+    public void GroupWriteRequiresASolePrimaryUserAndNoOtherMembers()
+    {
+        string[] users = ["one:x:10:20:"];
+        Assert.True(Paths.IsPrivateGroup("10", "20", users, ["one:x:20:"]));
+        Assert.False(Paths.IsPrivateGroup("10", "20", users, ["one:x:20:two"]));
+        Assert.False(Paths.IsPrivateGroup("10", "20", [.. users, "two:x:11:20:"], ["one:x:20:"]));
+        Assert.False(Paths.IsPrivateGroup("10", "20", users, []));
+    }
+
+    [Fact]
+    public void NssPrivateGroupFollowsPamUmaskUsergroups()
+    {
+        Assert.True(Paths.IsUserPrivateGroup("ann", 20, "ann", 20, []));
+        Assert.True(Paths.IsUserPrivateGroup("ann", 20, "ann", 20, ["ann"]));
+        Assert.False(Paths.IsUserPrivateGroup("ann", 20, "ann", 20, ["ann", "bob"]));
+        Assert.False(Paths.IsUserPrivateGroup("ann", 20, "staff", 20, []));
+        Assert.False(Paths.IsUserPrivateGroup("ann", 21, "ann", 20, []));
+    }
+
+    [Fact]
+    public void NssLookupsMatchTheSystem()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        static (int Code, string Text) Id(string flag)
+        {
+            using var p = Process.Start(new ProcessStartInfo("id", flag) { RedirectStandardOutput = true, RedirectStandardError = true })!;
+            var text = p.StandardOutput.ReadToEnd().Trim();
+            p.WaitForExit();
+            return (p.ExitCode, text);
+        }
+        var uid = uint.Parse(Id("-u").Text);
+        var gid = uint.Parse(Id("-g").Text);
+        Assert.Null(Paths.LookupUser(4_000_000_000));
+        // A uid NSS can't name has no lookup, so its group write is never trusted.
+        if (Id("-un") is not (0, var name))
+        {
+            Assert.Null(Paths.LookupUser(uid));
+            return;
+        }
+        Assert.Equal((name, gid), Paths.LookupUser(uid));
+        if (Id("-gn") is (0, var group)) Assert.Equal(group, Paths.LookupGroup(gid)?.Name);
+        else Assert.Null(Paths.LookupGroup(gid));
+    }
+
+    [Fact]
+    public void LinuxExtendedAclGrantIsRejected()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        using var scope = new TestScope();
+        var dir = scope.Home("acl");
+        Directory.CreateDirectory(dir);
+        File.SetUnixFileMode(dir, (UnixFileMode)0x1ed); // 0755
+        Assert.False(Paths.HasExtendedAcl(dir));
+        // POSIX ACL v2: owner rwx, nobody rwx, group r-x, mask rwx, other r-x.
+        var acl = new List<byte>(BitConverter.GetBytes(2u));
+        foreach (var (tag, perm, id) in new (ushort, ushort, uint)[]
+            { (0x01, 7, uint.MaxValue), (0x02, 7, 65534), (0x04, 5, uint.MaxValue), (0x10, 7, uint.MaxValue), (0x20, 5, uint.MaxValue) })
+            acl.AddRange([.. BitConverter.GetBytes(tag), .. BitConverter.GetBytes(perm), .. BitConverter.GetBytes(id)]);
+        Assert.Equal(0, SetXattr(dir, "system.posix_acl_access", [.. acl], (nuint)acl.Count, 0));
+        Assert.True(File.GetUnixFileMode(dir).HasFlag(UnixFileMode.GroupWrite));
+        Assert.True(Paths.HasExtendedAcl(dir));
+        Assert.False(Paths.UnixOwnerOnlyWrites(dir));
+    }
+
+    [DllImport("libc", EntryPoint = "setxattr", SetLastError = true)]
+    private static extern int SetXattr(string path, string name, byte[] value, nuint size, int flags);
+
+    [DllImport("libc", EntryPoint = "umask")]
+    private static extern uint Umask(uint mask);
+
+    [Fact]
+    public void PrivateDirectoryParentsArePrivateUnderUmask002()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        using var scope = new TestScope();
+        var leaf = Path.Combine(scope.Root, "a", "b", "c");
+        var old = Umask(0x2);
+        try { PrivateFiles.EnsureDirectory(leaf); }
+        finally { Umask(old); }
+        for (var d = leaf; d != scope.Root; d = Path.GetDirectoryName(d)!)
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(d));
+    }
+
+    [Fact]
+    public void RepairStopsAtOtherWrite()
+    {
+        if (!Paths.CanRepairManagedBin) return;
+        using var scope = new TestScope();
+        const UnixFileMode mode775 = (UnixFileMode)0x1fd, mode777 = (UnixFileMode)0x1ff, mode755 = (UnixFileMode)0x1ed;
+        var home = Paths.CacheRoot();
+        Directory.CreateDirectory(Paths.BinDir());
+        foreach (var path in new[] { home, Paths.BinDir() }) File.SetUnixFileMode(path, mode775);
+        Assert.True(Paths.RepairManagedBin());
+        foreach (var path in new[] { home, Paths.BinDir() }) Assert.Equal(mode755, File.GetUnixFileMode(path));
+        Assert.False(Paths.RepairManagedBin());
+
+        // Others could already swap what lies below an other-writable directory.
+        File.SetUnixFileMode(home, mode777);
+        File.SetUnixFileMode(Paths.BinDir(), mode775);
+        Assert.False(Paths.RepairManagedBin());
+        Assert.Equal(mode775, File.GetUnixFileMode(Paths.BinDir()));
+
+        // Nothing is repaired under an unsafe parent.
+        File.SetUnixFileMode(home, mode775);
+        File.SetUnixFileMode(scope.Root, mode777);
+        try { Assert.False(Paths.RepairManagedBin()); }
+        finally { File.SetUnixFileMode(scope.Root, (UnixFileMode)0x1c0); }
+        Assert.Equal(mode775, File.GetUnixFileMode(home));
+    }
+
+    [Fact]
+    public async Task RepairNeverUnlinksThroughASymlinkedBin()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        using var scope = new TestScope();
+        var root = Paths.CacheRoot();
+        Directory.CreateDirectory(root);
+        SetAcl(root, 7);
+        var outside = scope.Home("outside");
+        PrivateFiles.EnsureDirectory(outside);
+        Directory.CreateSymbolicLink(Paths.BinDir(), outside);
+        var target = Path.Combine(outside, "devtunnel");
+        File.WriteAllText(target, "not managed by dtssh");
+        var (path, binary) = (Environment.GetEnvironmentVariable("PATH"), Environment.GetEnvironmentVariable("DTSSH_DEVTUNNEL"));
+        try
+        {
+            Environment.SetEnvironmentVariable("PATH", "");
+            Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", null);
+            await Assert.ThrowsAsync<DtsshException>(() => DevtunnelCli.EnsureBinaryAsync(default,
+                (_, _, _) => throw new InvalidOperationException("downloaded through a link")));
+            Assert.Equal("not managed by dtssh", File.ReadAllText(target));
+            Assert.True(File.GetUnixFileMode(root).HasFlag(UnixFileMode.GroupWrite));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PATH", path);
+            Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", binary);
+        }
+    }
+
+    [Fact]
+    public async Task FirstInstallWithMissingCacheParents()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        using var scope = new TestScope();
+        scope.UseRole(Path.Combine("missing", "home"));
+        var (path, binary) = (Environment.GetEnvironmentVariable("PATH"), Environment.GetEnvironmentVariable("DTSSH_DEVTUNNEL"));
+        try
+        {
+            Environment.SetEnvironmentVariable("PATH", "");
+            Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", null);
+            Assert.Null(Paths.OwnerId(Paths.CacheRoot()));
+            Assert.False(Paths.RepairManagedBin());
+            Assert.False(Directory.Exists(Paths.CacheRoot()));
+            Assert.Equal(DevtunnelCli.ManagedPath(), await DevtunnelCli.EnsureBinaryAsync(default, (_, s, ct) => CopyCli(scope, s, ct)));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PATH", path);
+            Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", binary);
+        }
+    }
+
+    [Fact]
+    public async Task RepairDeletesTheOldCopyBeforeTrustingTheChain()
+    {
+        if (!Paths.CanRepairManagedBin) return;
+        using var scope = new TestScope();
+        var home = Paths.CacheRoot();
+        Directory.CreateDirectory(Paths.BinDir());
+        var managed = DevtunnelCli.ManagedPath();
+        File.WriteAllText(managed, "possibly replaced");
+        File.SetUnixFileMode(managed, (UnixFileMode)0x1c0);
+        File.SetUnixFileMode(Paths.BinDir(), (UnixFileMode)0x1c0);
+        // A group-write grant to another user: untrusted until repair lowers the ACL mask.
+        File.SetUnixFileMode(home, (UnixFileMode)0x1fd);
+        SetAcl(home, 7);
+        var (path, binary) = (Environment.GetEnvironmentVariable("PATH"), Environment.GetEnvironmentVariable("DTSSH_DEVTUNNEL"));
+        try
+        {
+            Environment.SetEnvironmentVariable("PATH", "");
+            Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", null);
+            Assert.Null(DevtunnelCli.Resolve());
+            await Assert.ThrowsAsync<IOException>(() =>
+                DevtunnelCli.EnsureBinaryAsync(default, (_, _, _) => throw new IOException("offline")));
+            Assert.True(Paths.IsPrivateDir(Paths.BinDir()));
+            Assert.False(File.Exists(managed));
+            Assert.Null(DevtunnelCli.Resolve());
+            Assert.Equal(managed, await DevtunnelCli.EnsureBinaryAsync(default, (_, s, ct) => CopyCli(scope, s, ct)));
+            Assert.Equal(File.ReadAllBytes(scope.CliPath), File.ReadAllBytes(managed));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PATH", path);
+            Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", binary);
+        }
+    }
+
+    [Fact]
+    public async Task DownloadLockFailsFastUnlessContended()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        using var scope = new TestScope();
+        var lockPath = scope.Home("loop.lock");
+        File.CreateSymbolicLink(lockPath, lockPath); // ELOOP: an I/O error that isn't contention
+        var gate = DevtunnelCli.LockAsync(lockPath, default);
+        Assert.Same(gate, await Task.WhenAny(gate, Task.Delay(TimeSpan.FromSeconds(10))));
+        var e = await Assert.ThrowsAnyAsync<IOException>(() => gate);
+        Assert.False(DevtunnelCli.Contended(e));
+    }
+
+    [Fact]
+    public async Task PlantedDownloadLockIsReplacedNotFollowed()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        using var scope = new TestScope();
+        Paths.EnsureDir(Paths.BinDir());
+        var lockPath = Path.Combine(Paths.BinDir(), "devtunnel.lock");
+        var created = scope.Home("created-by-lock");
+        Task Download() => DevtunnelCli.DownloadAsync(download: (_, s, ct) => CopyCli(scope, s, ct));
+        async Task DownloadWhileHeld(string held)
+        {
+            await using var holder = new FileStream(held, FileMode.Open, FileAccess.Read, FileShare.None);
+            var download = Download();
+            Assert.Same(download, await Task.WhenAny(download, Task.Delay(TimeSpan.FromSeconds(30))));
+            await download;
+        }
+
+        File.CreateSymbolicLink(lockPath, created);
+        await Download();
+        Assert.False(File.Exists(created));
+        Assert.True(KeptLock(lockPath));
+
+        if (Paths.CanRepairManagedBin)
+        {
+            // The repair removes a planted lock once the chain is sealed.
+            File.Delete(lockPath);
+            File.CreateSymbolicLink(lockPath, created);
+            File.SetUnixFileMode(Paths.CacheRoot(), (UnixFileMode)0x1fd);
+            Assert.True(Paths.RepairManagedBin());
+            Assert.Null(Paths.LStat(lockPath));
+            Assert.False(File.Exists(created));
+        }
+
+        // A hard link to one of our files, held locked by whoever planted it: replaced, not waited
+        // on, and the original is left alone. (Private here so only the link count gives it away.)
+        var mine = scope.Home("notes");
+        File.WriteAllText(mine, "mine");
+        File.SetUnixFileMode(mine, (UnixFileMode)0x180);
+        File.Delete(lockPath);
+        Assert.Equal(0, Link(mine, lockPath));
+        await DownloadWhileHeld(mine);
+        Assert.True(KeptLock(lockPath));
+        Assert.Equal("mine", File.ReadAllText(mine));
+        Assert.Equal(1u, Paths.LStat(mine)?.Links);
+
+        // Our own single-link file, but one others can open and hold locked.
+        File.Delete(lockPath);
+        File.WriteAllText(lockPath, "");
+        File.SetUnixFileMode(lockPath, (UnixFileMode)0x1b4);
+        await DownloadWhileHeld(lockPath);
+        Assert.True(KeptLock(lockPath));
+
+        // Another user's file, as a group member could leave it.
+        File.Delete(lockPath);
+        File.WriteAllText(lockPath, "");
+        File.SetUnixFileMode(lockPath, (UnixFileMode)0x180);
+        if (Chown(lockPath, 4343))
+        {
+            Assert.False(KeptLock(lockPath));
+            await Download();
+            Assert.True(KeptLock(lockPath));
+        }
+    }
+
+    // The only lock entry the download keeps: our own private regular file with a single link.
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    private static bool KeptLock(string path) => Paths.LStat(path) is { } st &&
+        (st.Mode & 0xF000) == 0x8000 && (st.Mode & 0x1FF) == 0x180 && st.Links == 1 && st.Uid == Paths.CurrentUserId();
+
+    [DllImport("libc", EntryPoint = "link", SetLastError = true)]
+    private static extern int Link(string existing, string created);
+
+    // Best effort: needs passwordless sudo.
+    private static bool Chown(string path, int uid)
+    {
+        try
+        {
+            using var p = Process.Start(new ProcessStartInfo("sudo", ["-n", "chown", uid.ToString(), path])
+                { RedirectStandardError = true, RedirectStandardOutput = true });
+            p!.WaitForExit();
+            return p.ExitCode == 0;
+        }
+        catch (System.ComponentModel.Win32Exception) { return false; }
+    }
+
+    private static void SetAcl(string dir, ushort namedUserPerm)
+    {
+        // POSIX ACL v2: owner rwx, nobody <perm>, group r-x, mask rwx, other r-x.
+        var acl = new List<byte>(BitConverter.GetBytes(2u));
+        foreach (var (tag, perm, id) in new (ushort, ushort, uint)[]
+            { (0x01, 7, uint.MaxValue), (0x02, namedUserPerm, 65534), (0x04, 5, uint.MaxValue), (0x10, 7, uint.MaxValue), (0x20, 5, uint.MaxValue) })
+            acl.AddRange([.. BitConverter.GetBytes(tag), .. BitConverter.GetBytes(perm), .. BitConverter.GetBytes(id)]);
+        Assert.Equal(0, SetXattr(dir, "system.posix_acl_access", [.. acl], (nuint)acl.Count, 0));
+    }
+
+    [Fact]
+    public async Task Umask002UpgradeReplacesAnUntrustedManagedCopy()
+    {
+        if (!Paths.CanRepairManagedBin) return; // See UnrepairedManagedCopyIsNeverTrusted.
+        using var scope = new TestScope();
+        // dtssh 0.3.0's layout under umask 002, inside a private home.
+        File.SetUnixFileMode(scope.Root, (UnixFileMode)0x1c0);
+        Directory.CreateDirectory(Paths.BinDir());
+        var managed = DevtunnelCli.ManagedPath();
+        File.WriteAllText(managed, "possibly replaced");
+        File.SetUnixFileMode(managed, (UnixFileMode)0x1ed);
+        File.SetUnixFileMode(Paths.BinDir(), (UnixFileMode)0x1c0);
+        File.SetUnixFileMode(Paths.CacheRoot(), (UnixFileMode)0x1fd);
+        // A user private group makes the group bit harmless, so the copy stays trusted.
+        var trusted = DevtunnelCli.TrustedBinary(managed) is not null;
+        var (path, binary) = (Environment.GetEnvironmentVariable("PATH"), Environment.GetEnvironmentVariable("DTSSH_DEVTUNNEL"));
+        var calls = 0;
+        try
+        {
+            Environment.SetEnvironmentVariable("PATH", "");
+            Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", null);
+            Assert.Equal(managed, await DevtunnelCli.EnsureBinaryAsync(default, (_, s, ct) => { calls++; return CopyCli(scope, s, ct); }));
+            Assert.Equal(managed, await DevtunnelCli.EnsureBinaryAsync(default, (_, s, ct) => { calls++; return CopyCli(scope, s, ct); }));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PATH", path);
+            Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", binary);
+        }
+        Assert.Equal(trusted ? 0 : 1, calls);
+        if (!trusted)
+        {
+            Assert.False(File.GetUnixFileMode(Paths.CacheRoot()).HasFlag(UnixFileMode.GroupWrite));
+            Assert.Equal(File.ReadAllBytes(scope.CliPath), File.ReadAllBytes(managed));
+        }
+    }
+
+    // Without the repair (other systems, or a directory anyone can write), dtssh refuses, and the
+    // advice it gives must not leave the old copy to be trusted once the directory is fixed.
+    [Theory]
+    [InlineData(0x1fd)] // 0775, as dtssh 0.3.0 left it under umask 002
+    [InlineData(0x1ff)] // 0777
+    public async Task UnrepairedManagedCopyIsNeverTrusted(int rootMode)
+    {
+        if (OperatingSystem.IsWindows()) return;
+        using var scope = new TestScope();
+        var root = Paths.CacheRoot();
+        Directory.CreateDirectory(Paths.BinDir());
+        var managed = DevtunnelCli.ManagedPath();
+        var ran = scope.Home("old-copy-ran");
+        File.WriteAllText(managed, $"#!/bin/sh\ntouch '{ran}'\n");
+        File.SetUnixFileMode(managed, (UnixFileMode)0x1ed);
+        File.SetUnixFileMode(Paths.BinDir(), (UnixFileMode)0x1c0);
+        File.SetUnixFileMode(root, (UnixFileMode)rootMode);
+        // The repair handles group write, and a user private group makes it harmless.
+        if (rootMode == 0x1fd && (Paths.CanRepairManagedBin || DevtunnelCli.TrustedBinary(managed) is not null)) return;
+        var (path, binary) = (Environment.GetEnvironmentVariable("PATH"), Environment.GetEnvironmentVariable("DTSSH_DEVTUNNEL"));
+        var calls = 0;
+        try
+        {
+            Environment.SetEnvironmentVariable("PATH", "");
+            Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", null);
+            var e = await Assert.ThrowsAsync<DtsshException>(() => DevtunnelCli.EnsureBinaryAsync(default, (_, s, ct) => { calls++; return CopyCli(scope, s, ct); }));
+            Assert.EndsWith($"other users can modify {root}; run `chmod go-w {root} && rm -f {managed}` " +
+                "or set DTSSH_DEVTUNNEL to a trusted executable", e.Message);
+            Assert.Equal(0, calls);
+            Assert.Null(DevtunnelCli.Resolve());
+            Assert.True(File.Exists(managed));
+
+            // Doing exactly what the message says leads to a fresh copy.
+            RunAdvice(e.Message);
+            Assert.Equal(managed, await DevtunnelCli.EnsureBinaryAsync(default, (_, s, ct) => { calls++; return CopyCli(scope, s, ct); }));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PATH", path);
+            Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", binary);
+        }
+        Assert.Equal(1, calls);
+        Assert.Equal(File.ReadAllBytes(scope.CliPath), File.ReadAllBytes(managed));
+        Assert.False(File.Exists(ran));
+    }
+
+    // Runs the command a refusal tells the user to run, as they would.
+    private static void RunAdvice(string message)
+    {
+        var info = new ProcessStartInfo("/bin/sh", ["-c", message.Split('`')[1]]);
+        info.Environment["PATH"] = "/usr/bin:/bin";
+        using var sh = Process.Start(info)!;
+        sh.WaitForExit();
+        Assert.Equal(0, sh.ExitCode);
+    }
+
+    [Fact]
+    public async Task ManagedCopyAdviceNeverFollowsALinkedBin()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        using var scope = new TestScope();
+        var root = Paths.CacheRoot();
+        var elsewhere = scope.Home("elsewhere");
+        PrivateFiles.EnsureDirectory(elsewhere);
+        var kept = Path.Combine(elsewhere, Path.GetFileName(DevtunnelCli.ManagedPath()));
+        File.WriteAllText(kept, "not dtssh's");
+        Directory.CreateDirectory(root);
+        Directory.CreateSymbolicLink(Paths.BinDir(), elsewhere);
+        File.SetUnixFileMode(root, (UnixFileMode)0x1ff);
+        var e = await Assert.ThrowsAsync<DtsshException>(() =>
+            DevtunnelCli.DownloadAsync(download: (_, _, _) => throw new InvalidOperationException("downloaded")));
+        Assert.Contains($"run `chmod go-w {root} && rm -f {Paths.BinDir()}` or set", e.Message);
+        RunAdvice(e.Message);
+        Assert.Null(Paths.LStat(Paths.BinDir()));
+        Assert.Equal("not dtssh's", File.ReadAllText(kept));
+    }
+
+    [Fact]
+    public async Task AdviceQuotesPathsForTheShell()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        using var scope = new TestScope();
+        scope.UseRole("it's a $(dir)");
+        var root = Paths.CacheRoot();
+        Directory.CreateDirectory(root);
+        File.SetUnixFileMode(root, (UnixFileMode)0x1ff);
+        var e = await Assert.ThrowsAsync<DtsshException>(() =>
+            DevtunnelCli.DownloadAsync(download: (_, _, _) => throw new InvalidOperationException("downloaded")));
+        RunAdvice(e.Message);
+        Assert.Equal((UnixFileMode)0x1ed, File.GetUnixFileMode(root));
+    }
+
+    [Fact]
+    public async Task UnsafeInstallNamesTheDirectoryToFix()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        using var scope = new TestScope();
+        File.SetUnixFileMode(scope.Root, (UnixFileMode)0x1ff);
+        try
+        {
+            var e = await Assert.ThrowsAsync<DtsshException>(() =>
+                DevtunnelCli.DownloadAsync(download: (_, _, _) => throw new InvalidOperationException("downloaded")));
+            Assert.Contains($"other users can modify {scope.Root}; run `chmod go-w {scope.Root}`", e.Message);
+        }
+        finally { File.SetUnixFileMode(scope.Root, (UnixFileMode)0x1c0); }
+    }
+
+    [Fact]
+    public async Task ConcurrentFirstUseDownloadsOnce()
+    {
+        using var scope = new TestScope();
+        var calls = 0;
+        async Task Download(string _, Stream stream, CancellationToken ct)
+        {
+            Interlocked.Increment(ref calls);
+            await Task.Delay(500, ct);
+            await CopyCli(scope, stream, ct);
+        }
+        var first = DevtunnelCli.DownloadAsync(download: Download, replace: false);
+        var second = DevtunnelCli.DownloadAsync(download: Download, replace: false);
+        Assert.All(await Task.WhenAll(first, second), p => Assert.Equal(DevtunnelCli.ManagedPath(), p));
+        Assert.Equal(1, calls);
+    }
+
+    private static async Task CopyCli(TestScope scope, Stream stream, CancellationToken ct)
+    {
+        await using var input = File.OpenRead(scope.CliPath);
+        if (OperatingSystem.IsMacOS())
+        {
+            using var zip = new System.IO.Compression.ZipArchive(stream, System.IO.Compression.ZipArchiveMode.Create, true);
+            await using var entry = zip.CreateEntry("devtunnel").Open();
+            await input.CopyToAsync(entry, ct);
+        }
+        else await input.CopyToAsync(stream, ct);
+    }
+
+    [Fact]
+    public void PrivateInstallThroughALinkChecksTheTarget()
+    {
+        using var scope = new TestScope();
+        var link = Path.Combine(scope.Root, "bin", Path.GetFileName(DevtunnelCli.ManagedPath()));
+        Paths.EnsureDir(Path.GetDirectoryName(link)!);
+        try { File.CreateSymbolicLink(link, scope.CliPath); }
+        catch (UnauthorizedAccessException) when (OperatingSystem.IsWindows()) { return; }
+        Assert.Equal(scope.CliPath, DevtunnelCli.TrustedBinary(link));
+        if (OperatingSystem.IsWindows()) return;
+        File.SetUnixFileMode(scope.CliPath, File.GetUnixFileMode(scope.CliPath) | UnixFileMode.OtherWrite);
+        Assert.Null(DevtunnelCli.TrustedBinary(link));
+    }
+
+    [Fact]
+    public void SharedPathCannotProvideTheOnlyCli()
+    {
+        using var scope = new TestScope();
+        using var cli = scope.InProcess("shared-path");
+        var shared = scope.Home("shared");
+        PrivateFiles.EnsureDirectory(shared);
+        var file = Path.Combine(shared, Path.GetFileName(DevtunnelCli.ManagedPath()));
+        foreach (var source in Directory.GetFiles(Path.GetDirectoryName(scope.CliPath)!))
+            File.Copy(source, Path.Combine(shared, Path.GetFileName(source)));
+        File.Move(Path.Combine(shared, Path.GetFileName(scope.CliPath)), file);
+        Assert.Equal(file, DevtunnelCli.TrustedBinary(file));
+        if (OperatingSystem.IsWindows())
+        {
+            var dir = new DirectoryInfo(shared);
+            var acl = dir.GetAccessControl();
+            acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+                FileSystemRights.Write, AccessControlType.Allow));
+            dir.SetAccessControl(acl);
+        }
+        else File.SetUnixFileMode(shared, File.GetUnixFileMode(shared) | UnixFileMode.OtherWrite | UnixFileMode.StickyBit);
+        var path = Environment.GetEnvironmentVariable("PATH");
+        var binary = Environment.GetEnvironmentVariable("DTSSH_DEVTUNNEL");
+        try
+        {
+            Environment.SetEnvironmentVariable("PATH", shared);
+            Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", null);
+            Assert.Null(DevtunnelCli.Resolve(includeDefaults: false));
+            Assert.Empty(scope.Calls());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PATH", path);
+            Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", binary);
+        }
+    }
+
+    [Fact]
+    public async Task DownloadStagesPrivatelyAndDoesNotClobberAnExistingCopyOnFailure()
+    {
+        using var scope = new TestScope();
+        var managed = DevtunnelCli.ManagedPath();
+        var dir = Paths.BinDir();
+        await Assert.ThrowsAsync<IOException>(() => DevtunnelCli.DownloadAsync(download: (_, stream, _) =>
+        {
+            var temp = Assert.Single(Directory.GetFiles(dir, "devtunnel-dl-*"));
+            Assert.Throws<IOException>(() => Paths.CreatePrivateFile(temp));
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(temp));
+                Assert.False(File.GetUnixFileMode(Paths.CacheRoot()).HasFlag(UnixFileMode.GroupWrite));
+            }
+            throw new IOException("offline");
+        }));
+        Assert.Equal(["devtunnel.lock"], Directory.GetFiles(dir).Select(Path.GetFileName));
+        foreach (var ext in new[] { ".dll", ".deps.json", ".runtimeconfig.json" })
+        {
+            var source = Path.ChangeExtension(scope.CliPath, ext);
+            File.Copy(source, Path.Combine(dir, Path.GetFileName(source)));
+        }
+        await DevtunnelCli.DownloadAsync(download: (_, stream, ct) => CopyCli(scope, stream, ct));
+        Assert.Equal(managed, DevtunnelCli.TrustedBinary(managed));
+        await Assert.ThrowsAsync<IOException>(() =>
+            DevtunnelCli.DownloadAsync(download: (_, _, _) => throw new IOException("offline")));
+        Assert.Equal(File.ReadAllBytes(scope.CliPath), File.ReadAllBytes(managed));
+        Assert.Empty(Directory.GetFiles(dir, "devtunnel-dl-*"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RefusesWritableExecutableOrDirectoryEvenAfterSuccessfulLookup(bool directory)
+    {
+        using var scope = new TestScope();
+        var path = DevtunnelCli.ManagedPath();
+        PrivateFiles.WriteAllText(path, "fixture");
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(path, File.GetUnixFileMode(path) | UnixFileMode.UserExecute);
+        var previous = Environment.GetEnvironmentVariable("DTSSH_DEVTUNNEL");
+        try
+        {
+            Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", path);
+            Assert.Equal(path, DevtunnelCli.Binary());
+            var target = directory ? Paths.BinDir() : path;
+            if (OperatingSystem.IsWindows())
+            {
+                var everyone = new SecurityIdentifier(WellKnownSidType.WorldSid, null);
+                var rule = new FileSystemAccessRule(everyone, FileSystemRights.Write, AccessControlType.Allow);
+                if (directory)
+                {
+                    var info = new DirectoryInfo(target);
+                    var acl = info.GetAccessControl();
+                    acl.AddAccessRule(rule);
+                    info.SetAccessControl(acl);
+                }
+                else
+                {
+                    var info = new FileInfo(target);
+                    var acl = info.GetAccessControl();
+                    acl.AddAccessRule(rule);
+                    info.SetAccessControl(acl);
+                }
+            }
+            else File.SetUnixFileMode(target, File.GetUnixFileMode(target) | UnixFileMode.OtherWrite);
+            Assert.Null(DevtunnelCli.TrustedBinary(path));
+            await Assert.ThrowsAsync<DtsshException>(() => DevtunnelCli.EnsureBinaryAsync());
+        }
+        finally { Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", previous); }
+    }
+
     [Fact]
     public void AtomicWritesPreserveContentsAndEnforceOwnerOnlyAccess()
     {
