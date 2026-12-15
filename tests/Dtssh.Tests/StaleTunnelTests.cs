@@ -778,16 +778,44 @@ public sealed class StaleTunnelTests
         Assert.Contains("available dt-test", listed.Output);
         Assert.Contains("good.usw2", listed.Output);
         Assert.Contains("incomplete", listed.Error);
+        Assert.Contains("`devtunnel delete other.usw2`", listed.Error);
         Assert.Contains("old.usw2", listed.Error);
         Assert.Contains("version-1", listed.Error);
         AssertRedacted(listed);
         var setup = await scope.Run("client", "discover");
         setup.Failed();
         Assert.Contains("incomplete", setup.Error);
+        Assert.Contains("`devtunnel delete other.usw2`", setup.Error);
         Assert.Contains("version-1", setup.Error);
         AssertRedacted(setup);
         Assert.False(Directory.Exists(scope.Home("client")));
         Assert.Equal(new[] { "list", "list" }, scope.Calls());
+    }
+
+    [Fact]
+    public async Task BlankDescriptionSuggestsCleanupOnlyForAValidTunnelId()
+    {
+        using var scope = new TestScope();
+        new SimulationState
+        {
+            ListReply = """
+                {"tunnels":[
+                    {"tunnelId":"pending","clusterId":"usw2","description":" \t"},
+                    {"tunnelId":"bad!","description":""}
+                ]}
+                """,
+        }.Save(scope.StatePath);
+
+        var result = await scope.Run("client", "discover", "--list");
+        result.Failed();
+        var advice = Assert.Single(result.Error.Split('\n'), line => line.Contains("devtunnel delete"));
+        Assert.Contains("tunnel pending.usw2", advice);
+        Assert.Contains("Retry shortly", advice);
+        Assert.Contains("leftover", advice);
+        Assert.Contains("`devtunnel delete pending.usw2`", advice);
+        Assert.DoesNotContain("bad!", result.Error);
+        Assert.False(Directory.Exists(scope.Home("client")));
+        Assert.Equal(new[] { "list" }, scope.Calls());
     }
 
     private static string HostRow(string id, int? connections, string? cluster = null, string alias = "dt-test", byte key = 1)
