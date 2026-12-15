@@ -29,8 +29,8 @@ dotnet test tests/Dtssh.Tests/Dtssh.Tests.csproj -c Release -p:PublishAot=false
 Set `DTSSH_TEST_BINARY` to a NativeAOT build to run the CLI tests against it
 instead of the managed build.
 
-Standalone test programs, each run with
-`dotnet run --project tests/<name> -c Release`:
+CI runs all five standalone programs on Linux, macOS and Windows. Run one
+locally with `dotnet run --project tests/<name> -c Release`:
 
 | Program | Checks |
 | --- | --- |

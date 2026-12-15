@@ -62,6 +62,23 @@ jobs:
       - name: 🧪 Run managed tests
         run: dotnet test tests/Dtssh.Tests/Dtssh.Tests.csproj -c Release -p:PublishAot=false
 
+      # Offline programs; each skips checks its OS can't run.
+      - name: 🧪 Run regression programs
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -u
+          failed=()
+          for t in ChildStdin DevtunnelReplies HostOptions HostShutdown ServiceInstall; do
+            echo "::group::$t"
+            dotnet run --project "tests/$t" -c Release || failed+=("$t")
+            echo "::endgroup::"
+          done
+          if [ ${#failed[@]} -ne 0 ]; then
+            echo "::error::failed: ${failed[*]}"
+            exit 1
+          fi
+
   build:
     name: 🏗️ ${{ matrix.rid }}
     runs-on: ${{ matrix.os }}

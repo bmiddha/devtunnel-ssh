@@ -94,9 +94,10 @@ internal static class Program
         try
         {
             Directory.CreateDirectory(root);
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             Environment.SetEnvironmentVariable("DTSSH_HOME", root);
             Environment.SetEnvironmentVariable("DTSSH_DEBUG", null);
-            Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", StandIn());
+            Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", StandIn(Path.Combine(root, "tools")));
             return await RunChecksAsync(Path.Combine(root, "reply.txt"));
         }
         catch (Exception e)
@@ -263,11 +264,21 @@ internal static class Program
     }
 
     // DTSSH_DEVTUNNEL takes a path without arguments, so name the apphost even under `dotnet`.
-    private static string StandIn()
+    // Build trees may be writable by other users, which dtssh refuses. Run a private copy.
+    private static string StandIn(string tools)
     {
-        var path = Path.Combine(AppContext.BaseDirectory,
-            typeof(Program).Assembly.GetName().Name + (OperatingSystem.IsWindows() ? ".exe" : ""));
-        return File.Exists(path) ? path : throw new FileNotFoundException("The harness's apphost is missing", path);
+        var name = typeof(Program).Assembly.GetName().Name!;
+        var path = Path.Combine(AppContext.BaseDirectory, name + (OperatingSystem.IsWindows() ? ".exe" : ""));
+        if (!File.Exists(path)) throw new FileNotFoundException("The harness's apphost is missing", path);
+        Directory.CreateDirectory(tools);
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(tools, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        foreach (var file in Directory.GetFiles(AppContext.BaseDirectory, name + "*"))
+        {
+            var copy = Path.Combine(tools, Path.GetFileName(file));
+            File.Copy(file, copy);
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(copy, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        }
+        return Path.Combine(tools, Path.GetFileName(path));
     }
 
     private static string Lines(params string[] lines) => string.Join("\r\n", lines) + "\r\n";
