@@ -1,0 +1,80 @@
+# Troubleshooting
+
+Start with `dtssh doctor`. It checks the tools dtssh needs, lists the tunnel
+IDs this machine has saved (its request, its pairings and any service tunnel),
+checks which are still on your account and says how to fix each missing one.
+It changes nothing. Set `DTSSH_DEBUG=1` for more detail from any command.
+
+## `ssh` is refused
+
+The host hasn't approved this client yet. A host in automatic mode approves
+requests within about a minute of `dtssh discover`. A host started with
+`--approval manual` needs `dtssh approve`; see
+[host-approved mode](trust.md#host-approved-mode).
+
+## A host got a new tunnel
+
+Run `dtssh discover`. It moves the alias to the new tunnel if the host key is
+unchanged and the old tunnel is gone or shown offline. A tunnel skipped for
+unsupported metadata still counts as present.
+
+`dtssh host` without `--persist` creates a new tunnel each time it starts, and
+the old ones stay on the account. When that host is stopped and several of its
+tunnels remain, `dtssh discover` reports its alias as `offline` and lists the
+tunnels; remove the ones you don't need with `devtunnel delete <tunnel-id>`.
+A service reuses one tunnel, so this doesn't happen.
+
+A tunnel with no description may belong to a host that is still starting.
+Retry shortly, and delete it only once you're sure it's a leftover.
+
+## A host's key changed
+
+dtssh never replaces a pinned host key by itself. `dtssh discover` reports the
+change and leaves the alias alone. Check the new fingerprint on the host with
+`dtssh host-key`, then re-pair:
+
+```bash
+dtssh pair <tunnel-id> --host-key SHA256:... --alias <alias> --replace
+```
+
+## Discovery skips a host
+
+`dtssh discover --list` shows the alias each host has or would get, and why
+discovery would leave one alone. Common reasons:
+
+- **The alias isn't a `dt-` name.** Discovery sets up only names that start
+  with `dt-` and have no dots. Pair any other name with `dtssh pair --alias`.
+- **Several new hosts would get the same alias.** Hosts that publish the same
+  alias each get it suffixed with their tunnel's short ID. If several would
+  still end up with the same name, discovery sets up none of them; pair one
+  with `dtssh pair --alias`. A host you paired under another name doesn't
+  compete for the name it publishes.
+- **The list from the account is incomplete.** `--list` shows what it got, but
+  discovery changes no pairings until it gets a complete list.
+
+## Your SSH config is a symbolic link
+
+dtssh reads an SSH config through a symbolic link, such as one a dotfiles tool
+manages, but `pair` and `remove` won't write through one. Set
+`DTSSH_SSH_CONFIG` to a separate file and `Include` it near the top of your SSH
+config, before any `Host *` defaults. Set the variable in your persistent user
+environment, because `dtssh proxy` reads it too.
+
+## dtssh won't use the devtunnel CLI
+
+dtssh looks for `devtunnel` on `PATH`, in its own cache, in `~/bin` and, on
+Unix, in `/usr/local/bin`. If none is found, it downloads a pinned Microsoft
+build and checks its SHA-256 before extracting or running it. Set
+`DTSSH_DEVTUNNEL` to an absolute path to use a specific one.
+
+dtssh runs only a regular executable in a directory that only you or system
+administrators can modify; links and their targets must both qualify. Linux
+private user groups are allowed. On macOS, dtssh skips group-writable Homebrew
+paths and downloads its own copy.
+
+If its own directories are group-writable, dtssh on Linux x64 and arm64 removes
+group write, deletes the old copy and downloads a fresh one. Elsewhere, or when
+anyone can write there, it stops. If it prints a repair command, run the whole
+command before retrying. If it can't verify the parent directories, set
+`DTSSH_HOME` to a private directory or `DTSSH_DEVTUNNEL` to a trusted
+executable.
