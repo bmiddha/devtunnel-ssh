@@ -2,16 +2,23 @@
 
 ## Build from source
 
-You need the [.NET 10 SDK](https://dotnet.microsoft.com/download), 10.0.405 or
-later, and the NativeAOT prerequisites for your platform (on Linux, `clang` and
-`zlib1g-dev`). `global.json` keeps a newer major SDK from being selected.
+You need the exact [.NET SDK](https://dotnet.microsoft.com/download) version in
+`global.json` and the NativeAOT prerequisites for your platform (on Linux,
+`clang` and `zlib1g-dev`).
 
 ```bash
-dotnet publish -c Release -r <rid> -p:PublishAot=true
+dotnet restore --locked-mode -r linux-x64
+dotnet publish -c Release -r linux-x64 -p:PublishAot=true --no-restore
 ```
 
-Use the runtime identifier for your platform, such as `linux-x64`, `osx-x64` or
-`win-arm64`. The binary is written to `bin/Release/net10.0/<rid>/publish/`.
+Replace `linux-x64` with `linux-arm64`, `osx-arm64`, `win-x64` or `win-arm64`
+as needed. The binary is written to `bin/Release/net10.0/<rid>/publish/`.
+
+For other RIDs, skip the locked restore and run
+`dotnet publish -c Release -r <rid> -p:PublishAot=true`. Don't commit the lock file changes.
+
+CI uses locked restores. After changing dependencies or the SDK, refresh both
+lock files with `dotnet restore tests/Dtssh.Tests/Dtssh.Tests.csproj --force-evaluate`.
 
 ## Tests
 
@@ -23,7 +30,7 @@ check generated configuration.
 Managed tests:
 
 ```bash
-dotnet test tests/Dtssh.Tests/Dtssh.Tests.csproj -c Release -p:PublishAot=false
+dotnet test tests/Dtssh.Tests/Dtssh.Tests.csproj -c Release
 ```
 
 Set `DTSSH_TEST_BINARY` to a NativeAOT build to run the CLI tests against it
