@@ -29,6 +29,35 @@ internal static class Program
             return 0;
         }
 
+        if (!OperatingSystem.IsWindows() && args is ["--tree-test", var marker, var mode])
+        {
+            var group = setsid();
+            if (group <= 1 || group != Environment.ProcessId) return Fail("could not isolate test group");
+            File.WriteAllText(marker, group.ToString());
+            const string respawn = """
+                /bin/sleep 60 & worker=$!
+                echo ready > "$0.ready"
+                wait "$worker"
+                echo restarting > "$0.escaped"
+                /bin/sleep 60 & wait
+                """;
+            // Each wrapper exits on EOF from the root, orphaning its worker if still running.
+            const string orphan = """
+                mkfifo "$0.pipe" || exit 1
+                for n in 1 2 3 4; do
+                    (
+                        /bin/sleep 60 &
+                        echo ready >> "$0.ready"
+                        read line
+                        echo orphaned > "$0.escaped"
+                    ) < "$0.pipe" &
+                done
+                exec 3>"$0.pipe"
+                wait
+                """;
+            return execv("/bin/sh", ["sh", "-c", mode == "respawn" ? respawn : orphan, marker, null]);
+        }
+
         var path = Environment.GetEnvironmentVariable("DTSSH_FAKE_STATE");
         var log = Environment.GetEnvironmentVariable("DTSSH_FAKE_LOG");
         if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(log) || args.Length == 0)
@@ -87,6 +116,9 @@ internal static class Program
 
     [DllImport("libc")]
     private static extern int setsid();
+
+    [DllImport("libc")]
+    private static extern int execv(string path, string?[] argv);
 
     [DllImport("libc")]
     private static extern int kill(int pid, int signal);
