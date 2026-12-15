@@ -52,8 +52,8 @@ internal sealed class Sshd
             Port = port,
             HostKey = hostKey.PrivatePath,
             AuthKeys = HostAuthorizations.FilePath,
-            PidFile = Path.Combine(Paths.HostDir(), "sshd.pid"),
-            ConfigOut = Path.Combine(Paths.HostDir(), "sshd_config"),
+            PidFile = Path.Combine(Paths.HostDir(), $"sshd-{port}.pid"),
+            ConfigOut = Path.Combine(Paths.HostDir(), $"sshd_config-{port}"),
             BinaryPath = binary,
             SftpServerPath = portable?.SftpServerPath ?? FindSftpServer(),
             Environment = portable is null
@@ -161,6 +161,26 @@ internal sealed class Sshd
     // lifetime is tied to dtssh.
     public (string file, string[] args) Command() =>
         (BinaryPath, new[] { "-D", "-e", "-f", ConfigOut });
+
+    public async Task<ContainedProcess> StartAsync(CancellationToken ct = default)
+    {
+        await SshdProbe.WaitPortFreeAsync(Port, PidFile, TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
+        var (file, args) = Command();
+        var child = await ChildLifetime.StartAsync(file, args, "[sshd] ", Environment, ct).ConfigureAwait(false);
+        try
+        {
+            var problem = await SshdProbe.WaitReadyAsync(
+                child.Process, child.ListenerPid, Port, TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
+            if (problem is not null)
+                throw new DtsshException($"dedicated sshd did not start on 127.0.0.1:{Port}: {problem}");
+            return child;
+        }
+        catch
+        {
+            child.Dispose();
+            throw;
+        }
+    }
 
     private static string QuoteConfigValue(string value) => SshInput.QuotePath(value);
 

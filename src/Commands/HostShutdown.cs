@@ -1,7 +1,28 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
 namespace Dtssh.Commands;
 
 internal static class HostShutdown
 {
+    // Cancels `cts` once `dependency` exits; dispose to stop watching.
+    internal static IDisposable CancelOnExit(Process dependency, CancellationTokenSource cts)
+    {
+        void OnExit(object? _, EventArgs __)
+        {
+            try { cts.Cancel(); } catch (ObjectDisposedException) { }
+        }
+        dependency.Exited += OnExit;
+        dependency.EnableRaisingEvents = true;
+        if (dependency.HasExited) OnExit(null, EventArgs.Empty);
+        return new Unsubscribe(() => dependency.Exited -= OnExit);
+    }
+
+    private sealed class Unsubscribe(Action action) : IDisposable
+    {
+        public void Dispose() => action();
+    }
+
     internal static async Task<bool> WaitForShutdownAsync(
         Func<Task, CancellationToken, Task> wait, CancellationTokenSource cts)
     {
@@ -22,6 +43,12 @@ internal static class HostShutdown
         }
         ConsoleCancelEventHandler onCancelKeyPress = (s, e) => { e.Cancel = true; OnSignal(s, e); };
 
+        using var term = OperatingSystem.IsWindows() ? null :
+            PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
+            {
+                context.Cancel = true;
+                OnSignal(null, EventArgs.Empty);
+            });
         try
         {
             Console.CancelKeyPress += onCancelKeyPress;

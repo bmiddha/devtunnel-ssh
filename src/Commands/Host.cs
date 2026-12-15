@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Dtssh.Auth;
 using Dtssh.Connections;
 using Dtssh.Discovery;
@@ -57,26 +56,24 @@ internal static class HostCommand
 
         Paths.EnsureAll();
         _ = await DevtunnelCli.EnsureBinaryAsync(ct).ConfigureAwait(false);
-        Process? sshdProc = null;
+        using var claim = PrivateFiles.Lock(Path.Combine(Paths.HostDir(), $"sshd-{port}.lock"));
+        var cfg = await Sshd.PrepareAsync(port, ct).ConfigureAwait(false);
+        await cfg.ValidateAsync(ct).ConfigureAwait(false);
+        var hostPub = new KeyPair(cfg.HostKey, cfg.HostKey + ".pub").ReadPublicKey();
+        var meta = new Discover.Meta(al, port, uname, hostPub, hostName);
+        var description = meta.Encode();
+        using var sshd = await cfg.StartAsync(ct).ConfigureAwait(false);
+        using var lifetime = new CancellationTokenSource();
+        using var watch = HostShutdown.CancelOnExit(sshd.Process, lifetime);
+        Console.Error.WriteLine($"dtssh: dedicated sshd listening on 127.0.0.1:{port}");
         try
         {
-            var cfg = await Sshd.PrepareAsync(port, ct).ConfigureAwait(false);
-            await cfg.ValidateAsync(ct).ConfigureAwait(false);
-            var hostPub = new KeyPair(cfg.HostKey, cfg.HostKey + ".pub").ReadPublicKey();
-            var meta = new Discover.Meta(al, port, uname, hostPub, hostName);
-            var description = meta.Encode();
-            var (file, sargs) = cfg.Command();
-            sshdProc = Proc.Spawn(file, sargs, "[sshd] ", cfg.Environment);
-            if (!await Cli.WaitPortAsync(port, TimeSpan.FromSeconds(5), ct).ConfigureAwait(false) ||
-                sshdProc.HasExited)
-                throw new DtsshException($"dedicated sshd did not open 127.0.0.1:{port}");
-            Console.Error.WriteLine($"dtssh: dedicated sshd listening on 127.0.0.1:{port}");
             return await HostLoopAsync(
-                meta, description, expiration, persist, tunnelFlag, approval, ct).ConfigureAwait(false);
+                meta, description, expiration, persist, tunnelFlag, approval, lifetime.Token).ConfigureAwait(false);
         }
-        finally
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
         {
-            TryKill(sshdProc);
+            throw new DtsshException("dedicated sshd exited unexpectedly; stopping the tunnel host");
         }
     }
 
@@ -84,6 +81,7 @@ internal static class HostCommand
         Discover.Meta meta, string description, string expiration,
         bool persist, string tunnelFlag, Approval approval, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         var effTunnelId = tunnelFlag;
         var createdFresh = string.IsNullOrEmpty(effTunnelId);
         string? savedPath = null;
@@ -114,7 +112,7 @@ internal static class HostCommand
         var hostToken = await DevtunnelCli.IssueTokenAsync(effTunnelId, "host", ct).ConfigureAwait(false);
         var trace = Relay.Trace();
         var mgmt = Relay.ManagementClient();
-        var tunnel = await Relay.FetchTunnelAsync(mgmt, effTunnelId, hostToken, "host", ct).ConfigureAwait(false);
+        var tunnel = await Relay.FetchForHostingAsync(mgmt, effTunnelId, hostToken, !createdFresh, ct).ConfigureAwait(false);
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var relayHost = await Relay.HostAsync(mgmt, tunnel, effTunnelId, meta.Port, trace, cts.Token).ConfigureAwait(false);
@@ -129,10 +127,15 @@ internal static class HostCommand
         // non-zero so a supervising service manager restarts us (auto-recovery).
         var stopping = await HostShutdown.WaitForShutdownAsync(
             relayHost.WaitForConnectionAndDisposeAsync, cts).ConfigureAwait(false);
-        cts.Cancel();
-        await approvals.ConfigureAwait(false);
+        try
+        {
+            cts.Cancel();
+            await approvals.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stopping) { return 0; }
 
         if (stopping) return 0;
+        ct.ThrowIfCancellationRequested();
         Console.Error.WriteLine("dtssh: tunnel host exited unexpectedly");
         return 1;
     }
@@ -197,12 +200,6 @@ internal static class HostCommand
         PrivateFiles.WriteAllText(PersistTunnelPath(alias), tunnelId + "\n");
     }
 
-    private static void TryKill(Process? p)
-    {
-        if (p is null) return;
-        try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
-    }
-
     internal static void PrintBanner(string tunnelId, Discover.Meta meta, Approval approval)
     {
         var line = new string('=', 72);
@@ -262,7 +259,7 @@ OPTIONS:
     --user U          SSH login user (default: current user)
     --alias A         client-side host alias to suggest (default: dt-<hostname>);
                       other names need `dtssh pair --alias` on the client
-    --tunnel ID       reuse an existing tunnel id (default: create one)
+    --tunnel ID       reuse a private tunnel with only this SSH port (default: create one)
     --expiration D    tunnel expiration, e.g. 8h or 2d
     --persist         reuse a version-2 tunnel across restarts (services)
 

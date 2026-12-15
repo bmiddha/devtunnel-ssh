@@ -335,7 +335,7 @@ internal static class DevtunnelCli
     public static async Task DeleteAsync(string tunnelId, CancellationToken ct = default)
     {
         SshInput.TunnelId(tunnelId);
-        var r = await Proc.RunAsync(Binary(), new[] { "delete", tunnelId }, ct).ConfigureAwait(false);
+        var r = await Proc.RunAsync(Binary(), new[] { "delete", tunnelId, "-f" }, ct).ConfigureAwait(false);
         if (!r.Ok) throw new DtsshException($"devtunnel delete {tunnelId}: {r.StderrTrim}");
     }
 
@@ -447,8 +447,21 @@ internal static class DevtunnelCli
     {
         SshInput.Port(port);
         var id = await CreateRecordAsync(labels, description, expiration, ct).ConfigureAwait(false);
-        await PortCreateAsync(id, port, ct).ConfigureAwait(false);
-        return id;
+        try
+        {
+            await PortCreateAsync(id, port, ct).ConfigureAwait(false);
+            return id;
+        }
+        catch
+        {
+            using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            try { await DeleteAsync(id, cleanup.Token).ConfigureAwait(false); }
+            catch (Exception e) when (e is DtsshException or OperationCanceledException or IOException or System.ComponentModel.Win32Exception)
+            {
+                Console.Error.WriteLine($"dtssh: could not delete the new tunnel; check `devtunnel delete {id}`");
+            }
+            throw;
+        }
     }
 
     // A request record has no ports, listener or private authentication material.

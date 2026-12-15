@@ -1,11 +1,10 @@
 using System.Net;
-using System.Net.Sockets;
 using System.Text;
 
 namespace Dtssh.Infra;
 
 // Small shared helpers used across commands (mirrors the Go internal/commands
-// helper functions: self path, alias sanitisation, loopback readiness).
+// helper functions: self path, alias sanitisation).
 internal static class Cli
 {
     // Absolute path to the running dtssh executable, embedded in generated
@@ -34,22 +33,5 @@ internal static class Cli
     public static string Hostname()
     {
         try { return Dns.GetHostName(); } catch { return "host"; }
-    }
-
-    // Waits until a loopback TCP port accepts connections, or the timeout elapses.
-    public static async Task<bool> WaitPortAsync(int port, TimeSpan timeout, CancellationToken ct = default)
-    {
-        var deadline = DateTime.UtcNow + timeout;
-        while (DateTime.UtcNow < deadline && !ct.IsCancellationRequested)
-        {
-            try
-            {
-                using var tcp = new TcpClient();
-                await tcp.ConnectAsync(IPAddress.Loopback, port, ct).ConfigureAwait(false);
-                return true;
-            }
-            catch { await Task.Delay(150, ct).ConfigureAwait(false); }
-        }
-        return false;
     }
 }
