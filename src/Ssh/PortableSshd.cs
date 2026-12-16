@@ -103,7 +103,7 @@ internal static class PortableSshdInstaller
 
             try
             {
-                Directory.Move(extractDir, installDir);
+                await MoveDirectoryAsync(extractDir, installDir, ct).ConfigureAwait(false);
             }
             catch (IOException) when (Installed() is not null)
             {
@@ -120,6 +120,30 @@ internal static class PortableSshdInstaller
             ?? throw new DtsshException("portable OpenSSH installation did not complete");
         Console.Error.WriteLine($"dtssh: portable OpenSSH installed at {installDir}");
         return installed;
+    }
+
+    // Tests shorten these.
+    internal static int MoveAttempts { get; set; } = 40;
+    internal static TimeSpan MoveRetryDelay { get; set; } = TimeSpan.FromMilliseconds(250);
+
+    // Windows refuses to move a directory while a file in it is open, which .NET reports as an
+    // IOException, and a file just extracted can stay open briefly, such as while antivirus
+    // scans it. So retry for about 10 seconds, but stop once the destination exists: then
+    // another dtssh process has finished the same install.
+    internal static async Task MoveDirectoryAsync(string source, string destination, CancellationToken ct)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                Directory.Move(source, destination);
+                return;
+            }
+            catch (IOException) when (attempt < MoveAttempts && Directory.Exists(source) && !Directory.Exists(destination))
+            {
+                await Task.Delay(MoveRetryDelay, ct).ConfigureAwait(false);
+            }
+        }
     }
 
     private static string BundleDirectoryName() =>
