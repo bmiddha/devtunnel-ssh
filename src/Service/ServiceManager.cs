@@ -704,7 +704,9 @@ internal sealed class SchtasksManager(Func<string, string?>? readTask = null) : 
         b.Append("    <Description>dtssh — seamless SSH over Microsoft Dev Tunnels host</Description>\n");
         b.Append("  </RegistrationInfo>\n");
         b.Append("  <Triggers>\n");
-        b.Append("    <LogonTrigger>\n      <Enabled>true</Enabled>\n    </LogonTrigger>\n");
+        // Without a UserId this trigger fires at any user's logon, and Task Scheduler lets only
+        // administrators register that ([MS-TSCH] SchRpcRegisterTask), so name the installing user.
+        b.Append($"    <LogonTrigger>\n      <Enabled>true</Enabled>\n      <UserId>{Svc.XmlEsc(LogonUser())}</UserId>\n    </LogonTrigger>\n");
         b.Append("  </Triggers>\n");
         b.Append("  <Principals>\n");
         b.Append("    <Principal id=\"Author\">\n");
@@ -734,6 +736,15 @@ internal sealed class SchtasksManager(Func<string, string?>? readTask = null) : 
         b.Append("  </Actions>\n");
         b.Append("</Task>\n");
         return b.ToString();
+    }
+
+    // The installing user's SID; Task Scheduler reads it back as the account name.
+    private static string LogonUser()
+    {
+        // Only the offline tests render the task on other platforms.
+        if (!OperatingSystem.IsWindows()) return Environment.UserName;
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        return identity.User?.Value ?? throw new DtsshException("could not determine the current Windows user");
     }
 
     public void Uninstall()

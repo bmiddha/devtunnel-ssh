@@ -39,6 +39,13 @@ restarts a running host, which ends SSH sessions through it.
   - Tasks created by dtssh 0.3.0 or earlier don't support `restart`, and
     their `start` doesn't restart a running host. Reinstall them first; see
     [below](#upgrading-a-windows-service-from-dtssh-030-or-earlier).
+  - A task installed from an elevated prompt, as every task from dtssh 0.4.0
+    or earlier was, can be reinstalled or uninstalled only from one; `status`,
+    `stop`, `start` and `restart` work from a normal prompt. To manage the
+    service without admin rights, uninstall it from an elevated prompt, then
+    install it again from a normal one, passing the options it was installed
+    with that this version supports, such as `--approval manual`: `install`
+    doesn't keep the old ones.
 
 ## WSL
 
@@ -49,7 +56,13 @@ that boots the distro at logon, and `uninstall` removes it. Pass
 
 ## Upgrading a Windows service from dtssh 0.3.0 or earlier
 
-Run `dtssh service install` from a local session, not over SSH. dtssh refuses,
+Run `dtssh service install` from an elevated prompt in a local session, not
+over SSH, since only an elevated prompt can replace the old task. Elevate as
+the account the service is for, since `install` registers it for whichever
+account runs it. Pass the options the old service used that this version
+supports, such as `--approval manual`, since `install` doesn't keep them; from
+0.2.x or earlier, leave out `--system-sshd` and the old `--tunnel`, as
+[Upgrading from seed-based pairing](upgrading.md) explains. dtssh refuses,
 without changing anything, when the install runs over the old host's own SSH,
 or over any SSH session if the old host used `--system-sshd`. A local install
 disables the old logon task before stopping its host, so signing out can't
