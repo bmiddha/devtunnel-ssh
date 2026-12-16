@@ -214,3 +214,42 @@ jobs:
       - name: 🪟 Upgrade older tasks
         if: runner.os == 'Windows'
         run: dotnet run --project tests/ServiceInstall -c Release -- --legacy-scheduler-smoke
+
+      # The runner's account is an administrator, and Task Scheduler lets an administrator
+      # register tasks it refuses everyone else, so run the smoke again as a standard user.
+      - name: 🪟 Task Scheduler (standard user)
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet build tests/ServiceInstall -c Release --nologo
+          if ($LASTEXITCODE -ne 0) { throw "dotnet build exited with $LASTEXITCODE" }
+          $smoke = (Resolve-Path tests/ServiceInstall/bin/Release/net10.0/ServiceInstall.dll).Path
+          $dotnet = (Get-Command dotnet.exe).Source
+
+          $user = 'dtssh-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
+          $account = "$env:COMPUTERNAME\$user"
+          $bytes = New-Object byte[] 24
+          $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+          try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+          $password = ConvertTo-SecureString ('Ci1!' + [Convert]::ToBase64String($bytes)) -AsPlainText -Force
+          New-LocalUser -Name $user -Password $password -PasswordNeverExpires `
+              -Description 'Temporary dtssh CI standard user' | Out-Null
+          try {
+              Add-LocalGroupMember -SID S-1-5-32-545 -Member $user # Users
+              # Read access to the checkout and the SDK; (OI)(CI) carries it to every file.
+              foreach ($dir in $env:GITHUB_WORKSPACE, (Split-Path $dotnet)) {
+                  icacls.exe $dir /grant "${account}:(OI)(CI)RX" /Q | Out-Null
+                  if ($LASTEXITCODE -ne 0) { throw "icacls $dir exited with $LASTEXITCODE" }
+              }
+              $log = Join-Path $env:RUNNER_TEMP $user
+              New-Item -ItemType Directory $log | Out-Null
+              # PowerShell opens the redirect files, so the user needs no access to them.
+              $process = Start-Process $dotnet -ArgumentList "`"$smoke`"", '--scheduler-smoke', '--require-standard-user' `
+                  -Credential ([pscredential]::new($account, $password)) -LoadUserProfile `
+                  -WorkingDirectory $env:GITHUB_WORKSPACE -NoNewWindow -Wait -PassThru `
+                  -RedirectStandardOutput "$log\stdout.txt" -RedirectStandardError "$log\stderr.txt"
+              Get-Content "$log\stdout.txt", "$log\stderr.txt"
+              if ($process.ExitCode -ne 0) { throw "the scheduler smoke failed as $user with exit code $($process.ExitCode)" }
+          }
+          finally { Remove-LocalUser -Name $user }
