@@ -644,6 +644,9 @@ internal sealed class SchtasksManager(Func<string, string?>? readTask = null) : 
 
     public string UnitPath() => TaskName;
 
+    // CreateProcess's limit for a command line, its terminating NUL included.
+    private const int MaxCommandLine = 32767;
+
     public void Install(ServiceConfig cfg)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(ServiceManager.LogPath())!);
@@ -696,6 +699,16 @@ internal sealed class SchtasksManager(Func<string, string?>? readTask = null) : 
             Environment.GetFolderPath(Environment.SpecialFolder.Windows),
             "System32",
             "conhost.exe");
+        var arguments = $"--headless \"{cfg.Exe}\" {ServiceTask.Verb} {data}";
+        // Task Scheduler registers any length, then starts the quoted conhost path, a space and the
+        // arguments, which CreateProcess refuses at 32,767 characters with its NUL: no launch would work.
+        var length = conhost.Length + 3 + arguments.Length;
+        if (length >= MaxCommandLine)
+        {
+            var path = cfg.Env.Select(Svc.SplitEnv).LastOrDefault(e => e.key.Equals("PATH", StringComparison.OrdinalIgnoreCase)).value;
+            throw new DtsshException($"the service's command line would be {length} characters, over Windows' limit of {MaxCommandLine - 1}; " +
+                $"it carries this shell's PATH ({path?.Length ?? 0} characters), so shorten PATH and run this again");
+        }
 
         var b = new StringBuilder();
         b.Append("<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n");
@@ -731,7 +744,7 @@ internal sealed class SchtasksManager(Func<string, string?>? readTask = null) : 
         b.Append("  <Actions Context=\"Author\">\n");
         b.Append("    <Exec>\n");
         b.Append($"      <Command>{Svc.XmlEsc(conhost)}</Command>\n");
-        b.Append($"      <Arguments>{Svc.XmlEsc($"--headless \"{cfg.Exe}\" {ServiceTask.Verb} {data}")}</Arguments>\n");
+        b.Append($"      <Arguments>{Svc.XmlEsc(arguments)}</Arguments>\n");
         b.Append("    </Exec>\n");
         b.Append("  </Actions>\n");
         b.Append("</Task>\n");
