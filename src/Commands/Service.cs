@@ -49,6 +49,13 @@ internal static class ServiceCommand
 
         var m = ServiceManager.New();
         var cfg = new ServiceConfig(Cli.SelfPath(), options.HostArgs, ServiceManager.DefaultEnv());
+        // After a Windows restart, WSL runs no user services until something starts the distro.
+        // Reinstalling restarts a running host, which can end the SSH session this runs in before
+        // Install returns, so a reinstall registers the launcher first. A first install registers
+        // it once the service is in place, so a failed one leaves no launcher behind.
+        var wslBoot = Wsl.Wsl.IsWsl() && !options.NoWslBoot;
+        var reinstall = wslBoot && File.Exists(m.UnitPath());
+        if (reinstall) RegisterWslBoot();
         m.Install(cfg);
         Console.Error.WriteLine($"dtssh: service installed and started ({m.UnitPath()}).");
         Console.Error.WriteLine(options.Approval == "auto"
@@ -57,23 +64,23 @@ internal static class ServiceCommand
         Console.Error.WriteLine("dtssh: it starts at login and restarts on failure.");
         Console.Error.WriteLine("dtssh: check it with `dtssh service status` or `dtssh service logs`.");
         Console.Error.WriteLine("dtssh: you must be signed in (`dtssh login`) for the host to start.");
-
-        // After a Windows restart, WSL runs no user services until something starts the distro.
-        if (Wsl.Wsl.IsWsl() && !options.NoWslBoot)
-        {
-            var distro = Wsl.Wsl.Distro();
-            try
-            {
-                var path = Wsl.Wsl.InstallBoot(distro);
-                Console.Error.WriteLine($"dtssh: registered a Windows Startup launcher ({path}) that starts WSL distro \"{distro}\" at logon.");
-            }
-            catch (Exception e)
-            {
-                Console.Error.WriteLine($"dtssh: warning: could not register the WSL Startup launcher: {e.Message}");
-                Console.Error.WriteLine("dtssh: the service still runs, but after a Windows restart it starts only when the distro does.");
-            }
-        }
+        if (wslBoot && !reinstall) RegisterWslBoot();
         return 0;
+    }
+
+    private static void RegisterWslBoot()
+    {
+        var distro = Wsl.Wsl.Distro();
+        try
+        {
+            var path = Wsl.Wsl.InstallBoot(distro);
+            Console.Error.WriteLine($"dtssh: registered a Windows Startup launcher ({path}) that starts WSL distro \"{distro}\" at logon.");
+        }
+        catch (Exception e)
+        {
+            Console.Error.WriteLine($"dtssh: warning: could not register the WSL Startup launcher: {e.Message}");
+            Console.Error.WriteLine("dtssh: the service still runs, but after a Windows restart it starts only when the distro does.");
+        }
     }
 
     // ServiceInstallOptions checks only the syntax. These are the checks `dtssh host` makes,
