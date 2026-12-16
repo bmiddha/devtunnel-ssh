@@ -189,6 +189,9 @@ internal sealed class SystemdManager : IServiceManager
     {
         if (_which("systemctl") is null)
             throw new DtsshException("systemctl not found; `dtssh service` needs systemd on Linux");
+        // Check that the user manager answers before changing its unit: when it can't be reached,
+        // install fails here with systemctl's own error and leaves the unit as it was.
+        Systemctl("daemon-reload");
         var path = UnitPath();
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllText(path, Render(cfg));
