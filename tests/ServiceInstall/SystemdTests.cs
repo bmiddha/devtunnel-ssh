@@ -7,6 +7,8 @@ internal static class SystemdTests
 {
     private const string Exe = "/usr/local/bin/dtssh";
     private const string Restarting = "dtssh: restarting the running host";
+    private const string RuntimeDir = "XDG_RUNTIME_DIR";
+    private const string SessionBus = "DBUS_SESSION_BUS_ADDRESS";
 
     public static IEnumerable<(string Name, Action Run)> All(string root) =>
     [
@@ -43,9 +45,73 @@ internal static class SystemdTests
         })),
         ("systemd-needs-systemctl", () =>
         {
-            var m = new SystemdManager(Path.Combine(root, "home-" + Guid.NewGuid().ToString("N")), _ => null);
+            var m = new SystemdManager(Path.Combine(root, "home-" + Guid.NewGuid().ToString("N")), _ => null, () => null);
             Throws<DtsshException>(() => m.Install(Config("auto")), "systemctl not found");
             Ensure(!File.Exists(m.UnitPath()), "install wrote a unit without systemctl");
+        }),
+        ("systemd-finds-user-manager", Systemd(root, (f, m, _) =>
+        {
+            // A dtssh SSH session has no XDG_RUNTIME_DIR; every systemctl call needs it.
+            f.BusMissing = true;
+            f.RuntimeDir = "/run/user/1000";
+            var ops = new (string Name, Action Run)[]
+            {
+                ("install", () => m.Install(Config("auto"))), ("status", m.Status), ("restart", m.Restart),
+                ("stop", m.Stop), ("start", m.Start), ("uninstall", m.Uninstall),
+            };
+            foreach (var (name, op) in ops)
+            {
+                Environment.SetEnvironmentVariable(RuntimeDir, null);
+                var seen = f.RuntimeDirs.Count;
+                op();
+                Ensure(f.RuntimeDirs.Count > seen && f.RuntimeDirs.Skip(seen).All(d => d == "/run/user/1000"),
+                    $"{name} ran systemctl without the user's runtime directory: {string.Join(", ", f.RuntimeDirs.Skip(seen))}");
+            }
+        })),
+        ("systemd-keeps-runtime-dir", Systemd(root, (f, m, _) =>
+        {
+            Environment.SetEnvironmentVariable(RuntimeDir, "/run/user/custom");
+            f.RuntimeDir = "/run/user/1000";
+            m.Install(Config("auto"));
+            Ensure(f.RuntimeDirs.Count > 0 && f.RuntimeDirs.All(d => d == "/run/user/custom"),
+                $"replaced the caller's XDG_RUNTIME_DIR: {string.Join(", ", f.RuntimeDirs)}");
+        })),
+        ("systemd-keeps-session-bus", Systemd(root, (f, m, _) =>
+        {
+            // systemctl reaches the manager through DBUS_SESSION_BUS_ADDRESS alone.
+            Environment.SetEnvironmentVariable(SessionBus, "unix:path=/run/user/1000/bus");
+            f.BusMissing = true;
+            f.RuntimeDir = "/run/user/1000";
+            m.Install(Config("auto"));
+            Ensure(f.RuntimeDirs.Count > 0 && f.RuntimeDirs.All(d => d is null),
+                $"set XDG_RUNTIME_DIR beside the caller's session bus: {string.Join(", ", f.RuntimeDirs)}");
+        })),
+        ("systemd-without-runtime-dir", Systemd(root, (f, m, err) =>
+        {
+            f.BusMissing = true;
+            Throws<DtsshException>(() => m.Install(Config("auto")), "daemon-reload");
+            Ensure(err.ToString().Contains("No medium found", StringComparison.Ordinal), "systemctl's own error was hidden");
+            Ensure(Environment.GetEnvironmentVariable(RuntimeDir) is null, "set XDG_RUNTIME_DIR with no runtime directory");
+        })),
+        ("systemd-user-runtime-dir", () =>
+        {
+            if (OperatingSystem.IsWindows()) { Console.WriteLine("  (skipped: needs Unix file owners)"); return; }
+            var runtime = Path.Combine(root, "run-user-" + Guid.NewGuid().ToString("N"));
+            var uid = Paths.CurrentUserId();
+            var dir = Path.Combine(runtime, uid.ToString());
+            Ensure(SystemdManager.UserRuntimeDir(runtime, uid) is null, "found a runtime directory that doesn't exist");
+            Directory.CreateDirectory(dir);
+            Ensure(SystemdManager.UserRuntimeDir(runtime, uid) == dir, "missed the user's own runtime directory");
+            // Named for another user but owned by this one, so it isn't that user's.
+            Directory.CreateDirectory(Path.Combine(runtime, (uid + 1).ToString()));
+            Ensure(SystemdManager.UserRuntimeDir(runtime, uid + 1) is null, "trusted a runtime directory its user doesn't own");
+            var target = Directory.CreateDirectory(Path.Combine(runtime, "target")).FullName;
+            Directory.Delete(dir);
+            Directory.CreateSymbolicLink(dir, target);
+            Ensure(SystemdManager.UserRuntimeDir(runtime, uid) is null, "trusted a link in place of the runtime directory");
+            File.Delete(dir);
+            File.WriteAllText(dir, "");
+            Ensure(SystemdManager.UserRuntimeDir(runtime, uid) is null, "trusted a file in place of the runtime directory");
         }),
     ];
 
@@ -57,11 +123,16 @@ internal static class SystemdTests
 
     private static Action Systemd(string root, Action<FakeSystemd, SystemdManager, StringWriter> body) => () =>
     {
-        var m = new SystemdManager(Path.Combine(root, "home-" + Guid.NewGuid().ToString("N")), _ => "/usr/bin/systemctl");
-        var f = new FakeSystemd(m.UnitPath());
+        FakeSystemd? f = null;
+        var m = new SystemdManager(Path.Combine(root, "home-" + Guid.NewGuid().ToString("N")), _ => "/usr/bin/systemctl", () => f!.RuntimeDir);
+        f = new FakeSystemd(m.UnitPath());
         var saved = Svc.Exec;
         var savedError = Console.Error;
+        var savedRuntimeDir = Environment.GetEnvironmentVariable(RuntimeDir);
+        var savedSessionBus = Environment.GetEnvironmentVariable(SessionBus);
         using var errors = new StringWriter();
+        Environment.SetEnvironmentVariable(RuntimeDir, null);
+        Environment.SetEnvironmentVariable(SessionBus, null);
         Svc.Exec = f.Exec;
         Console.SetError(errors);
         try { body(f, m, errors); }
@@ -69,6 +140,8 @@ internal static class SystemdTests
         {
             Svc.Exec = saved;
             Console.SetError(savedError);
+            Environment.SetEnvironmentVariable(RuntimeDir, savedRuntimeDir);
+            Environment.SetEnvironmentVariable(SessionBus, savedSessionBus);
         }
     };
 
@@ -95,10 +168,14 @@ internal sealed class FakeSystemd(string unitPath)
     public string? Running { get; private set; }
     public bool Enabled { get; private set; }
     public int Launches { get; private set; }
+    // Neither XDG_RUNTIME_DIR nor DBUS_SESSION_BUS_ADDRESS, so systemctl can't reach the manager.
+    public bool BusMissing { get; set; }
+    public string? RuntimeDir { get; set; }
     // The caller's SSH session runs through the host, so stopping the host ends the caller.
     public bool CallerInService { get; set; }
     public Action? BeforeRestart { get; set; }
     public List<string> Calls { get; } = [];
+    public List<string?> RuntimeDirs { get; } = [];
     private bool _dead;
 
     public ProcResult Exec(string name, string[] args)
@@ -107,6 +184,10 @@ internal sealed class FakeSystemd(string unitPath)
         Calls.Add(name + " " + string.Join(' ', args));
         if (name == "loginctl" && args is ["enable-linger"]) return Ok;
         if (name != "systemctl" || args is not ["--user", .. var command]) return Fail(127, $"unexpected command {name}");
+        var runtimeDir = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
+        RuntimeDirs.Add(runtimeDir);
+        if (BusMissing && string.IsNullOrEmpty(runtimeDir) && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS")))
+            return Fail(1, "Failed to connect to bus: No medium found");
         switch (command)
         {
             case ["daemon-reload"]:
