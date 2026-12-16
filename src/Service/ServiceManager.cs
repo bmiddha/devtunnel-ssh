@@ -656,9 +656,17 @@ internal sealed class SchtasksManager(Func<string, string?>? readTask = null) : 
         WriteXml(xmlPath, cfg);
         try
         {
+            var registered = false;
+            void Register()
+            {
+                Svc.Run("schtasks", "/Create", "/TN", TaskName, "/XML", xmlPath, "/F");
+                registered = true;
+            }
+            // An older task's host ends only once its replacement is registered, so an install that
+            // can't register the new task leaves the old task and its host as they were.
             if (ReadTask() is { } existing)
-                EndLegacy(existing, () => Svc.Run("schtasks", "/Change", "/TN", TaskName, "/DISABLE"));
-            Svc.Run("schtasks", "/Create", "/TN", TaskName, "/XML", xmlPath, "/F");
+                EndLegacy(existing, Register);
+            if (!registered) Register();
             Svc.Run("schtasks", "/Run", "/TN", TaskName);
         }
         finally
@@ -811,10 +819,13 @@ internal sealed class SchtasksManager(Func<string, string?>? readTask = null) : 
     {
         if (LegacyShape(xml) is not { } shape) return;
         // With --system-sshd, sessions come from Windows OpenSSH rather than the host's tree,
-        // but still end with its tunnel, before the new task exists.
+        // but still end with its tunnel, before the new task starts.
         if (beforeInstallStop is not null && SystemSshd.IsMatch(shape.Cmd) && LegacyTask.InSshSession())
             throw new DtsshException(LegacyTask.FromSsh);
-        LegacyTask.End(shape.Conhost, shape.Cmd, beforeInstallStop);
+        // An install registers the new task before it ends the old host, so if any of that host
+        // outlives the kill, the old task a retry would need to find it is already gone.
+        LegacyTask.End(shape.Conhost, shape.Cmd, beforeInstallStop, beforeInstallStop is null ? LegacyTask.RunAgain
+            : "restart Windows, or sign out of the session it runs in, to end it, since the new task is already registered and set to start at sign-in");
     }
 
     // Where the task's host keeps its lock; the caller's DTSSH_HOME may differ.

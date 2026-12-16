@@ -65,9 +65,9 @@ the account the service is for, since `install` registers it for whichever
 account runs it. Pass the options the old service used that this version
 supports, such as `--approval manual`, since `install` doesn't keep them; from
 0.2.x or earlier, leave out `--system-sshd` and the old `--tunnel`, as
-[Upgrading from seed-based pairing](upgrading.md) explains. dtssh refuses,
-without changing anything, when the install runs over the old host's own SSH,
-or over any SSH session if the old host used `--system-sshd`. A local install
-disables the old logon task before stopping its host, so signing out can't
-restart it. Reinstalling, stopping or uninstalling an old task also ends its
-host.
+[Upgrading from seed-based pairing](upgrading.md) explains. dtssh refuses when
+the install runs over the old host's own SSH, or over any SSH session if the
+old host used `--system-sshd`, and leaves the old task and its host running. A
+local install registers the new task before it stops the old host, so if
+registering fails, the old task and any running host are left as they were.
+Reinstalling, stopping or uninstalling an old task also ends its host.

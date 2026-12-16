@@ -447,7 +447,7 @@ internal static class Program
                 }
                 finally { Svc.Exec = saved; foreach (var p in trees) if (!p.HasExited) p.Kill(entireProcessTree: true); }
             }),
-            ("task-install-ends-legacy-host-first", () =>
+            ("task-install-registers-before-ending-legacy-host", () =>
             {
                 if (!OperatingSystem.IsWindows()) return;
                 var saved = Svc.Exec;
@@ -457,19 +457,59 @@ internal static class Program
                     foreach (var direct in new[] { false, true })
                     {
                         var (xml, _, legacy) = StartLegacy(root, "legacy-d-" + direct, trees, direct);
-                        var endedBeforeCreate = false;
-                        var disabledWhileRunning = false;
+                        var calls = new List<string>();
+                        var runningAtCreate = false;
+                        var endedBeforeRun = false;
                         Svc.Exec = (_, a) =>
                         {
-                            if (a.Contains("/DISABLE")) disabledWhileRunning = !Exited(legacy, 0);
-                            if (a[0] == "/Create") endedBeforeCreate = Exited(legacy, 0);
+                            calls.Add(a[0]);
+                            if (a[0] == "/Create") runningAtCreate = !Exited(legacy, 0);
+                            if (a[0] == "/Run") endedBeforeRun = Exited(legacy, 0);
                             return new ProcResult(0, "", "");
                         };
                         new SchtasksManager(_ => xml).Install(new ServiceConfig(Path.Combine(root, "dtssh.exe"), ["--persist"], []));
-                        Ensure(disabledWhileRunning && endedBeforeCreate, $"install (direct={direct}) must disable the old task, stop it, then replace it");
+                        Equal(["/Create", "/Run"], calls);
+                        Ensure(runningAtCreate && endedBeforeRun, $"install (direct={direct}) must register the new task, end the old host, then start the new one");
                     }
                 }
                 finally { Svc.Exec = saved; foreach (var p in trees) if (!p.HasExited) p.Kill(entireProcessTree: true); }
+            }),
+            ("task-install-keeps-legacy-host-when-replacement-fails", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return;
+                var saved = Svc.Exec;
+                var original = Console.Error;
+                var trees = new List<Process>();
+                try
+                {
+                    // The old host ends only once /Create has registered its replacement, so a failed
+                    // /Create leaves the old task as it was and its host running.
+                    foreach (var direct in new[] { false, true })
+                    {
+                        var (xml, _, legacy) = StartLegacy(root, "legacy-r-" + direct, trees, direct);
+                        var calls = new List<string>();
+                        string? staged = null;
+                        Svc.Exec = (_, a) =>
+                        {
+                            calls.Add(string.Join(' ', a.Where(x => x.StartsWith('/'))));
+                            if (a[0] == "/Create") staged = a[Array.IndexOf(a, "/XML") + 1];
+                            return new ProcResult(a[0] == "/Create" ? 1 : 0, "", a[0] == "/Create" ? "ERROR: injected\n" : "");
+                        };
+                        using var errors = new StringWriter();
+                        Console.SetError(errors);
+                        try
+                        {
+                            new SchtasksManager(_ => xml).Install(new ServiceConfig(Path.Combine(root, "dtssh.exe"), ["--persist"], []));
+                            throw new InvalidOperationException("a failed /Create was reported as success");
+                        }
+                        catch (DtsshException e) when (e.Message.Contains("/Create", StringComparison.Ordinal)) { }
+                        finally { Console.SetError(original); }
+                        Equal(["/Create /TN /XML /F"], calls);
+                        Ensure(!Exited(legacy, 0) && !errors.ToString().Contains("ending the old service host", StringComparison.Ordinal) &&
+                            staged is not null && !File.Exists(staged), $"direct={direct}: old host stopped or staged XML left: {errors}");
+                    }
+                }
+                finally { Svc.Exec = saved; Console.SetError(original); foreach (var p in trees) if (!p.HasExited) p.Kill(entireProcessTree: true); }
             }),
             ("task-install-refuses-system-sshd-host-over-ssh", () =>
             {
@@ -578,6 +618,24 @@ internal static class Program
                     throw new InvalidOperationException("registration failure was ignored");
                 }
                 catch (DtsshException) { Ensure(staged is not null && !File.Exists(staged), "staged XML was not removed"); }
+                finally { Svc.Exec = saved; }
+            }),
+            ("task-install-leaves-current-task-when-replacement-fails", () =>
+            {
+                var saved = Svc.Exec;
+                var calls = new List<string>();
+                try
+                {
+                    // Nothing is turned off first: a current task runs on until /Create replaces it.
+                    Svc.Exec = (_, a) => { calls.Add(a[0]); return new ProcResult(a[0] == "/Create" ? 1 : 0, "", ""); };
+                    try
+                    {
+                        new SchtasksManager(_ => TaskXml(TaskData(root, "--task-noop"))).Install(new ServiceConfig(Path.Combine(root, "dtssh.exe"), ["--persist"], []));
+                        throw new InvalidOperationException("a failed /Create was reported as success");
+                    }
+                    catch (DtsshException) { }
+                    Equal(["/Create"], calls);
+                }
                 finally { Svc.Exec = saved; }
             }),
             ("unreadable-legacy-definition-fails-closed", () =>
@@ -1222,6 +1280,8 @@ internal static class Program
         doc.Root!.Element(TaskNs + "Triggers")!.Remove();
         doc.Descendants(TaskNs + "Command").Single().Value = command;
         doc.Descendants(TaskNs + "Arguments").Single().Value = args;
+        // As 0.3.0 and earlier registered it: a second start is ignored while the host runs.
+        doc.Descendants(TaskNs + "MultipleInstancesPolicy").Single().Value = "IgnoreNew";
         using (var writer = System.Xml.XmlWriter.Create(path, new System.Xml.XmlWriterSettings { Encoding = Encoding.Unicode }))
             doc.Save(writer);
         await SchtasksAsync("/Create", "/TN", name, "/XML", path);
@@ -1229,12 +1289,27 @@ internal static class Program
         {
             var before = RegisteredTask.ReadXml(name)!;
             Ensure(TaskArguments(XDocument.Parse(before)) == args, $"{tag}: lost Unicode in the registered task action");
+            // IgnoreNew is Task Scheduler's default, so a definition without the setting has it too.
+            var policy = XDocument.Parse(before).Descendants(TaskNs + "MultipleInstancesPolicy").SingleOrDefault()?.Value ?? "IgnoreNew";
+            Ensure(policy == "IgnoreNew", $"{tag}: the old task's MultipleInstancesPolicy is {policy}, not IgnoreNew");
             await SchtasksAsync("/Run", "/TN", name);
             var lines = WaitLines(marker, 2);
             var host = int.Parse(lines[0].Split(' ')[1]);
             Ensure(lines[1] == LegacyTask.FromSsh && !Exited(host, 0) && RegisteredTask.ReadXml(name) == before,
                 $"{tag}: install from its own tree changed or stopped the task: {lines[1]}");
             Console.WriteLine($"PASS {tag}: install from its own tree refused; task unchanged and host still running");
+            Ensure(!LegacyTask.InSshSession(), "the probe itself runs over SSH; run it locally");
+            var replacement = Path.Combine(dir, "new-host.txt");
+            var cfg = new ServiceConfig(Exe(), ["--task-wait", replacement], ["DTSSH_HOME=" + dir]);
+            // A replacement that can't be registered leaves the old task and its host as they were.
+            var scheduler = Svc.Exec;
+            Svc.Exec = (n, a) => a is ["/Create", ..] ? new ProcResult(1, "", "ERROR: injected\n") : scheduler(n, a);
+            try { new SchtasksManager().Install(cfg); throw new InvalidOperationException($"{tag}: an injected /Create failure was ignored"); }
+            catch (DtsshException e) when (e.Message.Contains("/Create", StringComparison.Ordinal)) { }
+            finally { Svc.Exec = scheduler; }
+            Ensure(!Exited(host, 500) && RegisteredTask.ReadXml(name) == before,
+                $"{tag}: a failed replacement changed the old task or stopped its host");
+            Console.WriteLine($"PASS {tag}: a failed replacement left the old task and its host running");
             if (!direct)
             {
                 new SchtasksManager().Uninstall();
@@ -1242,15 +1317,12 @@ internal static class Program
                 Console.WriteLine($"PASS {tag}: Unicode arguments preserved; uninstall stopped the host and removed the task");
                 return;
             }
-            var replacement = Path.Combine(dir, "new-host.txt");
-            var cfg = new ServiceConfig(Exe(), ["--task-wait", replacement], ["DTSSH_HOME=" + dir]);
             Environment.SetEnvironmentVariable("SSH_CONNECTION", "192.0.2.1 50000 127.0.0.1 22");
             try { new SchtasksManager().Install(cfg); throw new InvalidOperationException($"{tag}: --system-sshd host replaced over SSH"); }
             catch (DtsshException e) when (e.Message == LegacyTask.FromSsh) { }
             finally { Environment.SetEnvironmentVariable("SSH_CONNECTION", null); }
             Ensure(!Exited(host, 500) && RegisteredTask.ReadXml(name) == before, $"{tag}: refused SSH install changed the task or host");
             Console.WriteLine($"PASS {tag}: --system-sshd host not replaced from an SSH session; task unchanged and host still running");
-            Ensure(!LegacyTask.InSshSession(), "the probe itself runs over SSH; run it locally");
             new SchtasksManager().Install(cfg);
             var started = WaitLines(replacement, 1);
             Ensure(Exited(host) && RegisteredTask.ReadXml(name)!.Contains(ServiceTask.Verb, StringComparison.Ordinal) &&
