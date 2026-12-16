@@ -36,6 +36,9 @@ restarts a running host, which ends SSH sessions through it.
     seconds. `uninstall` turns off autostart first, so the host stays off even
     if uninstalling ends your SSH session.
   - `start` restarts a running host.
+  - The task carries the installing shell's `PATH`. If that makes its command
+    line longer than Windows can start, `install` refuses before it touches
+    the task; shorten `PATH` and install again.
   - Tasks created by dtssh 0.3.0 or earlier don't support `restart`, and
     their `start` doesn't restart a running host. Reinstall them first; see
     [below](#upgrading-a-windows-service-from-dtssh-030-or-earlier).

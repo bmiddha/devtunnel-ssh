@@ -635,6 +635,55 @@ internal static class Program
                 }
                 else Ensure(!string.IsNullOrEmpty(user), "Logon trigger names no user");
             }),
+            ("task-command-line-fits-windows", () =>
+            {
+                // Task Scheduler starts the quoted conhost path, a space and the arguments, and CreateProcess
+                // refuses 32,767 characters with the NUL. Base64url grows one or two characters a byte, so
+                // for exe names a character apart, the longest fitting line is 32,766 for at least one.
+                var longest = new List<int>();
+                foreach (var name in new[] { "dtssh.exe", "dtssh1.exe" })
+                {
+                    int? Length(int pathLength)
+                    {
+                        var path = Path.Combine(root, Guid.NewGuid().ToString("N") + ".xml");
+                        try { SchtasksManager.WriteXml(path, new ServiceConfig(Path.Combine(root, name), ["--persist"], ["PATH=" + new string('p', pathLength)])); }
+                        catch (DtsshException e) when (e.Message.Contains("shorten PATH", StringComparison.Ordinal))
+                        {
+                            Ensure(!File.Exists(path), "a refused task left its file");
+                            return null;
+                        }
+                        var exec = XDocument.Load(path).Root!.Element(TaskNs + "Actions")!.Element(TaskNs + "Exec")!;
+                        return exec.Element(TaskNs + "Command")!.Value.Length + 3 + exec.Element(TaskNs + "Arguments")!.Value.Length;
+                    }
+                    var (fits, fails) = (0, 40000);
+                    Ensure(Length(fits) is not null && Length(fails) is null, $"{name}: no limit between 0 and 40000 characters of PATH");
+                    while (fails - fits > 1)
+                    {
+                        var mid = (fits + fails) / 2;
+                        if (Length(mid) is null) fails = mid; else fits = mid;
+                    }
+                    longest.Add(Length(fits)!.Value);
+                }
+                Ensure(longest.All(l => l is 32765 or 32766) && longest.Contains(32766), $"longest command lines: {string.Join(", ", longest)}");
+            }),
+            ("task-install-checks-command-line-first", () =>
+            {
+                var saved = Svc.Exec;
+                var touched = new List<string>();
+                try
+                {
+                    Svc.Exec = (name, a) => { touched.Add(name + " " + a[0]); return new ProcResult(0, "", ""); };
+                    var task = new SchtasksManager(name => { touched.Add("read " + name); return null; });
+                    try
+                    {
+                        task.Install(new ServiceConfig(Path.Combine(root, "dtssh.exe"), ["--persist"], ["PATH=" + new string('p', 40000)]));
+                        throw new InvalidOperationException("installed a task Windows can't start");
+                    }
+                    catch (DtsshException e) when (e.Message.Contains("PATH (40000 characters)", StringComparison.Ordinal)) { }
+                    Ensure(touched.Count == 0, "touched the scheduler first: " + string.Join("; ", touched));
+                }
+                finally { Svc.Exec = saved; }
+            }),
             ("task-rejects-expandable-exe", () =>
             {
                 try { SchtasksManager.WriteXml(Path.Combine(root, "bad.xml"), new ServiceConfig(Path.Combine(root, "%TEMP%.exe"), [], [])); }
