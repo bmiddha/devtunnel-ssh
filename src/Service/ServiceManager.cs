@@ -171,13 +171,15 @@ internal sealed class SystemdManager : IServiceManager
     private static string Unit => ServiceManager.Name + ".service";
     private readonly string _home;
     private readonly Func<string, string?> _which;
+    private readonly Func<string?> _runtimeDir;
 
-    public SystemdManager() : this(Svc.HomeDir(), Proc.Which) { }
+    public SystemdManager() : this(Svc.HomeDir(), Proc.Which, UserRuntimeDir) { }
 
-    internal SystemdManager(string home, Func<string, string?> which)
+    internal SystemdManager(string home, Func<string, string?> which, Func<string?> runtimeDir)
     {
         _home = home;
         _which = which;
+        _runtimeDir = runtimeDir;
     }
 
     public string UnitPath() =>
@@ -190,16 +192,16 @@ internal sealed class SystemdManager : IServiceManager
         var path = UnitPath();
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllText(path, Render(cfg));
-        Svc.Run("systemctl", "--user", "daemon-reload");
+        Systemctl("daemon-reload");
         if (!Svc.TryRun("loginctl", "enable-linger"))
             Console.Error.WriteLine("dtssh: could not enable lingering, so the service runs only while you're logged in; run `loginctl enable-linger $USER` to fix this.");
-        Svc.Run("systemctl", "--user", "enable", Unit);
+        Systemctl("enable", Unit);
         // `enable --now` leaves a running host alone, so it would keep its old arguments, approval
         // mode included, while install reports the new ones. systemd runs the restart itself, so it
         // finishes even when stopping the host ends the SSH session this runs in; say so first.
-        if (Svc.TryRun("systemctl", "--user", "is-active", "--quiet", Unit))
+        if (TrySystemctl("is-active", "--quiet", Unit))
             Console.Error.WriteLine("dtssh: restarting the running host to apply the new settings; this ends SSH sessions through it, including this one if you're connected through it.");
-        Svc.Run("systemctl", "--user", "restart", Unit);
+        Systemctl("restart", Unit);
     }
 
     private static string Render(ServiceConfig cfg)
@@ -224,16 +226,54 @@ internal sealed class SystemdManager : IServiceManager
 
     public void Uninstall()
     {
-        Svc.TryRun("systemctl", "--user", "disable", "--now", Unit);
+        TrySystemctl("disable", "--now", Unit);
         try { if (File.Exists(UnitPath())) File.Delete(UnitPath()); } catch (Exception e) { throw new DtsshException(e.Message); }
-        Svc.Run("systemctl", "--user", "daemon-reload");
+        Systemctl("daemon-reload");
     }
 
-    public void Start() => Svc.Run("systemctl", "--user", "start", Unit);
-    public void Stop() => Svc.Run("systemctl", "--user", "stop", Unit);
-    public void Restart() => Svc.Run("systemctl", "--user", "restart", Unit);
-    public void Status() => Svc.Run("systemctl", "--user", "--no-pager", "status", Unit);
+    public void Start() => Systemctl("start", Unit);
+    public void Stop() => Systemctl("stop", Unit);
+    public void Restart() => Systemctl("restart", Unit);
+    public void Status() => Systemctl("--no-pager", "status", Unit);
     public void Logs() => Svc.Run("journalctl", "--user", "-u", Unit, "-n", "200", "--no-pager");
+
+    private void Systemctl(params string[] args)
+    {
+        FindUserManager();
+        Svc.Run("systemctl", ["--user", .. args]);
+    }
+
+    private bool TrySystemctl(params string[] args)
+    {
+        FindUserManager();
+        return Svc.TryRun("systemctl", ["--user", .. args]);
+    }
+
+    // dtssh's sshd runs without PAM, so its SSH sessions get neither XDG_RUNTIME_DIR nor
+    // DBUS_SESSION_BUS_ADDRESS, and `systemctl --user` then fails with "Failed to connect to bus:
+    // No medium found". With either one set, systemctl finds the manager itself. journalctl and
+    // loginctl work without them.
+    private void FindUserManager()
+    {
+        if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR")) ||
+            !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DBUS_SESSION_BUS_ADDRESS")) ||
+            _runtimeDir() is not { } dir)
+            return;
+        Log.Debugf("service: XDG_RUNTIME_DIR is unset; using {0}", dir);
+        Environment.SetEnvironmentVariable("XDG_RUNTIME_DIR", dir);
+    }
+
+    // systemd-logind keeps /run/user/<uid>, owned by the user, while their user manager runs.
+    private static string? UserRuntimeDir() =>
+        OperatingSystem.IsLinux() ? UserRuntimeDir("/run/user", Paths.CurrentUserId()) : null;
+
+    // lstat, so a link there doesn't count as the directory logind made.
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    internal static string? UserRuntimeDir(string root, uint uid)
+    {
+        var dir = Path.Combine(root, uid.ToString(CultureInfo.InvariantCulture));
+        return Paths.LStat(dir) is { } st && st.Uid == uid && (st.Mode & 0xF000) == 0x4000 ? dir : null;
+    }
 
     private static string QuoteArgs(IReadOnlyList<string> argv) =>
         string.Join(' ', argv.Select(a =>

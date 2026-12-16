@@ -80,3 +80,14 @@ anyone can write there, it stops. If it prints a repair command, run the whole
 command before retrying. If it can't verify the parent directories, set
 `DTSSH_HOME` to a private directory or `DTSSH_DEVTUNNEL` to a trusted
 executable.
+
+## `systemctl --user` fails in a dtssh SSH session
+
+On Linux, dtssh's sshd doesn't use PAM, so its SSH sessions get no
+`XDG_RUNTIME_DIR`, and `systemctl --user` fails with "Failed to connect to
+bus: No medium found". `dtssh service` finds your runtime directory itself.
+For your own `systemctl --user` commands, set it first:
+
+```bash
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+```
