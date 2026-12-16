@@ -43,6 +43,21 @@ internal static class SystemdTests
             Ensure(f.Calls[^1] == "systemctl --user restart " + FakeSystemd.Unit, $"restart wasn't the last step: {string.Join("; ", f.Calls)}");
             Ensure(err.ToString().Contains(Restarting, StringComparison.Ordinal), "the caller wasn't told before its session ended");
         })),
+        ("systemd-unreachable-manager-keeps-unit", Systemd(root, (f, m, _) =>
+        {
+            m.Install(Config("auto"));
+            var before = File.ReadAllText(m.UnitPath());
+            f.BusMissing = true;
+            Throws<DtsshException>(() => m.Install(Config("manual")), "daemon-reload");
+            Ensure(File.ReadAllText(m.UnitPath()) == before, "a failed install left its unit for the next reload or boot");
+            Ensure(f.Running == ExecStart("auto") && f.Launches == 1, $"a failed install changed the host: {f}");
+        })),
+        ("systemd-unreachable-manager-writes-nothing", Systemd(root, (f, m, _) =>
+        {
+            f.BusMissing = true;
+            Throws<DtsshException>(() => m.Install(Config("auto")), "daemon-reload");
+            Ensure(!Directory.Exists(Path.GetDirectoryName(m.UnitPath())), "a failed first install left a unit folder or file behind");
+        })),
         ("systemd-needs-systemctl", () =>
         {
             var m = new SystemdManager(Path.Combine(root, "home-" + Guid.NewGuid().ToString("N")), _ => null, () => null);
