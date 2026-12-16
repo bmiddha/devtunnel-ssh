@@ -389,14 +389,14 @@ public sealed class WindowsSubstTrustTests
         if (!OperatingSystem.IsWindows()) return;
         // Live OS redefinition of "UNC" redirects UNC paths across the logon session (and \GLOBAL??
         // under SYSTEM), so require its own disposable-runner opt-in (DTSSH_TEST_UNC_SHADOW=1) under
-        // a non-SYSTEM token; always verify SafeWindowsAncestors and ParentProblem in-process.
+        // a non-SYSTEM token; always verify WindowsAncestorProblem and ParentProblem in-process.
         using var ws = TrustedWorkspace.Create();
         var (shared, _, _) = MakeBackingTree(ws.Root, untrustedBackingParent: true);
 
         var shareRoot = new DirectoryInfo(@"\\server\share");
         var extendedShareRoot = new DirectoryInfo(@"\\?\UNC\server\share");
-        Assert.True(Paths.SafeWindowsAncestors(shareRoot));
-        Assert.True(Paths.SafeWindowsAncestors(extendedShareRoot));
+        Assert.Null(Paths.WindowsAncestorProblem(shareRoot));
+        Assert.Null(Paths.WindowsAncestorProblem(extendedShareRoot));
 
         var original = DosDevices.LookupDevice;
         using var identity = WindowsIdentity.GetCurrent();
@@ -445,8 +445,8 @@ public sealed class WindowsSubstTrustTests
                     name.Equals("UNC", StringComparison.OrdinalIgnoreCase) ? shadow : original(name);
                 Assert.Equal(@"can't check \\server\share: unsupported UNC mapping",
                     DosDevices.ParentProblem(shareRoot, new(StringComparer.OrdinalIgnoreCase), out _));
-                Assert.False(Paths.SafeWindowsAncestors(shareRoot));
-                Assert.False(Paths.SafeWindowsAncestors(extendedShareRoot));
+                Assert.NotNull(Paths.WindowsAncestorProblem(shareRoot));
+                Assert.NotNull(Paths.WindowsAncestorProblem(extendedShareRoot));
             }
         }
         finally
