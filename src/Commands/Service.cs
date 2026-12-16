@@ -119,8 +119,8 @@ SUBCOMMANDS:
 The service starts at login, restarts on failure and reuses one tunnel
 across restarts. Client approvals persist on this host. It approves clients
 on your devtunnel account automatically unless installed with
---approval manual; reinstall it to change that. You must be signed in
-(`dtssh login`) for the host to start.
+--approval manual; reinstall it to change that, which restarts a running
+host. You must be signed in (`dtssh login`) for the host to start.
 
 EXAMPLES:
     dtssh service install --port 2222

@@ -20,7 +20,8 @@ values.
 
 A service reuses one tunnel across restarts. `--persist` is accepted but
 redundant, and `--persist=false` is rejected. The service keeps the approval
-mode it was installed with; reinstall it to change the mode.
+mode it was installed with; reinstall it to change the mode. Reinstalling
+restarts a running host, which ends SSH sessions through it.
 
 ## Platform notes
 

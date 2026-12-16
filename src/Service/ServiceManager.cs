@@ -169,13 +169,23 @@ internal static class Svc
 internal sealed class SystemdManager : IServiceManager
 {
     private static string Unit => ServiceManager.Name + ".service";
+    private readonly string _home;
+    private readonly Func<string, string?> _which;
+
+    public SystemdManager() : this(Svc.HomeDir(), Proc.Which) { }
+
+    internal SystemdManager(string home, Func<string, string?> which)
+    {
+        _home = home;
+        _which = which;
+    }
 
     public string UnitPath() =>
-        Path.Combine(Svc.HomeDir(), ".config", "systemd", "user", Unit);
+        Path.Combine(_home, ".config", "systemd", "user", Unit);
 
     public void Install(ServiceConfig cfg)
     {
-        if (Proc.Which("systemctl") is null)
+        if (_which("systemctl") is null)
             throw new DtsshException("systemctl not found; `dtssh service` needs systemd on Linux");
         var path = UnitPath();
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -183,7 +193,13 @@ internal sealed class SystemdManager : IServiceManager
         Svc.Run("systemctl", "--user", "daemon-reload");
         if (!Svc.TryRun("loginctl", "enable-linger"))
             Console.Error.WriteLine("dtssh: could not enable lingering, so the service runs only while you're logged in; run `loginctl enable-linger $USER` to fix this.");
-        Svc.Run("systemctl", "--user", "enable", "--now", Unit);
+        Svc.Run("systemctl", "--user", "enable", Unit);
+        // `enable --now` leaves a running host alone, so it would keep its old arguments, approval
+        // mode included, while install reports the new ones. systemd runs the restart itself, so it
+        // finishes even when stopping the host ends the SSH session this runs in; say so first.
+        if (Svc.TryRun("systemctl", "--user", "is-active", "--quiet", Unit))
+            Console.Error.WriteLine("dtssh: restarting the running host to apply the new settings; this ends SSH sessions through it, including this one if you're connected through it.");
+        Svc.Run("systemctl", "--user", "restart", Unit);
     }
 
     private static string Render(ServiceConfig cfg)
