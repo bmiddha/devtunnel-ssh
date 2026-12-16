@@ -103,8 +103,9 @@ internal static class HostJob
 internal static class LegacyTask
 {
     internal const string FromSsh = "replacing the existing service host from an SSH session isn't supported; run this from a local session";
+    internal const string RunAgain = "sign out or restart Windows, then run this again";
 
-    public static void End(string? conhostArgs, string cmdArgs, Action? beforeInstallStop = null)
+    public static void End(string? conhostArgs, string cmdArgs, Action? beforeInstallStop = null, string advice = RunAgain)
     {
         var processes = Snapshot();
         var self = Environment.ProcessId;
@@ -154,8 +155,7 @@ internal static class LegacyTask
             }
         }
         if (survivors.Count > 0)
-            throw new DtsshException($"the old service host is still running (process {string.Join(", ", survivors)}); " +
-                "sign out or restart Windows, then run this again");
+            throw new DtsshException($"the old service host is still running (process {string.Join(", ", survivors)}); {advice}");
     }
 
     // SSH sets SSH_CONNECTION and SSH_CLIENT; otherwise look for an sshd ancestor.
