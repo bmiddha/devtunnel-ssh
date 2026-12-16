@@ -74,6 +74,44 @@ administrators can modify; links and their targets must both qualify. Linux
 private user groups are allowed. On macOS, dtssh skips group-writable Homebrew
 paths and downloads its own copy.
 
+On Windows, the folders above it count too, up to the drive's root.
+If no trusted CLI is found, `dtssh doctor` shows up to three reasons, its own
+copy's first when it has one: the folder and the account and right, or the
+owner, that stopped it, or why a location couldn't be checked. With
+`DTSSH_DEVTUNNEL` set, it checks only that path. A data drive's
+root usually lets Authenticated Users change files, and new folders there
+inherit that. To keep `DTSSH_HOME` or the CLI on a data drive, make a folder
+that only you, SYSTEM and Administrators can change, with those permissions
+from the start: tightening them afterwards leaves a moment when someone else
+could open the folder and keep it open. `Create` also quietly accepts a folder
+that's already there, so make it under a name no one can guess, then rename it
+into place, which fails if the name is taken. This works in Windows PowerShell
+5.1 and PowerShell 7:
+
+```powershell
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl = [Security.AccessControl.DirectorySecurity]::new()
+$acl.SetOwner($me)
+$acl.SetAccessRuleProtection($true, $false)
+foreach ($sid in $me, 'S-1-5-18', 'S-1-5-32-544') {
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        [Security.Principal.SecurityIdentifier]$sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+}
+$dir = [IO.DirectoryInfo]'D:\dtssh'
+$new = [IO.DirectoryInfo](Join-Path $dir.Parent.FullName ([guid]::NewGuid()))
+if ($PSVersionTable.PSVersion.Major -ge 6) { [IO.FileSystemAclExtensions]::Create($new, $acl) } else { $new.Create($acl) }
+try { $new.MoveTo($dir.FullName) } catch { $new.Delete(); throw }
+```
+
+The root of a local fixed or removable drive can't be deleted or renamed, so
+its delete right doesn't count. Its other rights still do: if it lets others
+delete what's in it, or change its permissions or owner, nothing on that drive
+can hold the CLI. A network drive's root still counts, and so does a `subst`
+drive's, which is an ordinary folder. The root's owner counts everywhere: it
+must be you, SYSTEM, Administrators or TrustedInstaller, since an owner can
+change the permissions. If another account owns it, such as NETWORK SERVICE,
+keep `DTSSH_HOME` and the CLI on a drive whose root has one of those owners.
+
 If its own directories are group-writable, dtssh on Linux x64 and arm64 removes
 group write, deletes the old copy and downloads a fresh one. Elsewhere, or when
 anyone can write there, it stops. If it prints a repair command, run the whole

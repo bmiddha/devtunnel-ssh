@@ -82,13 +82,12 @@ internal static class Paths
     // on Windows). On Unix no ancestor may let other users swap it out, unless sticky.
     internal static bool IsPrivateDir(string dir)
     {
+        if (OperatingSystem.IsWindows()) return WindowsPrivateDirProblem(dir) is null;
         try
         {
-            var info = OperatingSystem.IsWindows() ? DosDevices.OpenDirectory(dir) : new DirectoryInfo(Path.GetFullPath(dir));
+            var info = new DirectoryInfo(Path.GetFullPath(dir));
             if (!info.Exists || info.LinkTarget is not null || info.Attributes.HasFlag(FileAttributes.ReparsePoint))
                 return false;
-            if (OperatingSystem.IsWindows())
-                return OwnerOnlyWrites(info.GetAccessControl()) && SafeWindowsAncestors(info);
             return UnixOwnerOnlyWrites(info.FullName) && SafeAncestors(info.Parent, 0);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
@@ -100,17 +99,14 @@ internal static class Paths
     // Whether EnsureDir(dir) would yield a private dir, checked without creating it.
     internal static bool CanMakePrivateDir(string dir)
     {
-        var info = OperatingSystem.IsWindows() ? DosDevices.OpenDirectory(dir) : new DirectoryInfo(Path.GetFullPath(dir));
+        if (OperatingSystem.IsWindows()) return WindowsMakePrivateDirProblem(dir) is null;
+        var info = new DirectoryInfo(Path.GetFullPath(dir));
         if (info.Exists || info.LinkTarget is not null) return IsPrivateDir(info.FullName);
-        var p = OperatingSystem.IsWindows() ? DosDevices.LiteralParent(info) : info.Parent;
-        while (p is not null && !p.Exists && p.LinkTarget is null)
-            p = OperatingSystem.IsWindows() ? DosDevices.LiteralParent(p) : p.Parent;
+        var p = info.Parent;
+        while (p is not null && !p.Exists && p.LinkTarget is null) p = p.Parent;
         if (p is null) return false;
         try
         {
-            if (OperatingSystem.IsWindows())
-                return !p.Attributes.HasFlag(FileAttributes.ReparsePoint)
-                    && OwnerOnlyWrites(p.GetAccessControl(), includeInheritOnly: true) && SafeWindowsAncestors(p);
             return SafeAncestors(p, 0);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
@@ -504,47 +500,214 @@ internal static class Paths
     [DllImport("libc", EntryPoint = "geteuid")]
     private static extern uint GetEffectiveUserId();
 
-    // Checks every ancestor above dir, not dir itself -- callers must validate dir first.
-    // Starts from dir rather than dir.Parent because a subst root like Q:\ already has a
-    // null Parent, so passing dir.Parent would skip resolving Q: (#64).
+    // Why dir isn't a private directory, or null if it is. The reason names the directory, and
+    // the account and right, or the owner, that would let someone else replace it.
     [SupportedOSPlatform("windows")]
-    internal static bool SafeWindowsAncestors(DirectoryInfo dir)
+    internal static string? WindowsPrivateDirProblem(string dir)
+    {
+        try
+        {
+            var info = DosDevices.OpenDirectory(dir);
+            if (WindowsAttributes(info.FullName) is not { } attributes) return $"{info.FullName} doesn't exist";
+            if (!attributes.HasFlag(FileAttributes.Directory)) return $"{info.FullName} isn't a directory";
+            if (info.LinkTarget is not null || attributes.HasFlag(FileAttributes.ReparsePoint))
+                return $"{info.FullName} is a link or other reparse point";
+            return WindowsWriter(info, ancestor: false) ?? WindowsAncestorProblem(info);
+        }
+        catch (Exception e) when (e is ArgumentException or IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            return $"can't check {dir}: {e.Message}";
+        }
+    }
+
+    // Why EnsureDir(dir) wouldn't yield a private directory, or null. A new directory gets its
+    // parent's inheritable entries, so those count too.
+    [SupportedOSPlatform("windows")]
+    internal static string? WindowsMakePrivateDirProblem(string dir)
+    {
+        try
+        {
+            var info = DosDevices.OpenDirectory(dir);
+            if (WindowsAttributes(info.FullName) is not null || info.LinkTarget is not null) return WindowsPrivateDirProblem(info.FullName);
+            var p = DosDevices.LiteralParent(info);
+            FileAttributes? attributes = null;
+            for (; p is not null; p = DosDevices.LiteralParent(p))
+            {
+                try { if ((attributes = WindowsAttributes(p.FullName)) is not null || p.LinkTarget is not null) break; }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return $"can't check {p.FullName}: {e.Message}"; }
+            }
+            if (p is null) return $"no parent of {info.FullName} exists";
+            // Keep the attributes from the read that found p: if p vanishes in between, a second
+            // read reports every attribute set. A link found without them is still a link.
+            if (attributes is not { } a) return $"{p.FullName} is a link or other reparse point";
+            if (!a.HasFlag(FileAttributes.Directory)) return $"{p.FullName} isn't a directory";
+            if (a.HasFlag(FileAttributes.ReparsePoint)) return $"{p.FullName} is a link or other reparse point";
+            return WindowsWriter(p, ancestor: false, includeInheritOnly: true) ?? WindowsAncestorProblem(p);
+        }
+        catch (Exception e) when (e is ArgumentException or IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            return $"can't check {dir}: {e.Message}";
+        }
+    }
+
+    // DirectoryInfo.Exists is false for a path whose attributes can't be read as well as a missing
+    // one, so read them instead: null means missing, and an access error reaches the caller's catch.
+    [SupportedOSPlatform("windows")]
+    private static FileAttributes? WindowsAttributes(string path)
+    {
+        try { return File.GetAttributes(path); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return null; }
+    }
+
+    // Why a folder above dir isn't safe, or null: it checks the folders above dir, not dir itself,
+    // which the callers check first. It starts from dir rather than its Parent, since a subst root
+    // such as Q:\ has no Parent, and ParentProblem steps from it into the folder it maps (#64). Like
+    // WindowsWriter, it names a folder whose attributes can't be read, not the one asked about.
+    [SupportedOSPlatform("windows")]
+    internal static string? WindowsAncestorProblem(DirectoryInfo dir)
     {
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         for (DirectoryInfo? info = dir; ;)
         {
-            if (DosDevices.ParentProblem(info, seen, out info) is not null) return false;
-            if (info is null) return true;
-            if ((info.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory
-                || !OwnerOnlyWrites(info.GetAccessControl(), ancestor: true)) return false;
+            if (DosDevices.ParentProblem(info, seen, out info) is { } problem) return problem;
+            if (info is null) return null;
+            try
+            {
+                var attributes = File.GetAttributes(info.FullName);
+                if (!attributes.HasFlag(FileAttributes.Directory)) return $"{info.FullName} isn't a directory";
+                if (attributes.HasFlag(FileAttributes.ReparsePoint)) return $"{info.FullName} is a link or other reparse point";
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return $"can't check {info.FullName}: {e.Message}"; }
+            if (WindowsWriter(info, ancestor: true) is { } why) return why;
         }
     }
 
+    // Lets a test give a directory a stand-in ACL, such as a data drive's for this drive's real
+    // root, and run the whole check against it. A null hook, or a null result, reads the real ACL.
+    // AsyncLocal keeps it to the test that set it, so tests running in parallel never see it.
     [SupportedOSPlatform("windows")]
-    internal static bool OwnerOnlyWrites(FileSystemSecurity acl, bool includeInheritOnly = false, bool ancestor = false)
+    internal static readonly AsyncLocal<Func<DirectoryInfo, DirectorySecurity?>?> TestAcl = new();
+
+    // A directory whose ACL can't be read is named here, not left to a caller that knows only the
+    // directory it was asked about.
+    [SupportedOSPlatform("windows")]
+    private static string? WindowsWriter(DirectoryInfo dir, bool ancestor, bool includeInheritOnly = false)
     {
-        var writeRights = (int)(FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.Delete
-            | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership) | 0x10000000;
-        if (!ancestor) writeRights |= (int)(FileSystemRights.WriteData | FileSystemRights.AppendData) | 0x40000000;
+        DirectorySecurity acl;
+        try { acl = TestAcl.Value?.Invoke(dir) ?? dir.GetAccessControl(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+        {
+            return $"can't check {dir.FullName}: {e.Message}";
+        }
+        return UntrustedAccess(acl, WindowsWriteRights(ancestor, dir.Parent is null && IsLocalVolumeRoot(dir.FullName)),
+            dir.FullName, includeInheritOnly);
+    }
+
+    private const int GenericAll = 0x10000000, GenericWrite = 0x40000000;
+
+    // Rights that let someone replace or redirect a path. Others may add entries to an ancestor,
+    // but not remove or rename them, delete or rename the ancestor, or change its ACL or owner.
+    // A local volume's root can't be deleted or renamed, so DELETE there is inert, and data
+    // drives grant it to Authenticated Users (#60).
+    [SupportedOSPlatform("windows")]
+    internal static int WindowsWriteRights(bool ancestor, bool volumeRoot = false)
+    {
+        var rights = (int)(FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions
+            | FileSystemRights.TakeOwnership) | GenericAll;
+        if (!volumeRoot) rights |= (int)FileSystemRights.Delete;
+        if (!ancestor) rights |= (int)(FileSystemRights.WriteData | FileSystemRights.AppendData) | GenericWrite;
+        return rights;
+    }
+
+    // Why someone besides this user, SYSTEM, Administrators or TrustedInstaller could change
+    // path: its owner, or an allow entry granting any of rights. Null if nobody else can. Deny
+    // entries aren't weighed against it, so the message says what the entry allows, not what the
+    // account can do. includeInheritOnly also counts what new folders or files in path would
+    // inherit, named for them. Neither is a volume's root, so DELETE counts in what they inherit
+    // even when rights omit it: only an entry that applies to path alone keeps a root's exemption.
+    // FILE_DELETE_CHILD means nothing on a file, which has no children, so it counts only on folders.
+    [SupportedOSPlatform("windows")]
+    internal static string? UntrustedAccess(FileSystemSecurity acl, int rights, string path, bool includeInheritOnly = false)
+    {
+        const int deleteChild = (int)FileSystemRights.DeleteSubdirectoriesAndFiles;
+        var folder = acl is DirectorySecurity;
+        if (!folder) rights &= ~deleteChild;
         using var identity = WindowsIdentity.GetCurrent();
         var me = identity.User;
         var raw = new RawSecurityDescriptor(acl.GetSecurityDescriptorBinaryForm(), 0);
-        if (raw.DiscretionaryAcl is null) return false;
+        if (raw.DiscretionaryAcl is null) return $"{path} has no access control list";
         bool Trusted(IdentityReference? id) => id is SecurityIdentifier s
             && (s == me || s.IsWellKnown(WellKnownSidType.LocalSystemSid)
                 || s.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)
                 || s.Value == "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" // TrustedInstaller
                 || s.Value is "S-1-3-0" or "S-1-3-4"); // CREATOR OWNER, OWNER RIGHTS
-        if (!Trusted(acl.GetOwner(typeof(SecurityIdentifier)))) return false;
+        var owner = acl.GetOwner(typeof(SecurityIdentifier));
+        if (!Trusted(owner)) return owner is null ? $"{path} has no owner" : $"{path} is owned by {AccountName(owner)}";
         foreach (FileSystemAccessRule r in acl.GetAccessRules(true, true, typeof(SecurityIdentifier)))
         {
-            if (r.AccessControlType != AccessControlType.Allow
-                || (!includeInheritOnly && r.PropagationFlags.HasFlag(PropagationFlags.InheritOnly)))
-                continue;
-            if (((int)r.FileSystemRights & writeRights) != 0 && !Trusted(r.IdentityReference)) return false;
+            if (r.AccessControlType != AccessControlType.Allow || Trusted(r.IdentityReference)) continue;
+            var entry = (int)r.FileSystemRights;
+            var inheritOnly = r.PropagationFlags.HasFlag(PropagationFlags.InheritOnly);
+            var own = inheritOnly ? 0 : entry & rights;
+            if (own != 0) return $"an entry allows {AccountName(r.IdentityReference)} {RightNames(own, folder)} on {path}";
+            if (!includeInheritOnly || (!inheritOnly && r.InheritanceFlags == InheritanceFlags.None)) continue;
+            var toFolders = r.InheritanceFlags.HasFlag(InheritanceFlags.ContainerInherit);
+            // An object-inheritable entry that doesn't propagate reaches only files made directly in path.
+            if (!toFolders && r.PropagationFlags.HasFlag(PropagationFlags.NoPropagateInherit)) continue;
+            var inherited = entry & (rights | (int)FileSystemRights.Delete) & (toFolders ? ~0 : ~deleteChild);
+            if (inherited != 0)
+                return $"an entry allows {AccountName(r.IdentityReference)} {RightNames(inherited, toFolders)} on new {(toFolders ? "folders" : "files")} in {path}";
         }
-        return true;
+        return null;
     }
+
+    [SupportedOSPlatform("windows")]
+    private static string AccountName(IdentityReference id)
+    {
+        try { return id.Translate(typeof(NTAccount)).Value; }
+        catch (SystemException) { return id.Value; }
+    }
+
+    // A folder's names for the bits a file calls write and append: adding files and subfolders.
+    private static readonly (int Bit, string File, string Folder)[] RightLabels =
+    [
+        (0x2, "FILE_WRITE_DATA", "FILE_ADD_FILE"), (0x4, "FILE_APPEND_DATA", "FILE_ADD_SUBDIRECTORY"),
+        (0x40, "FILE_DELETE_CHILD", "FILE_DELETE_CHILD"), (0x10000, "DELETE", "DELETE"), (0x40000, "WRITE_DAC", "WRITE_DAC"),
+        (0x80000, "WRITE_OWNER", "WRITE_OWNER"), (GenericWrite, "GENERIC_WRITE", "GENERIC_WRITE"), (GenericAll, "GENERIC_ALL", "GENERIC_ALL"),
+    ];
+
+    private static string RightNames(int rights, bool folder) =>
+        string.Join(", ", RightLabels.Where(r => (rights & r.Bit) != 0).Select(r => folder ? r.Folder : r.File));
+
+    // A local volume's root can't be deleted or renamed. Check the final path, not Parent alone:
+    // a subst drive's root is an ordinary folder, which its real path can rename.
+    [SupportedOSPlatform("windows")]
+    internal static bool IsLocalVolumeRoot(string path)
+    {
+        // GetDriveType takes a root in any spelling, D:\, \\?\D:\, \\.\D:\ or a volume GUID path
+        // (\\?\Volume{...}\), where DriveInfo takes only a drive letter. Both calls need the final
+        // backslash: without it, \\.\D: names the volume itself, not its root folder.
+        var root = Path.EndsInDirectorySeparator(path) ? path : path + '\\';
+        if (GetDriveType(root) is not (2 /* DRIVE_REMOVABLE */ or 3 /* DRIVE_FIXED */)) return false;
+        // Open a junction itself: followed to a volume's root, it would pass as that root.
+        using var handle = CreateFile(root, 0x80 /* FILE_READ_ATTRIBUTES */, 7 /* share all */, IntPtr.Zero,
+            3 /* OPEN_EXISTING */, 0x02200000 /* FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT */, IntPtr.Zero);
+        if (handle.IsInvalid) return false;
+        var buffer = new char[4];
+        return GetFinalPathNameByHandle(handle, buffer, (uint)buffer.Length, 4 /* VOLUME_NAME_NONE */) == 1
+            && buffer[0] == '\\';
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "GetDriveTypeW", CharSet = CharSet.Unicode)]
+    private static extern uint GetDriveType(string root);
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string name, uint access, uint share,
+        IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", EntryPoint = "GetFinalPathNameByHandleW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file,
+        [Out] char[] path, uint size, uint flags);
 
     // A protected ACL granting only the current user access.
     [SupportedOSPlatform("windows")]

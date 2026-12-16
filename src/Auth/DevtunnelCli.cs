@@ -14,46 +14,108 @@ namespace Dtssh.Auth;
 // host and client connections run in-process on the Dev Tunnels SDK.
 internal static class DevtunnelCli
 {
-    public static string Binary() => Resolve() ?? throw new DtsshException(
-        "no trusted devtunnel CLI found; run `dtssh login` to download it, " +
-        "install it from https://aka.ms/devtunnels, or set DTSSH_DEVTUNNEL");
+    public static string Binary() => Binary(includeDefaults: true);
 
-    internal static string? Resolve(bool includeDefaults = true)
+    // Tests skip the default install locations: this user's own CLI may be there.
+    internal static string Binary(bool includeDefaults)
+    {
+        var refused = new List<(string Path, string Problem)>();
+        return Resolve(includeDefaults, refused) ?? throw new DtsshException(
+            "no trusted devtunnel CLI found" + Refused(refused) + "; run `dtssh login` to download it, " +
+            "install it from https://aka.ms/devtunnels, or set DTSSH_DEVTUNNEL");
+    }
+
+    internal static string? Resolve(bool includeDefaults = true) => Resolve(includeDefaults, refused: null);
+
+    // refused collects why each candidate that exists wasn't trusted, where that's known: only
+    // Windows says why.
+    private static string? Resolve(bool includeDefaults, List<(string Path, string Problem)>? refused)
     {
         var env = Environment.GetEnvironmentVariable("DTSSH_DEVTUNNEL");
         if (!string.IsNullOrEmpty(env))
-            return TrustedBinary(env) ?? throw new DtsshException(
-                "DTSSH_DEVTUNNEL must be an absolute path to a trusted executable in a private directory");
+            return TrustedBinary(env, out var problem) ?? throw new DtsshException(
+                "DTSSH_DEVTUNNEL must be an absolute path to a trusted executable in a private directory" +
+                (problem is null ? "" : ": " + problem));
 
-        return Candidates(includeDefaults).Select(TrustedBinary).FirstOrDefault(path => path is not null);
+        foreach (var path in Candidates(includeDefaults))
+        {
+            if (TrustedBinary(path, out var problem) is { } trusted) return trusted;
+            if (problem is not null) refused?.Add((path, problem));
+        }
+        return null;
     }
 
-    internal static string? TrustedBinary(string path)
+    // Up to three reasons from the scan that decided, the managed CLI's first: it's the one
+    // `dtssh login` installs, and unreadable PATH entries, such as offline shares, could otherwise
+    // fill every slot. Paths are compared as written: in a case-sensitive folder, bin and BIN are
+    // different folders, and Candidates yields ManagedPath() itself.
+    private static string Refused(List<(string Path, string Problem)> refused)
     {
-        if (!Path.IsPathFullyQualified(path) || !File.Exists(path)) return null;
+        var managed = ManagedPath();
+        var shown = refused.DistinctBy(r => r.Path, StringComparer.Ordinal)
+            .OrderBy(r => !string.Equals(r.Path, managed, StringComparison.Ordinal))
+            .Take(3).Select(r => $"{r.Path}: {r.Problem}").ToList();
+        return shown.Count == 0 ? "" : $" ({string.Join("; ", shown)})";
+    }
+
+    internal static string? TrustedBinary(string path) => TrustedBinary(path, out _);
+
+    // On Windows, the problem string says why the path isn't trusted: the directory or file,
+    // and the account and right, or the owner, that would let someone else replace it, or that
+    // a directory stands where the CLI should be.
+    internal static string? TrustedBinary(string path, out string? problem)
+    {
+        problem = null;
+        if (!Path.IsPathFullyQualified(path)) return null;
+        // File.Exists is false for a file it can't read as well as a missing one. On Windows, read
+        // the attributes instead, so that only a missing file goes unexplained.
+        if (!OperatingSystem.IsWindows() && !File.Exists(path)) return null;
+        // The file a failure is about: a link's target, once the link is followed.
+        var current = path;
         try
         {
+            if (OperatingSystem.IsWindows() && File.GetAttributes(path).HasFlag(FileAttributes.Directory))
+            {
+                problem = $"{path} is a directory";
+                return null;
+            }
             var file = new FileInfo(path);
             for (var depth = 0; file.Attributes.HasFlag(FileAttributes.ReparsePoint); depth++)
             {
-                if (depth >= 32 || file.DirectoryName is not { } parent || !Paths.IsPrivateDir(parent) ||
+                if (depth >= 32 || file.DirectoryName is not { } parent || !PrivateDir(parent, out problem) ||
                     !Paths.TrustedLink(file.FullName) || file.ResolveLinkTarget(false) is not FileInfo target)
                     return null;
                 file = target;
+                current = file.FullName;
             }
             if (!file.Exists || file.DirectoryName is not { } dir) return null;
-            if (!Paths.IsPrivateDir(dir)) return null;
+            if (!PrivateDir(dir, out problem)) return null;
             if (OperatingSystem.IsWindows())
-                return file.Extension.Equals(".exe", StringComparison.OrdinalIgnoreCase) &&
-                    Paths.OwnerOnlyWrites(file.GetAccessControl()) ? file.FullName : null;
+            {
+                problem = !file.Extension.Equals(".exe", StringComparison.OrdinalIgnoreCase) ? $"{file.FullName} isn't an .exe"
+                    : Paths.UntrustedAccess(file.GetAccessControl(), Paths.WindowsWriteRights(ancestor: false), file.FullName);
+                return problem is null ? file.FullName : null;
+            }
             const UnixFileMode execute = UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute;
             if ((file.UnixFileMode & execute) == 0 || !Paths.UnixOwnerOnlyWrites(file.FullName)) return null;
             return file.FullName;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
         {
             return null;
         }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            if (OperatingSystem.IsWindows()) problem = $"can't check {current}: {e.Message}";
+            return null;
+        }
+    }
+
+    private static bool PrivateDir(string dir, out string? problem)
+    {
+        if (OperatingSystem.IsWindows()) return (problem = Paths.WindowsPrivateDirProblem(dir)) is null;
+        problem = null;
+        return Paths.IsPrivateDir(dir);
     }
 
     public static string ManagedPath()
@@ -112,10 +174,24 @@ internal static class DevtunnelCli
 
         var url = $"https://tunnelsassetsprod.blob.core.windows.net/cli/{CliVersion}/{build.Asset}";
         var dir = Paths.BinDir();
-        if (!Path.IsPathFullyQualified(dir) || !Paths.CanMakePrivateDir(dir)) throw UnsafeBinDir();
+        if (!Path.IsPathFullyQualified(dir)) throw UnsafeBinDir();
+        // Keep the reason this decided on: working it out again could give another answer.
+        if (OperatingSystem.IsWindows())
+        {
+            if (Paths.WindowsMakePrivateDirProblem(dir) is { } problem) throw UnsafeBinDir(problem);
+        }
+        else if (!Paths.CanMakePrivateDir(dir)) throw UnsafeBinDir();
         Paths.EnsureDir(dir);
-        if (!Paths.IsPrivateDir(dir)) throw UnsafeBinDir();
+        if (OperatingSystem.IsWindows())
+        {
+            if (Paths.WindowsPrivateDirProblem(dir) is { } made) throw UnsafeBinDir(made);
+        }
+        else if (!Paths.IsPrivateDir(dir)) throw UnsafeBinDir();
         var dest = ManagedPath();
+        // On Windows, the download can't replace a directory or a junction there, so say so before
+        // fetching it. On Unix, the rename replaces a symlink there without following it, as before.
+        if (OperatingSystem.IsWindows() && Directory.Exists(dest))
+            throw new DtsshException($"cannot install devtunnel at {dest}: it's a directory; remove it or set DTSSH_DEVTUNNEL to a trusted executable");
         var lockPath = Path.Combine(dir, "devtunnel.lock");
         // Others could plant the lock while bin was group-writable. bin is private now, so
         // nothing can replace the entry between this check and the open.
@@ -151,7 +227,7 @@ internal static class DevtunnelCli
             if (!OperatingSystem.IsWindows())
                 File.SetUnixFileMode(staged, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             File.Move(staged, dest, overwrite: true);
-            if (TrustedBinary(dest) is null) throw UnsafeBinDir();
+            if (TrustedBinary(dest, out var installed) is null) throw UnsafeBinDir(installed);
 
             // A new CLI prints a first-run banner on stdout; run it once so the first -j reply is clean.
             try { await Proc.RunAsync(dest, new[] { "--version" }, ct).ConfigureAwait(false); } catch { }
@@ -175,11 +251,16 @@ internal static class DevtunnelCli
         Console.Error.WriteLine($"dtssh: devtunnel CLI installed at {dest}");
         return dest;
 
-        DtsshException UnsafeBinDir()
+        DtsshException UnsafeBinDir(string? problem = null)
         {
-            if (OperatingSystem.IsWindows())
-                return new($"cannot install devtunnel in {dir}; check directory ownership and write permissions or set DTSSH_DEVTUNNEL to a trusted executable");
             const string alternatives = "set DTSSH_HOME to a private directory or DTSSH_DEVTUNNEL to a trusted executable";
+            if (OperatingSystem.IsWindows())
+            {
+                problem ??= Path.IsPathFullyQualified(dir) ? Paths.WindowsMakePrivateDirProblem(dir) : $"{dir} isn't an absolute path";
+                return new(problem is null
+                    ? $"cannot install devtunnel in {dir}; check directory ownership and write permissions or set DTSSH_DEVTUNNEL to a trusted executable"
+                    : $"cannot install devtunnel in {dir}: {problem}; {alternatives}");
+            }
             if (Paths.UnsafeAncestor(dir) is not { } bad)
                 return new($"cannot install devtunnel in {dir}; {alternatives}");
             var owner = Paths.OwnerId(bad);

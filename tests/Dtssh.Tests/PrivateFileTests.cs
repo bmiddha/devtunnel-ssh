@@ -198,6 +198,25 @@ public sealed class PrivateFileTests
         }
     }
 
+    // rename(2) replaces a symlink at the managed path without following it, so a symlink to a
+    // folder there is replaced, as it was before #61. Only Windows, which can't move a file over a
+    // folder or a junction, refuses one before downloading.
+    [Fact]
+    public async Task ASymlinkToAFolderAtTheManagedPathIsReplaced()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        using var scope = new TestScope();
+        var folder = Directory.CreateDirectory(Path.Combine(scope.Root, "elsewhere")).FullName;
+        Paths.EnsureDir(Paths.BinDir());
+        var managed = DevtunnelCli.ManagedPath();
+        File.CreateSymbolicLink(managed, folder);
+        var cli = new FakeDownload(scope);
+        Assert.Equal(managed, await DevtunnelCli.DownloadAsync(download: cli.Copy, replace: false, expectedSha256: cli.Sha256));
+        Assert.True(File.Exists(managed));
+        Assert.Null(new FileInfo(managed).LinkTarget);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(folder));
+    }
+
     [Fact]
     public async Task RepairDeletesTheOldCopyBeforeTrustingTheChain()
     {
