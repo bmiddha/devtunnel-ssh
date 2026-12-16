@@ -755,6 +755,7 @@ internal static class Program
         }
 
         tests.AddRange(LaunchdTests.All(root));
+        tests.AddRange(SystemdTests.All(root));
         var failures = 0;
         foreach (var (name, run) in tests)
         {
