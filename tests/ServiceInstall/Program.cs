@@ -622,6 +622,18 @@ internal static class Program
                 Equal(["DTSSH_SERVICE=1"], launch.Env.Where(e => e.Key == "DTSSH_SERVICE").Select(e => e.Key + "=" + e.Value));
                 Ensure(launch.Log == ServiceManager.LogPath(), "Task log path changed: " + launch.Log);
             }),
+            ("task-logon-trigger-names-installer", () =>
+            {
+                // A logon trigger without a UserId fires for any user, which only an administrator may register.
+                var triggers = XDocument.Load(WriteTask(root)).Root?.Element(TaskNs + "Triggers")?.Elements().ToList() ?? [];
+                var user = triggers is [var t] && t.Name == TaskNs + "LogonTrigger" ? t.Element(TaskNs + "UserId")?.Value : null;
+                if (OperatingSystem.IsWindows())
+                {
+                    using var me = System.Security.Principal.WindowsIdentity.GetCurrent();
+                    Ensure(user == me.User?.Value, $"Logon trigger names {user ?? "no user"}, not {me.User}");
+                }
+                else Ensure(!string.IsNullOrEmpty(user), "Logon trigger names no user");
+            }),
             ("task-rejects-expandable-exe", () =>
             {
                 try { SchtasksManager.WriteXml(Path.Combine(root, "bad.xml"), new ServiceConfig(Path.Combine(root, "%TEMP%.exe"), [], [])); }
@@ -1001,9 +1013,9 @@ internal static class Program
         Console.WriteLine("PASS original production XML: UTF-16LE BOM, exact description, explicit tunnel");
 
         // Only the disabled, inert copy is registered. Never call Install here:
-        // it overwrites and starts the real \dtssh-host task.
-        doc.Root!.Element(TaskNs + "Triggers")!.Remove();
-        doc.Root.Element(TaskNs + "Settings")!.Element(TaskNs + "Enabled")!.Value = "false";
+        // it overwrites and starts the real \dtssh-host task. The copy keeps its logon
+        // trigger, which a standard user may register only for their own logon.
+        doc.Root!.Element(TaskNs + "Settings")!.Element(TaskNs + "Enabled")!.Value = "false";
         var exec = doc.Root.Element(TaskNs + "Actions")!.Element(TaskNs + "Exec")!;
         var testExe = Environment.ProcessPath ?? throw new InvalidOperationException("Test executable is unavailable");
         exec.Element(TaskNs + "Command")!.Value = testExe;
@@ -1030,9 +1042,13 @@ internal static class Program
             Ensure(TaskArguments(imported) == inertArguments, "Task Scheduler changed the action arguments");
             Ensure(imported.Root?.Element(TaskNs + "Settings")?.Element(TaskNs + "Enabled")?.Value == "false",
                 "Task Scheduler did not retain disabled state");
-            Ensure(imported.Root?.Element(TaskNs + "Triggers")?.Elements().Any() != true,
-                "Task Scheduler added a trigger");
-            Console.WriteLine($"PASS scheduler roundtrip: {name}, exact description and tunnel arguments, disabled, no triggers");
+            // Task Scheduler stores the trigger's SID and reads it back as the account name.
+            var triggers = imported.Root?.Element(TaskNs + "Triggers")?.Elements().ToList() ?? [];
+            var user = triggers is [var t] && t.Name == TaskNs + "LogonTrigger" ? t.Element(TaskNs + "UserId")?.Value : null;
+            using (var me = System.Security.Principal.WindowsIdentity.GetCurrent())
+                Ensure(user is not null && (user == me.User?.Value || user.Equals(me.Name, StringComparison.OrdinalIgnoreCase)),
+                    $"Task Scheduler changed the logon trigger: {user ?? "<none>"}");
+            Console.WriteLine($"PASS scheduler roundtrip: {name}, exact description and tunnel arguments, disabled, logon trigger for this user");
         }
         finally
         {
