@@ -82,9 +82,9 @@ internal static class Program
         {
             Directory.CreateDirectory(root);
             Environment.SetEnvironmentVariable("DTSSH_HOME", root);
-            if (args is ["--scheduler-smoke"])
+            if (args is ["--scheduler-smoke"] or ["--scheduler-smoke", "--require-standard-user"])
             {
-                await SchedulerSmokeAsync(root);
+                await SchedulerSmokeAsync(root, requireStandardUser: args.Length == 2);
                 return 0;
             }
             if (args is ["--legacy-scheduler-smoke"])
@@ -102,7 +102,8 @@ internal static class Program
                 await CliSmokeAsync(root, exe);
                 return 0;
             }
-            if (args.Length != 0) throw new ArgumentException("Expected no arguments, --scheduler-smoke, or --cli-smoke <dtssh>");
+            if (args.Length != 0)
+                throw new ArgumentException("Expected no arguments, --scheduler-smoke [--require-standard-user], --legacy-scheduler-smoke, --launchd-smoke, or --cli-smoke <dtssh>");
             return RunTests(root);
         }
         catch (Exception e)
@@ -998,9 +999,18 @@ internal static class Program
         Console.WriteLine($"{cases.Length + 1} native CLI checks passed");
     }
 
-    private static async Task SchedulerSmokeAsync(string root)
+    private static async Task SchedulerSmokeAsync(string root, bool requireStandardUser)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Task Scheduler requires Windows");
+        if (requireStandardUser)
+        {
+            // An administrator token would hide what Task Scheduler refuses a standard user.
+            using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+            var principal = new System.Security.Principal.WindowsPrincipal(identity);
+            Ensure(!principal.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator),
+                $"Scheduler smoke ran with an administrator token: {identity.Name}");
+            Console.WriteLine($"PASS standard user: {identity.Name}, without administrator rights");
+        }
         var path = WriteTask(root);
         var bytes = File.ReadAllBytes(path);
         Ensure(bytes.Length >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe, "Production task file has no UTF-16LE BOM");

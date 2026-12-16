@@ -51,7 +51,10 @@ check a built binary, as CI does after publishing.
 
 CI's `live` job uses temporary keys and service names. `DTSSH_TEST_REAL_SSHD=1`
 enables loopback SSH tests. `ServiceInstall` takes `--launchd-smoke` on macOS
-or `--scheduler-smoke` and `--legacy-scheduler-smoke` on Windows.
+or `--scheduler-smoke` and `--legacy-scheduler-smoke` on Windows. The scheduler
+smoke runs again under a temporary standard local account;
+`--require-standard-user` makes the harness reject an administrator token
+instead of silently testing elevated behavior.
 
 For manual experiments, set `DTSSH_HOME`, `DTSSH_SSH_CONFIG` and
 `DTSSH_SSH_AUTHORIZED_KEYS` so dtssh doesn't touch your real state.
