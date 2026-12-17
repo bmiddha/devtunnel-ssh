@@ -32,6 +32,8 @@ restarts a running host, which ends SSH sessions through it.
   - Only one host runs at a time. When its task ends, the host and the
     processes started from its SSH sessions stop, even ones that detached;
     they're killed after 15 seconds.
+  - If the host exits, the task starts it again 5 seconds later, until the
+    task ends, as `stop` ends it.
   - The host keeps its state in the `DTSSH_HOME` of the prompt that ran
     `install`, or in `%LOCALAPPDATA%\dtssh` if that prompt had none, even if
     `DTSSH_HOME` is set for your account later. Reinstall to change it. dtssh
@@ -45,8 +47,9 @@ restarts a running host, which ends SSH sessions through it.
   - The task carries the installing shell's `PATH`. If that makes its command
     line longer than Windows can start, `install` refuses before it touches
     the task; shorten `PATH` and install again.
-  - Tasks created by dtssh 0.3.0 or earlier don't support `restart`, and
-    their `start` doesn't restart a running host. Reinstall them first; see
+  - Tasks created by dtssh 0.3.0 or earlier don't support `restart`, their
+    `start` doesn't restart a running host, and nothing starts their host
+    again if it exits. Reinstall them first; see
     [below](#upgrading-a-windows-service-from-dtssh-030-or-earlier).
   - A task installed from an elevated prompt, as every task from dtssh 0.4.0
     or earlier was, can be reinstalled or uninstalled only from one; `status`,

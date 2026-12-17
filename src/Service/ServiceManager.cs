@@ -18,7 +18,7 @@ namespace Dtssh.Service;
 //
 //   Linux    systemd user unit    (~/.config/systemd/user/dtssh-host.service)
 //   macOS    launchd LaunchAgent  (~/Library/LaunchAgents/com.bmiddha.dtssh-host.plist)
-//   Windows  Task Scheduler task  (\dtssh-host, logon trigger, restart-on-failure)
+//   Windows  Task Scheduler task  (\dtssh-host, logon trigger; ServiceTask restarts the host)
 internal sealed record ServiceConfig(string Exe, IReadOnlyList<string> HostArgs, IReadOnlyList<string> Env);
 
 internal interface IServiceManager
@@ -438,6 +438,10 @@ internal static class ServiceTask
     // The host stops gracefully when the task's conhost ends; it is killed after this.
     internal static TimeSpan StopGrace { get; set; } = TimeSpan.FromSeconds(15);
     internal static TimeSpan LockWait { get; set; } = TimeSpan.FromSeconds(30);
+    // A host that exits while its task runs starts again after this, as under systemd's
+    // RestartSec=5 and launchd's ThrottleInterval. Only tests limit how often.
+    internal static TimeSpan RestartDelay { get; set; } = TimeSpan.FromSeconds(5);
+    internal static int Restarts { get; set; } = int.MaxValue;
     // Only tests set these, to end a task while its launcher waits for a lock, or at the last
     // moment before its host would start.
     internal static Action? WaitingForLock { get; set; }
@@ -597,22 +601,45 @@ internal static class ServiceTask
                 HostJob.EndAll(job, log);
             }, TaskScheduler.Default);
         });
+        var code = 0;
         try
         {
-            BeforeHost?.Invoke();
-            // The token can lag conhost's exit, so ask the process itself. From here on, ending the
-            // task asks the host to stop through the handler above.
-            if (parent?.HasExited == true)
+            for (var run = 0; ; run++)
             {
-                log.WriteLine(NotStarted);
-                return 0;
+                BeforeHost?.Invoke();
+                // The token can lag conhost's exit, so ask the process itself. From here on, ending the
+                // task asks the host to stop through the handler above.
+                if (parent?.HasExited == true)
+                {
+                    log.WriteLine(NotStarted);
+                    return code;
+                }
+                code = await RunHostAsync(host, launch.Args, log).ConfigureAwait(false);
+                // Task Scheduler retries only an action that fails to start, and conhost exits 0
+                // whatever the host returns, so the launcher restarts the host until its task ends.
+                if (parent is null || parent.HasExited || run >= Restarts) return code;
+                log.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                    $"dtssh: host exited with code {code}; restarting it in {RestartDelay.TotalSeconds:0.#} seconds"));
+                try { await Task.Delay(RestartDelay, parent.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return code; }
             }
-            return await host([.. launch.Args]).ConfigureAwait(false);
         }
         finally
         {
             try { File.Delete(PidPath()); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    // Reports a host that throws as Main would, so its task can start it again.
+    private static async Task<int> RunHostAsync(Func<string[], Task<int>> host, IReadOnlyList<string> args, TextWriter log)
+    {
+        try { return await host([.. args]).ConfigureAwait(false); }
+        catch (Exception e)
+        {
+            log.WriteLine($"dtssh: {e.Message}");
+            Log.Debugf("unhandled: {0}", e);
+            return 1;
         }
     }
 
@@ -872,6 +899,7 @@ internal sealed class SchtasksManager(Func<string, string?>? readTask = null) : 
         b.Append("    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\n");
         b.Append("    <Enabled>true</Enabled>\n");
         b.Append("    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n");
+        // Retries only an action that fails to start; ServiceTask restarts a host that exits.
         b.Append("    <RestartOnFailure>\n");
         b.Append("      <Interval>PT1M</Interval>\n");
         b.Append("      <Count>999</Count>\n");
