@@ -61,7 +61,10 @@ jobs:
         with:
           global-json-file: global.json
 
+      # Redefining "UNC" redirects UNC paths across the Windows logon session; enable only on disposable runners.
       - name: 🧪 Run managed tests
+        env:
+          DTSSH_TEST_UNC_SHADOW: ${{ runner.os == 'Windows' && '1' || '' }}
         run: dotnet test tests/Dtssh.Tests/Dtssh.Tests.csproj -c Release
 
       # Offline programs; each skips checks its OS can't run.

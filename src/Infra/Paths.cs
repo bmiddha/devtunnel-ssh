@@ -84,11 +84,11 @@ internal static class Paths
     {
         try
         {
-            var info = new DirectoryInfo(Path.GetFullPath(dir));
+            var info = OperatingSystem.IsWindows() ? DosDevices.OpenDirectory(dir) : new DirectoryInfo(Path.GetFullPath(dir));
             if (!info.Exists || info.LinkTarget is not null || info.Attributes.HasFlag(FileAttributes.ReparsePoint))
                 return false;
             if (OperatingSystem.IsWindows())
-                return OwnerOnlyWrites(info.GetAccessControl()) && SafeWindowsAncestors(info.Parent);
+                return OwnerOnlyWrites(info.GetAccessControl()) && SafeWindowsAncestors(info);
             return UnixOwnerOnlyWrites(info.FullName) && SafeAncestors(info.Parent, 0);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
@@ -100,16 +100,17 @@ internal static class Paths
     // Whether EnsureDir(dir) would yield a private dir, checked without creating it.
     internal static bool CanMakePrivateDir(string dir)
     {
-        var info = new DirectoryInfo(Path.GetFullPath(dir));
+        var info = OperatingSystem.IsWindows() ? DosDevices.OpenDirectory(dir) : new DirectoryInfo(Path.GetFullPath(dir));
         if (info.Exists || info.LinkTarget is not null) return IsPrivateDir(info.FullName);
-        var p = info.Parent;
-        while (p is not null && !p.Exists && p.LinkTarget is null) p = p.Parent;
+        var p = OperatingSystem.IsWindows() ? DosDevices.LiteralParent(info) : info.Parent;
+        while (p is not null && !p.Exists && p.LinkTarget is null)
+            p = OperatingSystem.IsWindows() ? DosDevices.LiteralParent(p) : p.Parent;
         if (p is null) return false;
         try
         {
             if (OperatingSystem.IsWindows())
                 return !p.Attributes.HasFlag(FileAttributes.ReparsePoint)
-                    && OwnerOnlyWrites(p.GetAccessControl(), includeInheritOnly: true) && SafeWindowsAncestors(p.Parent);
+                    && OwnerOnlyWrites(p.GetAccessControl(), includeInheritOnly: true) && SafeWindowsAncestors(p);
             return SafeAncestors(p, 0);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
@@ -503,13 +504,20 @@ internal static class Paths
     [DllImport("libc", EntryPoint = "geteuid")]
     private static extern uint GetEffectiveUserId();
 
+    // Checks every ancestor above dir, not dir itself -- callers must validate dir first.
+    // Starts from dir rather than dir.Parent because a subst root like Q:\ already has a
+    // null Parent, so passing dir.Parent would skip resolving Q: (#64).
     [SupportedOSPlatform("windows")]
-    private static bool SafeWindowsAncestors(DirectoryInfo? info)
+    internal static bool SafeWindowsAncestors(DirectoryInfo dir)
     {
-        for (; info is not null; info = info.Parent)
-            if (info.Attributes.HasFlag(FileAttributes.ReparsePoint)
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (DirectoryInfo? info = dir; ;)
+        {
+            if (DosDevices.ParentProblem(info, seen, out info) is not null) return false;
+            if (info is null) return true;
+            if ((info.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory
                 || !OwnerOnlyWrites(info.GetAccessControl(), ancestor: true)) return false;
-        return true;
+        }
     }
 
     [SupportedOSPlatform("windows")]
