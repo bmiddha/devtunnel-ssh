@@ -32,6 +32,12 @@ restarts a running host, which ends SSH sessions through it.
   - Only one host runs at a time. When its task ends, the host and the
     processes started from its SSH sessions stop, even ones that detached;
     they're killed after 15 seconds.
+  - The host keeps its state in the `DTSSH_HOME` of the prompt that ran
+    `install`, or in `%LOCALAPPDATA%\dtssh` if that prompt had none, even if
+    `DTSSH_HOME` is set for your account later. Reinstall to change it. dtssh
+    0.4.0 and earlier moved it to a `DTSSH_HOME` set for your account after
+    `install`; if yours moved, reinstall from a prompt with that `DTSSH_HOME`
+    set to keep it there.
   - `stop` and `uninstall` wait for the host to exit, killing it after 30
     seconds. `uninstall` turns off autostart first, so the host stays off even
     if uninstalling ends your SSH session.
