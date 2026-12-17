@@ -22,6 +22,9 @@ internal static class Program
         if (args is [ServiceTask.Verb, ..])
         {
             ServiceTask.StopGrace = TimeSpan.FromSeconds(3);
+            // For tests that act while the launcher waits for the lock: its ID, once it does.
+            if (Environment.GetEnvironmentVariable("DTSSH_TEST_WAITING") is { Length: > 0 } waiting)
+                ServiceTask.WaitingForLock = () => File.WriteAllText(waiting, $"{Environment.ProcessId}\n");
             return await ServiceTask.RunAsync(args[1..], FixtureHostAsync);
         }
         if (args is ["--task-noop", ..]) return 0;
@@ -256,18 +259,25 @@ internal static class Program
             {
                 if (!OperatingSystem.IsWindows()) return;
                 var marker = Path.Combine(root, "single.txt");
-                var data = TaskData(root, "--task-wait", marker);
+                var log = Path.Combine(root, "single.log");
+                var data = ServiceTask.Encode(["DTSSH_HOME=" + root], ["--task-wait", marker], log);
                 using var first = StartTask(data, viaParent: true);
                 WaitLines(marker, 1);
-                using var second = StartTask(data, viaParent: true);
+                var waiting = Path.Combine(root, "single-second.pid");
+                using var second = StartTask(data, viaParent: true, waiting);
                 try
                 {
-                    Thread.Sleep(1500);
+                    // The second launcher has opened the log, and waits for the lock while the first host writes.
+                    WaitLines(waiting, 1);
                     Ensure(ReadLines(marker)?.Length == 1, "a second host ran beside the first");
                     first.Kill();
                     var lines = WaitLines(marker, 3);
                     Ensure(lines[1].StartsWith("stopped", StringComparison.Ordinal) &&
                         lines[2].StartsWith("started", StringComparison.Ordinal), string.Join("; ", lines));
+                    // The second host opened the log first, yet the first host's last lines survive its start.
+                    var (a, b) = (lines[0].Split(' ')[1], lines[2].Split(' ')[1]);
+                    InOrder(ReadShared(log), $"fixture started {a}", "dtssh: service task ended; stopping the host",
+                        $"fixture stopped {a}", $"fixture started {b}");
                     second.Kill();
                     lines = WaitLines(marker, 4);
                     Ensure(lines.All(l => Exited(int.Parse(l.Split(' ')[1]))) &&
@@ -920,12 +930,15 @@ internal static class Program
             using var child = Process.Start(args is [_, _, var task]
                 ? new ProcessStartInfo(Exe()) { ArgumentList = { "--probe", task, "uninstall" }, UseShellExecute = false }
                 : new ProcessStartInfo(Exe(), "--task-sleep") { UseShellExecute = false })!;
+            // In the task's log too, so a test can check that the next host doesn't overwrite them.
+            Console.WriteLine($"fixture started {Environment.ProcessId}");
             File.AppendAllText(marker, $"started {Environment.ProcessId} {child.Id}\n");
             if (args[0] == "--task-hang") await Task.Delay(Timeout.Infinite);
             using var cts = new CancellationTokenSource();
             var stopping = await HostShutdown.WaitForShutdownAsync((done, _) => done, cts);
             child.Kill();
             child.WaitForExit();
+            Console.WriteLine($"fixture stopped {Environment.ProcessId}");
             File.AppendAllText(marker, $"stopped {Environment.ProcessId} {stopping}\n");
             return 0;
         }
@@ -943,11 +956,13 @@ internal static class Program
     private static string TaskData(string root, params string[] args) =>
         ServiceTask.Encode(["DTSSH_HOME=" + root], args, Path.Combine(root, "task.log"));
 
-    private static Process StartTask(string data, bool viaParent)
+    // waiting gets the launcher's ID once it waits for the lock.
+    private static Process StartTask(string data, bool viaParent, string? waiting = null)
     {
         var info = viaParent
             ? new ProcessStartInfo(Exe()) { ArgumentList = { "--task-parent", data } }
             : new ProcessStartInfo(Exe()) { ArgumentList = { ServiceTask.Verb, data } };
+        if (waiting is not null) info.Environment["DTSSH_TEST_WAITING"] = waiting;
         info.UseShellExecute = false;
         return Process.Start(info)!;
     }
@@ -979,6 +994,24 @@ internal static class Program
     {
         try { using var p = Process.GetProcessById(pid); return p.WaitForExit(wait); }
         catch (ArgumentException) { return true; }
+    }
+
+    // The whole file, shared with a host still writing it.
+    private static string ReadShared(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        return new StreamReader(stream).ReadToEnd();
+    }
+
+    private static void InOrder(string text, params string[] parts)
+    {
+        var at = 0;
+        foreach (var part in parts)
+        {
+            var i = text.IndexOf(part, at, StringComparison.Ordinal);
+            Ensure(i >= 0, $"\"{part}\" missing or out of order in:\n{text}");
+            at = i + part.Length;
+        }
     }
 
     private static string TaskXml(string value, bool raw = false, string command = "C:\\Windows\\System32\\conhost.exe")

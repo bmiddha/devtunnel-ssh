@@ -3,6 +3,7 @@ using System.Buffers.Text;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -437,6 +438,8 @@ internal static class ServiceTask
     // The host stops gracefully when the task's conhost ends; it is killed after this.
     internal static TimeSpan StopGrace { get; set; } = TimeSpan.FromSeconds(15);
     internal static TimeSpan LockWait { get; set; } = TimeSpan.FromSeconds(30);
+    // Only tests set this, to act while the launcher waits for the lock.
+    internal static Action? WaitingForLock { get; set; }
 
     // stateRoot is the host's Paths.StateRoot(); callers outside the host derive it from the task.
     internal static string LockPath(string? stateRoot = null) => Path.Combine(stateRoot ?? Paths.StateRoot(), "service", "host.lock");
@@ -520,7 +523,7 @@ internal static class ServiceTask
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(launch.Log)!);
-            file = new FileStream(launch.Log, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            file = OpenLog(launch.Log);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -562,14 +565,39 @@ internal static class ServiceTask
         }
     }
 
+    // Each write lands at the end of the log, after whatever another host wrote meanwhile. A stream
+    // opened with FileMode.Append fixes its offset when it opens, so a host that opened the log while
+    // the previous one still wrote would overwrite that host's last lines. With only append access,
+    // Windows ignores that offset, which it promises only for local files, so a log on a share keeps
+    // the stream it had.
+    private static FileStream OpenLog(string path)
+    {
+        if (OperatingSystem.IsWindows() && OnLocalDrive(path))
+            return new FileInfo(path).Create(FileMode.Append, FileSystemRights.AppendData | FileSystemRights.Synchronize,
+                FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.None, null);
+        return new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+    }
+
+    // A UNC path has no drive letter, and DriveInfo refuses it.
+    private static bool OnLocalDrive(string path)
+    {
+        try { return new DriveInfo(Path.GetPathRoot(Path.GetFullPath(path))!).DriveType is DriveType.Fixed or DriveType.Removable; }
+        catch (ArgumentException) { return false; }
+    }
+
     private static async Task<FileStream?> LockAsync()
     {
         PrivateFiles.EnsureDirectory(Path.GetDirectoryName(LockPath())!);
         var clock = Stopwatch.StartNew();
+        var waiting = false;
         while (true)
         {
             try { return PrivateFiles.Lock(LockPath()); }
-            catch (IOException) when (clock.Elapsed < LockWait) { await Task.Delay(250).ConfigureAwait(false); }
+            catch (IOException) when (clock.Elapsed < LockWait)
+            {
+                if (!waiting) { waiting = true; WaitingForLock?.Invoke(); }
+                await Task.Delay(250).ConfigureAwait(false);
+            }
             catch (IOException) { return null; }
         }
     }
