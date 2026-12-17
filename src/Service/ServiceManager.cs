@@ -438,7 +438,7 @@ internal static class ServiceTask
     // The host stops gracefully when the task's conhost ends; it is killed after this.
     internal static TimeSpan StopGrace { get; set; } = TimeSpan.FromSeconds(15);
     internal static TimeSpan LockWait { get; set; } = TimeSpan.FromSeconds(30);
-    // Only tests set these, to end a task while its launcher waits for the lock, or at the last
+    // Only tests set these, to end a task while its launcher waits for a lock, or at the last
     // moment before its host would start.
     internal static Action? WaitingForLock { get; set; }
     internal static Action? BeforeHost { get; set; }
@@ -449,9 +449,15 @@ internal static class ServiceTask
 
     // The state root of a host launched with this environment, as Paths computes it on Windows.
     internal static string StateRoot(Launch launch) =>
-        launch.Env.LastOrDefault(e => e.Key == "DTSSH_HOME").Value is { Length: > 0 } home ? home
+        Home(launch) is { } home ? home
             : Environment.GetEnvironmentVariable("LOCALAPPDATA") is { Length: > 0 } local ? Path.Combine(local, "dtssh")
             : Path.Combine(Svc.HomeDir(), "AppData", "Local", "dtssh");
+
+    // The DTSSH_HOME the task carries, as Paths reads it; null without one. Windows ignores the
+    // case of environment names, and the last entry wins.
+    private static string? Home(Launch launch) =>
+        launch.Env.LastOrDefault(e => string.Equals(e.Key, "DTSSH_HOME",
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)).Value is { Length: > 0 } home ? home : null;
 
     internal sealed record Launch(string Log, IReadOnlyList<(string Key, string Value)> Env, IReadOnlyList<string> Args);
 
@@ -523,6 +529,10 @@ internal static class ServiceTask
             return 2;
         }
         foreach (var (key, value) in launch.Env) Environment.SetEnvironmentVariable(key, value);
+        // `service stop` looks for the lock where StateRoot(launch) says, so a DTSSH_HOME that the
+        // task inherits from the logon environment, rather than carries, mustn't move it.
+        var inherited = Home(launch) is null ? Environment.GetEnvironmentVariable("DTSSH_HOME") : null;
+        if (Home(launch) is null) Environment.SetEnvironmentVariable("DTSSH_HOME", null);
         FileStream file;
         try
         {
@@ -539,14 +549,25 @@ internal static class ServiceTask
         Console.SetError(log);
         AppDomain.CurrentDomain.UnhandledException += (_, e) => log.WriteLine($"dtssh: {e.ExceptionObject}");
 
-        // Watched before the lock wait, so a task that ends while this waits for the previous host,
-        // as `service stop` ends it, starts no host after the stop has returned. One that has
-        // already ended leaves the lock alone.
+        // Watched before the lock waits, so a task that ends while this waits for the previous host,
+        // as `service stop` ends it, starts no host after the stop has returned.
         using var parent = OperatingSystem.IsWindows() ? ParentExitMonitor.Start() : null;
+        // A host from before dtssh cleared an inherited DTSSH_HOME keeps its lock under it, and its
+        // sshd keeps the port, until it has stopped, as it does when this task replaces it. A task
+        // that has already ended doesn't look for it.
+        var previousGone = parent?.HasExited == true || inherited is not { Length: > 0 }
+            || await PreviousHostGoneAsync(inherited, parent?.Token ?? CancellationToken.None).ConfigureAwait(false);
+        // A task that ended before this started, or during that wait, leaves its own lock alone, even
+        // if the wait ran out.
         if (parent?.HasExited == true)
         {
             log.WriteLine(NotStarted);
             return 0;
+        }
+        if (!previousGone)
+        {
+            log.WriteLine($"dtssh: another service host still holds {LockPath(inherited)}; not starting a second one");
+            return 1;
         }
         using var instance = await LockAsync(parent?.Token ?? CancellationToken.None).ConfigureAwait(false);
         // The task can also end just as the lock comes free, and the token can lag conhost's exit,
@@ -634,6 +655,52 @@ internal static class ServiceTask
             catch (IOException) { return null; }
         }
     }
+
+    // Waits up to LockWait for any host that holds the lock under stateRoot to let go of it, never
+    // creating it; false if one still holds it. The task ending ends the wait too, which the check
+    // right after it then reports.
+    private static async Task<bool> PreviousHostGoneAsync(string stateRoot, CancellationToken ended)
+    {
+        var clock = Stopwatch.StartNew();
+        var waiting = false;
+        while (Holds(stateRoot))
+        {
+            if (clock.Elapsed >= LockWait) return false;
+            if (!waiting) { waiting = true; WaitingForLock?.Invoke(); }
+            try { await Task.Delay(250, ended).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return true; }
+        }
+        return true;
+    }
+
+    // Whether a host holds the lock under stateRoot, which on Windows only a sharing violation shows.
+    // A lock that can't be checked holds nothing, so an odd file there, or a share that fails to open
+    // it, can't keep the host from starting.
+    private static bool Holds(string stateRoot)
+    {
+        var path = LockPath(stateRoot);
+        try
+        {
+            PrivateFiles.RejectLink(path);
+            try
+            {
+                using var probe = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                return false;
+            }
+            // Only opening the lock can show that another process holds it, never a failed lookup.
+            catch (IOException e) when (e is not (FileNotFoundException or DirectoryNotFoundException)
+                && (!OperatingSystem.IsWindows() || e.HResult == SharingViolation))
+            {
+                return true;
+            }
+        }
+        catch (Exception e) when (e is DtsshException or IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    private const int SharingViolation = unchecked((int)0x80070020);
 
     private static string Owner(Process p) => string.Create(CultureInfo.InvariantCulture,
         $"{p.Id} {p.StartTime.ToUniversalTime().Ticks}");

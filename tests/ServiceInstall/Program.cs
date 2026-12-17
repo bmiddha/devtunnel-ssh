@@ -23,6 +23,8 @@ internal static class Program
         if (args is [ServiceTask.Verb, ..])
         {
             ServiceTask.StopGrace = TimeSpan.FromSeconds(3);
+            if (int.TryParse(Environment.GetEnvironmentVariable("DTSSH_TEST_LOCK_WAIT_MS"), out var lockWait))
+                ServiceTask.LockWait = TimeSpan.FromMilliseconds(lockWait);
             // For tests that end the task at a given moment: the launcher's ID once it waits for the
             // lock, or once it's about to start the host, where it pauses until the test lets it go.
             if (Environment.GetEnvironmentVariable("DTSSH_TEST_WAITING") is { Length: > 0 } waiting)
@@ -44,6 +46,8 @@ internal static class Program
         {
             WaitFor(go);
             ServiceTask.StopGrace = TimeSpan.FromSeconds(3);
+            if (Environment.GetEnvironmentVariable("DTSSH_TEST_WAITING") is { Length: > 0 } orphanWaiting)
+                ServiceTask.WaitingForLock = () => File.WriteAllText(orphanWaiting, $"{Environment.ProcessId}\n");
             return await ServiceTask.RunAsync(waitingArgs, FixtureHostAsync);
         }
         if (args is ["--task-noop", ..]) return 0;
@@ -460,6 +464,173 @@ internal static class Program
                     Ensure(ReadShared(log).Contains("ended before the host started", StringComparison.Ordinal), "the end was not logged");
                 }
                 finally { Stop(launcher); Stop(parent); }
+            }),
+            ("task-state-root-ignores-case", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return;
+                // Windows' environment names ignore case, and the last entry wins.
+                string Root(params string[] env) => ServiceTask.StateRoot(ServiceTask.Decode(ServiceTask.Encode(env, [], Path.Combine(root, "case.log"))));
+                var (a, b) = (Path.Combine(root, "home-a"), Path.Combine(root, "home-b"));
+                Ensure(Root("dtssh_home=" + a) == a, "a lowercase DTSSH_HOME was ignored");
+                Ensure(Root("DTSSH_HOME=" + a, "Dtssh_Home=" + b) == b, "the last DTSSH_HOME didn't win");
+                Ensure(Root("DTSSH_HOME=" + a, "dtssh_home=") == Root(), "an empty last DTSSH_HOME didn't clear it");
+            }),
+            ("task-launcher-ignores-inherited-home", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return;
+                // A DTSSH_HOME from the logon environment rather than the task mustn't move the
+                // host's lock away from where `service stop` looks for it.
+                var marker = Path.Combine(root, "inherited.txt");
+                var data = ServiceTask.Encode([], ["--task-wait", marker], Path.Combine(root, "inherited.log"));
+                var inherited = Path.Combine(root, "inherited-home");
+                var info = new ProcessStartInfo(Exe()) { ArgumentList = { ServiceTask.Verb, data }, UseShellExecute = false };
+                Isolate(info, root);
+                info.Environment["DTSSH_HOME"] = inherited;
+                var local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+                Process? launcher = null;
+                try
+                {
+                    // Where stop looks, from a prompt with the task's LOCALAPPDATA.
+                    Environment.SetEnvironmentVariable("LOCALAPPDATA", info.Environment["LOCALAPPDATA"]);
+                    launcher = Process.Start(info)!;
+                    WaitLines(marker, 1);
+                    Ensure(!ServiceTask.Stopped(ServiceTask.StateRoot(ServiceTask.Decode(data))), "the host's lock isn't where stop looks");
+                    Ensure(ServiceTask.Stopped(inherited), "the host used the inherited DTSSH_HOME");
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable("LOCALAPPDATA", local);
+                    Stop(launcher);
+                }
+            }),
+            ("task-launcher-waits-for-a-host-under-the-inherited-home", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return;
+                // A host from before the launcher cleared an inherited DTSSH_HOME keeps its lock
+                // there, and its sshd keeps the port, while it stops for the task's next host.
+                var held = ServiceTask.LockPath(Path.Combine(root, "previous-home"));
+                PrivateFiles.EnsureDirectory(Path.GetDirectoryName(held)!);
+                var marker = Path.Combine(root, "previous.txt");
+                var waiting = Path.Combine(root, "previous.pid");
+                var info = new ProcessStartInfo(Exe())
+                {
+                    ArgumentList = { ServiceTask.Verb, ServiceTask.Encode([], ["--task-env", marker], Path.Combine(root, "previous.log")) },
+                    UseShellExecute = false,
+                };
+                Isolate(info, root);
+                info.Environment["DTSSH_HOME"] = Path.Combine(root, "previous-home");
+                info.Environment["DTSSH_TEST_WAITING"] = waiting;
+                Process? launcher = null;
+                try
+                {
+                    using (PrivateFiles.Lock(held))
+                    {
+                        launcher = Process.Start(info)!;
+                        WaitLines(waiting, 1);
+                        Ensure(!File.Exists(marker), "the host started while the previous host held its lock");
+                    }
+                    Ensure(launcher.WaitForExit(20000), "the launcher did not exit");
+                    Ensure(launcher.ExitCode == 3 && File.Exists(marker), $"the host didn't run once the previous one let go: exit {launcher.ExitCode}");
+                }
+                finally { Stop(launcher); }
+            }),
+            ("task-launcher-gives-up-on-a-host-under-the-inherited-home", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return;
+                var held = ServiceTask.LockPath(Path.Combine(root, "stuck-home"));
+                PrivateFiles.EnsureDirectory(Path.GetDirectoryName(held)!);
+                var marker = Path.Combine(root, "stuck.txt");
+                var log = Path.Combine(root, "stuck.log");
+                var info = new ProcessStartInfo(Exe()) { ArgumentList = { ServiceTask.Verb, ServiceTask.Encode([], ["--task-env", marker], log) } };
+                info.Environment["DTSSH_HOME"] = Path.Combine(root, "stuck-home");
+                info.Environment["DTSSH_TEST_LOCK_WAIT_MS"] = "300";
+                using (PrivateFiles.Lock(held))
+                    Ensure(RunLauncher(info, root) == 1 && !File.Exists(marker), "a host started beside the previous one");
+                Ensure(ReadShared(log).Contains($"another service host still holds {held}", StringComparison.Ordinal), "the refusal was not logged");
+            }),
+            ("task-ended-while-waiting-for-the-previous-home-starts-no-host", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return;
+                var held = ServiceTask.LockPath(Path.Combine(root, "ended-home"));
+                PrivateFiles.EnsureDirectory(Path.GetDirectoryName(held)!);
+                var marker = Path.Combine(root, "ended-home.txt");
+                var log = Path.Combine(root, "ended-home.log");
+                var waiting = Path.Combine(root, "ended-home.pid");
+                // The stand-in conhost passes its environment on to the launcher. A file stands where
+                // the task's own lock folder goes, so an ended task that went on to its lock would fail.
+                var info = new ProcessStartInfo(Exe()) { ArgumentList = { "--task-parent", ServiceTask.Encode([], ["--task-wait", marker], log) }, UseShellExecute = false };
+                Isolate(info, root);
+                var local = Path.Combine(root, "ended-home-local");
+                Directory.CreateDirectory(Path.Combine(local, "dtssh"));
+                var blocked = Path.Combine(local, "dtssh", "service");
+                File.WriteAllText(blocked, "a file where the task's lock folder goes");
+                info.Environment["LOCALAPPDATA"] = local;
+                info.Environment["DTSSH_HOME"] = Path.Combine(root, "ended-home");
+                info.Environment["DTSSH_TEST_WAITING"] = waiting;
+                Process? parent = null, launcher = null;
+                try
+                {
+                    using (PrivateFiles.Lock(held))
+                    {
+                        parent = Process.Start(info)!;
+                        launcher = Hold(int.Parse(WaitLines(waiting, 1)[0]));
+                        parent.Kill();
+                        Ensure(launcher.WaitForExit(10000), "the launcher kept waiting after its task ended");
+                    }
+                    Ensure(launcher.ExitCode == 0, $"the launcher exited with {launcher.ExitCode}");
+                    Ensure(!File.Exists(marker), "a host started after its task ended");
+                    Ensure(ReadShared(log).Contains("ended before the host started", StringComparison.Ordinal), "the end was not logged");
+                    Ensure(File.Exists(blocked), "the ended task touched its own lock folder");
+                }
+                finally { Stop(launcher); Stop(parent); }
+            }),
+            ("task-ended-before-start-ignores-the-previous-home", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return;
+                // A launcher whose conhost is gone before it runs doesn't look for a previous host
+                // under the inherited DTSSH_HOME, which could be a share that's slow to answer.
+                var held = ServiceTask.LockPath(Path.Combine(root, "gone-home"));
+                PrivateFiles.EnsureDirectory(Path.GetDirectoryName(held)!);
+                var marker = Path.Combine(root, "gone-home.txt");
+                var log = Path.Combine(root, "gone-home.log");
+                var ids = Path.Combine(root, "gone-home.pid");
+                var go = Path.Combine(root, "gone-home.go");
+                var waiting = Path.Combine(root, "gone-home.waiting");
+                var info = new ProcessStartInfo(Exe())
+                {
+                    ArgumentList = { "--task-orphan", ServiceTask.Encode([], ["--task-wait", marker], log), ids, go },
+                    UseShellExecute = false,
+                };
+                Isolate(info, root);
+                info.Environment["DTSSH_HOME"] = Path.Combine(root, "gone-home");
+                info.Environment["DTSSH_TEST_WAITING"] = waiting;
+                Process? orphan = null, launcher = null;
+                try
+                {
+                    using (PrivateFiles.Lock(held))
+                    {
+                        orphan = Process.Start(info)!;
+                        Ensure(orphan.WaitForExit(20000), "the stand-in conhost didn't exit");
+                        launcher = Hold(int.Parse(WaitLines(ids, 1)[0]));
+                        File.WriteAllText(go, "");
+                        Ensure(launcher.WaitForExit(10000), "the launcher did not exit");
+                    }
+                    Ensure(launcher.ExitCode == 0, $"the launcher exited with {launcher.ExitCode}");
+                    Ensure(!File.Exists(waiting), "the launcher looked for the previous host after its task ended");
+                    Ensure(!File.Exists(marker), "a host started after its task ended");
+                    Ensure(ReadShared(log).Contains("ended before the host started", StringComparison.Ordinal), "the end was not logged");
+                }
+                finally { Stop(launcher); Stop(orphan); }
+            }),
+            ("task-launcher-ignores-a-previous-lock-it-cannot-check", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return;
+                // Here a folder stands where the lock goes, which can't be opened as one.
+                Directory.CreateDirectory(ServiceTask.LockPath(Path.Combine(root, "odd-home")));
+                var marker = Path.Combine(root, "odd.txt");
+                var info = new ProcessStartInfo(Exe()) { ArgumentList = { ServiceTask.Verb, ServiceTask.Encode([], ["--task-env", marker], Path.Combine(root, "odd.log")) } };
+                info.Environment["DTSSH_HOME"] = Path.Combine(root, "odd-home");
+                Ensure(RunLauncher(info, root) == 3 && File.Exists(marker), "a lock that can't be checked kept the host from starting");
             }),
             ("task-parent-exit-kills-hung-host", () =>
             {
@@ -896,7 +1067,7 @@ internal static class Program
                     Directory.CreateDirectory(Path.GetDirectoryName(ServiceManager.LogPath())!);
                     File.WriteAllText(ServiceManager.LogPath(), "earlier\n");
                     File.Delete(output);
-                    Ensure(RunLauncher(info) == 3, "Launcher did not return the host exit code: " + info.FileName);
+                    Ensure(RunLauncher(info, root) == 3, "Launcher did not return the host exit code: " + info.FileName);
                     Equal(["1", home, tool, search], File.ReadAllLines(output, Encoding.UTF8));
                     var log = new UTF8Encoding(false, true).GetString(File.ReadAllBytes(ServiceManager.LogPath()));
                     Ensure(log.StartsWith("earlier\n", StringComparison.Ordinal) &&
@@ -925,14 +1096,14 @@ internal static class Program
                     ("null argument", [ServiceTask.Verb, Data($"{{\"v\":1,\"log\":{log},\"env\":[],\"args\":[\"--task-env\",null]}}")]),
                     ("extra launcher argument", [ServiceTask.Verb, Data($"{{\"v\":1,\"log\":{log},\"env\":[],\"args\":{args}}}"), "x"]),
                 };
-                Ensure(RunLauncher(new ProcessStartInfo(exe) { ArgumentList = { ServiceTask.Verb, Data($"{{\"v\":1,\"log\":{log},\"env\":[],\"args\":{args}}}") } }) == 3 &&
+                Ensure(RunLauncher(new ProcessStartInfo(exe) { ArgumentList = { ServiceTask.Verb, Data($"{{\"v\":1,\"log\":{log},\"env\":[],\"args\":{args}}}") } }, root) == 3 &&
                     File.Exists(marker), "Valid control data did not run the host");
                 foreach (var (name, caseArgs) in cases)
                 {
                     File.Delete(marker);
                     var info = new ProcessStartInfo(exe);
                     foreach (var a in caseArgs) info.ArgumentList.Add(a);
-                    Ensure(RunLauncher(info) == 2 && !File.Exists(marker), "Launcher accepted " + name);
+                    Ensure(RunLauncher(info, root) == 2 && !File.Exists(marker), "Launcher accepted " + name);
                 }
             }),
             ("log-decodes-utf8", () =>
@@ -1214,13 +1385,22 @@ internal static class Program
         return (TaskXml(arguments, raw: true, command), launcher, host);
     }
 
-    private static int RunLauncher(ProcessStartInfo info)
+    private static int RunLauncher(ProcessStartInfo info, string? root = null)
     {
         info.UseShellExecute = false;
         info.Environment.Remove("DTSSH_SERVICE");
+        if (root is not null) Isolate(info, root);
         using var p = Process.Start(info) ?? throw new InvalidOperationException("Launcher did not start");
         if (!p.WaitForExit(20000)) { p.Kill(entireProcessTree: true); throw new InvalidOperationException("Launcher timed out"); }
         return p.ExitCode;
+    }
+
+    // A launcher whose task carries no DTSSH_HOME keeps its lock and state in the default
+    // folders, which may be a real service host's, so these stand in for them.
+    private static void Isolate(ProcessStartInfo info, string root)
+    {
+        foreach (var name in new[] { "LOCALAPPDATA", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME" })
+            info.Environment[name] = Path.Combine(root, "default-" + name.ToLowerInvariant());
     }
 
     private static string JsonEncode(string value) =>
