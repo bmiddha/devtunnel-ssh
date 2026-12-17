@@ -1,5 +1,6 @@
 using System.Buffers.Text;
 using System.Diagnostics;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -22,10 +23,28 @@ internal static class Program
         if (args is [ServiceTask.Verb, ..])
         {
             ServiceTask.StopGrace = TimeSpan.FromSeconds(3);
-            // For tests that act while the launcher waits for the lock: its ID, once it does.
+            // For tests that end the task at a given moment: the launcher's ID once it waits for the
+            // lock, or once it's about to start the host, where it pauses until the test lets it go.
             if (Environment.GetEnvironmentVariable("DTSSH_TEST_WAITING") is { Length: > 0 } waiting)
                 ServiceTask.WaitingForLock = () => File.WriteAllText(waiting, $"{Environment.ProcessId}\n");
+            if (Environment.GetEnvironmentVariable("DTSSH_TEST_BEFORE_HOST") is { Length: > 0 } pause)
+            {
+                // Longer than the pause can last, so the stop's fallback can't end a launcher the test holds.
+                ServiceTask.StopGrace = TimeSpan.FromSeconds(60);
+                ServiceTask.BeforeHost = () =>
+                {
+                    File.WriteAllText(pause + ".reached", $"{Environment.ProcessId}\n");
+                    WaitFor(pause + ".go");
+                };
+            }
             return await ServiceTask.RunAsync(args[1..], FixtureHostAsync);
+        }
+        // A task's launcher that runs only once the file exists, so its test can end its conhost first.
+        if (args is ["--wait-for", var go, ServiceTask.Verb, .. var waitingArgs])
+        {
+            WaitFor(go);
+            ServiceTask.StopGrace = TimeSpan.FromSeconds(3);
+            return await ServiceTask.RunAsync(waitingArgs, FixtureHostAsync);
         }
         if (args is ["--task-noop", ..]) return 0;
         if (args is ["--task-sleep"]) { Thread.Sleep(Timeout.Infinite); return 0; }
@@ -78,6 +97,17 @@ internal static class Program
         {
             using var task = StartTask(taskData, viaParent: false);
             Thread.Sleep(Timeout.Infinite);
+        }
+        // A conhost that exits as soon as it has started the launcher; the file gets the launcher's ID.
+        if (args is ["--task-orphan", var orphanData, var orphanFile, var orphanGo])
+        {
+            using var task = Process.Start(new ProcessStartInfo(Exe())
+            {
+                ArgumentList = { "--wait-for", orphanGo, ServiceTask.Verb, orphanData },
+                UseShellExecute = false,
+            })!;
+            File.WriteAllText(orphanFile, $"{task.Id}\n");
+            return 0;
         }
         var root = Path.Combine(Path.GetTempPath(), "dtssh-service-tests-" + Guid.NewGuid().ToString("N"));
         var previousHome = Environment.GetEnvironmentVariable("DTSSH_HOME");
@@ -244,6 +274,14 @@ internal static class Program
                 }
                 finally { Svc.Exec = saved; Console.SetError(original); }
             }),
+            ("parent-monitor-ignores-an-exit-after-dispose", () =>
+            {
+                // Process.Exited can run after Dispose has unsubscribed it, when the parent exits just then.
+                var monitor = ParentExitMonitor.Start();
+                monitor.Dispose();
+                typeof(ParentExitMonitor).GetMethod("OnExited", BindingFlags.NonPublic | BindingFlags.Instance)!
+                    .Invoke(monitor, [null, EventArgs.Empty]);
+            }),
             ("task-parent-exit-stops-host", () =>
             {
                 if (!OperatingSystem.IsWindows()) return;
@@ -283,7 +321,7 @@ internal static class Program
                     Ensure(lines.All(l => Exited(int.Parse(l.Split(' ')[1]))) &&
                         Exited(int.Parse(lines[0].Split(' ')[2])) && Exited(int.Parse(lines[2].Split(' ')[2])), "a host survived");
                 }
-                finally { foreach (var p in new[] { first, second }) if (!p.HasExited) p.Kill(entireProcessTree: true); }
+                finally { Stop(first); Stop(second); }
             }),
             ("task-stop-kills-unresponsive-host", () =>
             {
@@ -344,6 +382,84 @@ internal static class Program
                 }
                 Ensure(File.ReadAllText(Path.Combine(root, "task.log")).Contains("another service host", StringComparison.Ordinal),
                     "lock failure was not logged");
+            }),
+            ("task-ended-while-waiting-starts-no-host", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return;
+                // As `service stop` ends a task whose launcher still waits for the previous host.
+                var marker = Path.Combine(root, "ended-waiting.txt");
+                var log = Path.Combine(root, "ended-waiting.log");
+                var waiting = Path.Combine(root, "ended-waiting.pid");
+                PrivateFiles.EnsureDirectory(Path.GetDirectoryName(ServiceTask.LockPath())!);
+                Process? parent = null, launcher = null;
+                try
+                {
+                    using (PrivateFiles.Lock(ServiceTask.LockPath()))
+                    {
+                        parent = StartTask(ServiceTask.Encode(["DTSSH_HOME=" + root], ["--task-wait", marker], log), viaParent: true, waiting);
+                        launcher = Hold(int.Parse(WaitLines(waiting, 1)[0]));
+                        parent.Kill();
+                        Ensure(launcher.WaitForExit(10000), "the launcher kept waiting after its task ended");
+                    }
+                    Ensure(launcher.ExitCode == 0, $"the launcher exited with {launcher.ExitCode}");
+                    Ensure(!File.Exists(marker), "a host started after its task ended");
+                    Ensure(File.ReadAllText(log).Contains("ended before the host started", StringComparison.Ordinal), "the end was not logged");
+                }
+                finally { Stop(launcher); Stop(parent); }
+            }),
+            ("task-ended-before-start-starts-no-host", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return;
+                // The task's conhost is gone before its launcher runs, which then leaves the lock alone:
+                // here a file stands where the lock's folder goes, so touching it would fail.
+                var home = Path.Combine(root, "ended-early-home");
+                Directory.CreateDirectory(home);
+                File.WriteAllText(Path.Combine(home, "service"), "a file where the lock's folder goes");
+                var marker = Path.Combine(root, "ended-early.txt");
+                var log = Path.Combine(root, "ended-early.log");
+                var ids = Path.Combine(root, "ended-early.pid");
+                var go = Path.Combine(root, "ended-early.go");
+                Process? orphan = null, launcher = null;
+                try
+                {
+                    orphan = Process.Start(new ProcessStartInfo(Exe())
+                    {
+                        ArgumentList = { "--task-orphan", ServiceTask.Encode(["DTSSH_HOME=" + home], ["--task-wait", marker], log), ids, go },
+                        UseShellExecute = false,
+                    })!;
+                    Ensure(orphan.WaitForExit(20000), "the stand-in conhost didn't exit");
+                    launcher = Hold(int.Parse(WaitLines(ids, 1)[0]));
+                    File.WriteAllText(go, "");
+                    Ensure(launcher.WaitForExit(10000), "the launcher did not exit");
+                    Ensure(launcher.ExitCode == 0, $"the launcher exited with {launcher.ExitCode}");
+                    Ensure(!File.Exists(marker), "a host started after its task ended");
+                    var text = File.ReadAllText(log);
+                    Ensure(text.Contains("ended before the host started", StringComparison.Ordinal) &&
+                        !text.Contains("stopping the host", StringComparison.Ordinal), "log: " + text);
+                }
+                finally { Stop(launcher); Stop(orphan); }
+            }),
+            ("task-ended-at-the-last-moment-starts-no-host", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return;
+                // The task ends after the launcher has taken the lock, just before the host would start.
+                var marker = Path.Combine(root, "ended-late.txt");
+                var log = Path.Combine(root, "ended-late.log");
+                var pause = Path.Combine(root, "ended-late");
+                Process? parent = null, launcher = null;
+                try
+                {
+                    parent = StartTask(ServiceTask.Encode(["DTSSH_HOME=" + root], ["--task-wait", marker], log), viaParent: true, pause: pause);
+                    launcher = Hold(int.Parse(WaitLines(pause + ".reached", 1)[0]));
+                    parent.Kill();
+                    Ensure(parent.WaitForExit(10000), "the stand-in conhost didn't exit");
+                    File.WriteAllText(pause + ".go", "");
+                    Ensure(launcher.WaitForExit(10000), "the launcher did not exit");
+                    Ensure(launcher.ExitCode == 0, $"the launcher exited with {launcher.ExitCode}");
+                    Ensure(!File.Exists(marker), "a host started after its task ended");
+                    Ensure(ReadShared(log).Contains("ended before the host started", StringComparison.Ordinal), "the end was not logged");
+                }
+                finally { Stop(launcher); Stop(parent); }
             }),
             ("task-parent-exit-kills-hung-host", () =>
             {
@@ -889,8 +1005,14 @@ internal static class Program
         var failures = 0;
         foreach (var (name, run) in tests)
         {
-            try { run(); Console.WriteLine($"PASS {name}"); }
-            catch (Exception e) { failures++; Console.Error.WriteLine($"FAIL {name}: {e.Message}"); }
+            var errors = new List<string>();
+            try { run(); }
+            catch (Exception e) { errors.Add(e.Message); }
+            // A test whose cleanup couldn't end its fixtures fails too.
+            errors.AddRange(CleanupErrors.Select(c => "cleanup: " + c));
+            CleanupErrors.Clear();
+            if (errors.Count == 0) Console.WriteLine($"PASS {name}");
+            else { failures++; Console.Error.WriteLine($"FAIL {name}: {string.Join("; ", errors)}"); }
         }
         Console.WriteLine($"{tests.Count - failures} passed; {failures} failed; {tests.Count} total");
         return failures == 0 ? 0 : 1;
@@ -956,13 +1078,15 @@ internal static class Program
     private static string TaskData(string root, params string[] args) =>
         ServiceTask.Encode(["DTSSH_HOME=" + root], args, Path.Combine(root, "task.log"));
 
-    // waiting gets the launcher's ID once it waits for the lock.
-    private static Process StartTask(string data, bool viaParent, string? waiting = null)
+    // waiting gets the launcher's ID once it waits for the lock; pause holds it just before it would
+    // start the host, writing its ID to pause.reached, until pause.go exists.
+    private static Process StartTask(string data, bool viaParent, string? waiting = null, string? pause = null)
     {
         var info = viaParent
             ? new ProcessStartInfo(Exe()) { ArgumentList = { "--task-parent", data } }
             : new ProcessStartInfo(Exe()) { ArgumentList = { ServiceTask.Verb, data } };
         if (waiting is not null) info.Environment["DTSSH_TEST_WAITING"] = waiting;
+        if (pause is not null) info.Environment["DTSSH_TEST_BEFORE_HOST"] = pause;
         info.UseShellExecute = false;
         return Process.Start(info)!;
     }
@@ -1011,6 +1135,43 @@ internal static class Program
             var i = text.IndexOf(part, at, StringComparison.Ordinal);
             Ensure(i >= 0, $"\"{part}\" missing or out of order in:\n{text}");
             at = i + part.Length;
+        }
+    }
+
+    // A process whose exit code the test can read after it exits, which a bare ID can't promise.
+    private static Process Hold(int pid)
+    {
+        var p = Process.GetProcessById(pid);
+        _ = p.SafeHandle;
+        return p;
+    }
+
+    // What Stop couldn't end, reported as its test's failure once every fixture has had its turn.
+    private static readonly List<string> CleanupErrors = [];
+
+    // Ends a fixture process the test holds, if it still runs.
+    private static void Stop(Process? p)
+    {
+        if (p is null) return;
+        try
+        {
+            if (!p.HasExited)
+            {
+                p.Kill(entireProcessTree: true);
+                if (!p.WaitForExit(10000)) CleanupErrors.Add($"fixture process {p.Id} survived its kill");
+            }
+        }
+        catch (InvalidOperationException) { }
+        finally { p.Dispose(); }
+    }
+
+    private static void WaitFor(string file)
+    {
+        var clock = Stopwatch.StartNew();
+        while (!File.Exists(file))
+        {
+            if (clock.Elapsed > TimeSpan.FromSeconds(20)) throw new InvalidOperationException($"timed out waiting for {file}");
+            Thread.Sleep(50);
         }
     }
 

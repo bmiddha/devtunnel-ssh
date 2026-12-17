@@ -20,6 +20,17 @@ internal sealed class ParentExitMonitor : IDisposable
 
     public CancellationToken Token => exited.Token;
 
+    // Whether the parent has exited, even if the Exited event that cancels Token hasn't run yet.
+    public bool HasExited
+    {
+        get
+        {
+            if (exited.IsCancellationRequested) return true;
+            try { return parent?.HasExited ?? false; }
+            catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception) { return true; }
+        }
+    }
+
     public static ParentExitMonitor Start()
     {
         if (!OperatingSystem.IsWindows()) return new ParentExitMonitor(null);
@@ -54,7 +65,11 @@ internal sealed class ParentExitMonitor : IDisposable
         }
     }
 
-    private void OnExited(object? sender, EventArgs e) => exited.Cancel();
+    // Process.Exited can still run after Dispose has unsubscribed it, when the parent exits just then.
+    private void OnExited(object? sender, EventArgs e)
+    {
+        try { exited.Cancel(); } catch (ObjectDisposedException) { }
+    }
 
     public void Dispose()
     {
