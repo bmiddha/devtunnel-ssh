@@ -718,7 +718,7 @@ internal static class Program
                         Equal(["/Change", "/End", "/Delete"], calls);
                     }
                 }
-                finally { Svc.Exec = saved; foreach (var p in trees) if (!p.HasExited) p.Kill(entireProcessTree: true); }
+                finally { Svc.Exec = saved; foreach (var p in trees) Stop(p); }
             }),
             ("task-legacy-orphan-is-ended", () =>
             {
@@ -742,7 +742,7 @@ internal static class Program
                     Ensure(Exited(legacy), "uninstall left the orphaned host running");
                     Equal(["/Change", "/End", "/Delete"], calls);
                 }
-                finally { Svc.Exec = saved; foreach (var p in trees) if (!p.HasExited) p.Kill(entireProcessTree: true); }
+                finally { Svc.Exec = saved; foreach (var p in trees) Stop(p); }
             }),
             ("task-install-registers-before-ending-legacy-host", () =>
             {
@@ -769,7 +769,7 @@ internal static class Program
                         Ensure(runningAtCreate && endedBeforeRun, $"install (direct={direct}) must register the new task, end the old host, then start the new one");
                     }
                 }
-                finally { Svc.Exec = saved; foreach (var p in trees) if (!p.HasExited) p.Kill(entireProcessTree: true); }
+                finally { Svc.Exec = saved; foreach (var p in trees) Stop(p); }
             }),
             ("task-install-keeps-legacy-host-when-replacement-fails", () =>
             {
@@ -837,7 +837,7 @@ internal static class Program
                 {
                     Environment.SetEnvironmentVariable("SSH_CONNECTION", previous);
                     Svc.Exec = saved;
-                    foreach (var p in trees) if (!p.HasExited) p.Kill(entireProcessTree: true);
+                    foreach (var p in trees) Stop(p);
                 }
             }),
             ("ssh-session-is-detected", () =>
@@ -1333,6 +1333,11 @@ internal static class Program
             }
         }
         catch (InvalidOperationException) { }
+        // Kill reports a tree it couldn't end in full as an AggregateException.
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or AggregateException)
+        {
+            CleanupErrors.Add($"could not end fixture process {p.Id}: {e.Message}");
+        }
         finally { p.Dispose(); }
     }
 
@@ -1381,7 +1386,7 @@ internal static class Program
         { UseShellExecute = false, CreateNoWindow = true })!;
         trees.Add(launcher);
         var host = int.Parse(WaitLines(marker, 1)[0].Split(' ')[1]);
-        trees.Add(Process.GetProcessById(host));
+        trees.Add(Hold(host));
         return (TaskXml(arguments, raw: true, command), launcher, host);
     }
 
