@@ -81,6 +81,15 @@ command before retrying. If it can't verify the parent directories, set
 `DTSSH_HOME` to a private directory or `DTSSH_DEVTUNNEL` to a trusted
 executable.
 
+On Windows, when dtssh checks a CLI path or its own `bin` cache folder on a
+`subst` drive, the drive's target folder and every folder above it must also
+qualify, chained `subst` drives included: up to the volume's root for a local
+target, or the share root for a `\\server\share` target (mapped network drives
+still stop at the drive root). So a CLI or cache folder on a `subst` drive that
+v0.4.0 accepted is refused if a folder above its local target lets others
+modify or replace it. Explicit `\GLOBAL??\` mappings, looped mappings, shadowed
+`UNC` devices and raw local `\Device\` subfolder mappings are refused.
+
 ## `systemctl --user` fails in a dtssh SSH session
 
 On Linux, dtssh's sshd doesn't use PAM, so its SSH sessions get no

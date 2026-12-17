@@ -10,6 +10,7 @@
     <Compile Include="..\..\src\Auth\DevtunnelCli.cs" Link="DevtunnelCli.cs" />
     <Compile Include="..\..\src\Json\AppJson.cs" Link="AppJson.cs" />
     <Compile Include="..\..\src\Infra\Paths.cs" Link="Paths.cs" />
+    <Compile Include="..\..\src\Infra\DosDevices.cs" Link="DosDevices.cs" />
     <Compile Include="..\..\src\Infra\Proc.cs" Link="Proc.cs" />
     <Compile Include="..\..\src\Infra\ChildLifetime.cs" Link="ChildLifetime.cs" />
     <Compile Include="..\..\src\Infra\Cli.cs" Link="Cli.cs" />
