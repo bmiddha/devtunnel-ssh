@@ -806,7 +806,7 @@ internal static class Program
                             staged is not null && !File.Exists(staged), $"direct={direct}: old host stopped or staged XML left: {errors}");
                     }
                 }
-                finally { Svc.Exec = saved; Console.SetError(original); foreach (var p in trees) if (!p.HasExited) p.Kill(entireProcessTree: true); }
+                finally { Svc.Exec = saved; Console.SetError(original); foreach (var p in trees) Stop(p); }
             }),
             ("task-install-refuses-system-sshd-host-over-ssh", () =>
             {
