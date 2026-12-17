@@ -20,6 +20,10 @@ internal static class Program
 
     private static async Task<int> Main(string[] args)
     {
+        // Restarts only where a test asks for them, so the others see their host's own exit.
+        ServiceTask.Restarts = int.TryParse(Environment.GetEnvironmentVariable("DTSSH_TEST_RESTARTS"), out var restarts) ? restarts : 0;
+        if (int.TryParse(Environment.GetEnvironmentVariable("DTSSH_TEST_RESTART_DELAY_MS"), out var restartDelay))
+            ServiceTask.RestartDelay = TimeSpan.FromMilliseconds(restartDelay);
         if (args is [ServiceTask.Verb, ..])
         {
             ServiceTask.StopGrace = TimeSpan.FromSeconds(3);
@@ -462,6 +466,58 @@ internal static class Program
                     Ensure(launcher.ExitCode == 0, $"the launcher exited with {launcher.ExitCode}");
                     Ensure(!File.Exists(marker), "a host started after its task ended");
                     Ensure(ReadShared(log).Contains("ended before the host started", StringComparison.Ordinal), "the end was not logged");
+                }
+                finally { Stop(launcher); Stop(parent); }
+            }),
+            ("task-host-restarts-until-its-task-ends", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return;
+                // Task Scheduler restarts nothing that exits, and conhost exits 0 whatever the host
+                // returns, so the launcher restarts a host that fails until its task ends.
+                var runs = Path.Combine(root, "restarts.txt");
+                var log = Path.Combine(root, "restarts.log");
+                Process? parent = null, launcher = null;
+                try
+                {
+                    parent = StartTask(ServiceTask.Encode(["DTSSH_HOME=" + root], ["--task-exit", runs], log), viaParent: true,
+                        restartDelay: TimeSpan.FromMilliseconds(200));
+                    // The third run waits to be stopped.
+                    launcher = Hold(int.Parse(WaitLines(runs, 3)[0].Split(' ')[1]));
+                    parent.Kill();
+                    Ensure(launcher.WaitForExit(10000), "the launcher did not exit after its task ended");
+                    Ensure(launcher.ExitCode == 0, $"the launcher exited with {launcher.ExitCode}");
+                    Thread.Sleep(1000);
+                    Ensure(ReadLines(runs)!.Length == 3, "a host started after its task ended");
+                    var text = ReadShared(log);
+                    InOrder(text, "fixture ran", "dtssh: fixture host failed", "dtssh: host exited with code 1; restarting it in 0.2 seconds",
+                        "fixture ran", "dtssh: host exited with code 7; restarting it in 0.2 seconds", "fixture ran",
+                        "dtssh: service task ended; stopping the host");
+                    var ended = text[text.IndexOf("dtssh: service task ended", StringComparison.Ordinal)..];
+                    Ensure(!ended.Contains("restarting", StringComparison.Ordinal) && !ended.Contains("did not stop in time", StringComparison.Ordinal),
+                        "the launcher kept going after its task ended: " + ended);
+                    Ensure(ServiceTask.Stopped(), "host lock still held");
+                }
+                finally { Stop(launcher); Stop(parent); }
+            }),
+            ("task-ended-while-restarting-starts-no-host", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return;
+                var runs = Path.Combine(root, "restart-ended.txt");
+                var log = Path.Combine(root, "restart-ended.log");
+                Process? parent = null, launcher = null;
+                try
+                {
+                    parent = StartTask(ServiceTask.Encode(["DTSSH_HOME=" + root], ["--task-exit", runs], log), viaParent: true,
+                        restartDelay: TimeSpan.FromSeconds(60));
+                    launcher = Hold(int.Parse(WaitLines(runs, 1)[0].Split(' ')[1]));
+                    WaitText(log, "restarting it in 60 seconds");
+                    parent.Kill();
+                    Ensure(launcher.WaitForExit(10000), "the launcher waited out its restart delay after its task ended");
+                    Ensure(launcher.ExitCode == 1, $"the launcher exited with {launcher.ExitCode}");
+                    Ensure(ReadLines(runs)!.Length == 1, "a host started after its task ended");
+                    // The stop's fallback would end a launcher that kept waiting, so it mustn't have run.
+                    Ensure(!ReadShared(log).Contains("did not stop in time", StringComparison.Ordinal), "the launcher had to be killed");
+                    Ensure(ServiceTask.Stopped(), "host lock still held");
                 }
                 finally { Stop(launcher); Stop(parent); }
             }),
@@ -1235,6 +1291,21 @@ internal static class Program
             File.AppendAllText(marker, $"stopped {Environment.ProcessId} {stopping}\n");
             return 0;
         }
+        // Ends on its own twice, as a failing host would: it throws on its first run and returns 7
+        // on its second; later runs wait to be stopped. Each run adds a line to the file.
+        if (args is ["--task-exit", var runs])
+        {
+            Console.WriteLine("fixture ran");
+            File.AppendAllText(runs, $"ran {Environment.ProcessId}\n");
+            switch (ReadLines(runs)!.Length)
+            {
+                case 1: throw new DtsshException("fixture host failed");
+                case 2: return 7;
+            }
+            using var cts = new CancellationTokenSource();
+            await HostShutdown.WaitForShutdownAsync((done, _) => done, cts);
+            return 0;
+        }
         if (args is not ["--task-env", var destination]) return 9;
         File.WriteAllLines(destination, new[] { "DTSSH_SERVICE", "DTSSH_HOME", "DTSSH_DEVTUNNEL", "PATH" }
             .Select(k => Environment.GetEnvironmentVariable(k) ?? "<missing>"));
@@ -1250,16 +1321,36 @@ internal static class Program
         ServiceTask.Encode(["DTSSH_HOME=" + root], args, Path.Combine(root, "task.log"));
 
     // waiting gets the launcher's ID once it waits for the lock; pause holds it just before it would
-    // start the host, writing its ID to pause.reached, until pause.go exists.
-    private static Process StartTask(string data, bool viaParent, string? waiting = null, string? pause = null)
+    // start the host, writing its ID to pause.reached, until pause.go exists; with restartDelay, the
+    // launcher restarts a host that exits after that long.
+    private static Process StartTask(string data, bool viaParent, string? waiting = null, string? pause = null,
+        TimeSpan? restartDelay = null)
     {
         var info = viaParent
             ? new ProcessStartInfo(Exe()) { ArgumentList = { "--task-parent", data } }
             : new ProcessStartInfo(Exe()) { ArgumentList = { ServiceTask.Verb, data } };
         if (waiting is not null) info.Environment["DTSSH_TEST_WAITING"] = waiting;
         if (pause is not null) info.Environment["DTSSH_TEST_BEFORE_HOST"] = pause;
+        if (restartDelay is { } delay)
+        {
+            info.Environment["DTSSH_TEST_RESTARTS"] = int.MaxValue.ToString();
+            info.Environment["DTSSH_TEST_RESTART_DELAY_MS"] = ((int)delay.TotalMilliseconds).ToString();
+        }
         info.UseShellExecute = false;
         return Process.Start(info)!;
+    }
+
+    // Waits until the file, shared with a host still writing it, contains text.
+    private static void WaitText(string path, string text)
+    {
+        var clock = Stopwatch.StartNew();
+        while (clock.Elapsed < TimeSpan.FromSeconds(20))
+        {
+            try { if (ReadShared(path).Contains(text, StringComparison.Ordinal)) return; }
+            catch (IOException) { }
+            Thread.Sleep(100);
+        }
+        throw new InvalidOperationException($"timed out waiting for \"{text}\" in {path}");
     }
 
     private static string[] WaitLines(string marker, int count)
