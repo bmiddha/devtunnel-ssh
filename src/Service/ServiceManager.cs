@@ -438,8 +438,10 @@ internal static class ServiceTask
     // The host stops gracefully when the task's conhost ends; it is killed after this.
     internal static TimeSpan StopGrace { get; set; } = TimeSpan.FromSeconds(15);
     internal static TimeSpan LockWait { get; set; } = TimeSpan.FromSeconds(30);
-    // Only tests set this, to act while the launcher waits for the lock.
+    // Only tests set these, to end a task while its launcher waits for the lock, or at the last
+    // moment before its host would start.
     internal static Action? WaitingForLock { get; set; }
+    internal static Action? BeforeHost { get; set; }
 
     // stateRoot is the host's Paths.StateRoot(); callers outside the host derive it from the task.
     internal static string LockPath(string? stateRoot = null) => Path.Combine(stateRoot ?? Paths.StateRoot(), "service", "host.lock");
@@ -507,6 +509,8 @@ internal static class ServiceTask
         List<string> Texts(JsonElement v) => v.ValueKind == JsonValueKind.Array ? v.EnumerateArray().Select(Text).ToList() : throw bad;
     }
 
+    private const string NotStarted = "dtssh: service task ended before the host started; not starting it";
+
     // Applies the task's environment, appends all output to its log as UTF-8, then runs host.
     public static async Task<int> RunAsync(string[] args, Func<string[], Task<int>> host)
     {
@@ -535,7 +539,23 @@ internal static class ServiceTask
         Console.SetError(log);
         AppDomain.CurrentDomain.UnhandledException += (_, e) => log.WriteLine($"dtssh: {e.ExceptionObject}");
 
-        using var instance = await LockAsync().ConfigureAwait(false);
+        // Watched before the lock wait, so a task that ends while this waits for the previous host,
+        // as `service stop` ends it, starts no host after the stop has returned. One that has
+        // already ended leaves the lock alone.
+        using var parent = OperatingSystem.IsWindows() ? ParentExitMonitor.Start() : null;
+        if (parent?.HasExited == true)
+        {
+            log.WriteLine(NotStarted);
+            return 0;
+        }
+        using var instance = await LockAsync(parent?.Token ?? CancellationToken.None).ConfigureAwait(false);
+        // The task can also end just as the lock comes free, and the token can lag conhost's exit,
+        // so ask the process itself.
+        if (parent?.HasExited == true)
+        {
+            log.WriteLine(NotStarted);
+            return 0;
+        }
         if (instance is null)
         {
             log.WriteLine($"dtssh: another service host still holds {LockPath()}; not starting a second one");
@@ -545,7 +565,6 @@ internal static class ServiceTask
             PrivateFiles.WriteAllText(PidPath(), Owner(self), protectDirectory: false);
         // Never closed: closing a kill-on-close job ends this process too. Exit closes it.
         var job = OperatingSystem.IsWindows() ? HostJob.Join(log) : 0;
-        using var parent = OperatingSystem.IsWindows() ? ParentExitMonitor.Start() : null;
         using var stop = parent?.Token.Register(() =>
         {
             log.WriteLine("dtssh: service task ended; stopping the host");
@@ -557,7 +576,18 @@ internal static class ServiceTask
                 HostJob.EndAll(job, log);
             }, TaskScheduler.Default);
         });
-        try { return await host([.. launch.Args]).ConfigureAwait(false); }
+        try
+        {
+            BeforeHost?.Invoke();
+            // The token can lag conhost's exit, so ask the process itself. From here on, ending the
+            // task asks the host to stop through the handler above.
+            if (parent?.HasExited == true)
+            {
+                log.WriteLine(NotStarted);
+                return 0;
+            }
+            return await host([.. launch.Args]).ConfigureAwait(false);
+        }
         finally
         {
             try { File.Delete(PidPath()); }
@@ -585,7 +615,9 @@ internal static class ServiceTask
         catch (ArgumentException) { return false; }
     }
 
-    private static async Task<FileStream?> LockAsync()
+    // Waits up to LockWait for the previous host to let go of the lock; null if it doesn't, or if
+    // the task ends first.
+    private static async Task<FileStream?> LockAsync(CancellationToken ended)
     {
         PrivateFiles.EnsureDirectory(Path.GetDirectoryName(LockPath())!);
         var clock = Stopwatch.StartNew();
@@ -593,10 +625,11 @@ internal static class ServiceTask
         while (true)
         {
             try { return PrivateFiles.Lock(LockPath()); }
-            catch (IOException) when (clock.Elapsed < LockWait)
+            catch (IOException) when (clock.Elapsed < LockWait && !ended.IsCancellationRequested)
             {
                 if (!waiting) { waiting = true; WaitingForLock?.Invoke(); }
-                await Task.Delay(250).ConfigureAwait(false);
+                try { await Task.Delay(250, ended).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return null; }
             }
             catch (IOException) { return null; }
         }
