@@ -107,7 +107,8 @@ internal static class HostCommand
 
         var hostToken = await DevtunnelCli.IssueTokenAsync(effTunnelId, "host", ct).ConfigureAwait(false);
         var trace = Relay.Trace();
-        var mgmt = Relay.ManagementClient();
+        // Disposed when the run ends, so a launcher that reruns the host leaves none behind.
+        await using var mgmt = Relay.ManagementClient();
         var tunnel = await Relay.FetchForHostingAsync(mgmt, effTunnelId, hostToken, !createdFresh, ct).ConfigureAwait(false);
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
