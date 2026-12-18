@@ -1,0 +1,14 @@
+# Either owner can approve ordinary changes.
+* @bmiddha @jefgen
+
+# Release changes require bmiddha's approval.
+/Dtssh.csproj @bmiddha
+/CHANGELOG.md @bmiddha
+
+# Protect ownership and release automation.
+/.github/CODEOWNERS @bmiddha
+/.github/workflows/ @bmiddha
+/.config/cliff.toml @bmiddha
+/scripts/notify-release.mts @bmiddha
+/scripts/package*.json @bmiddha
+/scripts/.npmrc @bmiddha
