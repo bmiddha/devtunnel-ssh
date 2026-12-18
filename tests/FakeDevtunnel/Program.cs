@@ -55,7 +55,9 @@ internal static class Program
                 exec 3>"$0.pipe"
                 wait
                 """;
-            return execv("/bin/sh", ["sh", "-c", mode == "respawn" ? respawn : orphan, marker, null]);
+            // Raw string literals keep the source file's line endings; CRLF from a Windows checkout or archive breaks /bin/sh.
+            var script = (mode == "respawn" ? respawn : orphan).ReplaceLineEndings("\n");
+            return execv("/bin/sh", ["sh", "-c", script, marker, null]);
         }
 
         var path = Environment.GetEnvironmentVariable("DTSSH_FAKE_STATE");
