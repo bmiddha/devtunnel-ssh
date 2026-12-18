@@ -3,7 +3,42 @@
 All notable changes to this project are documented here. This file is generated
 from [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org).
-## [0.4.0] ([compare](https://github.com/bmiddha/devtunnel-ssh/compare/v0.3.0...v0.4.0)) - 2026-12-15
+## [0.4.1] ([compare](https://github.com/bmiddha/devtunnel-ssh/compare/v0.4.0...v0.4.1)) - 2026-12-18
+
+### 🐛 Bug Fixes
+
+- *(service)* Restart a running Linux host on reinstall ([27a8968](https://github.com/bmiddha/devtunnel-ssh/commit/27a8968b5ccdf973641918f8cecd717fc2d86456))
+- *(service)* Reach the systemd user manager from dtssh SSH sessions ([5c8541b](https://github.com/bmiddha/devtunnel-ssh/commit/5c8541b379ab58d1007380f2c19c32ae7e26f958))
+- *(service)* Check that systemd answers before rewriting the unit ([5c4ca21](https://github.com/bmiddha/devtunnel-ssh/commit/5c4ca21a283ae7b0bdf50d08150e7e842c72e569))
+- *(service)* Register the WSL launcher before restarting the host ([9d906f2](https://github.com/bmiddha/devtunnel-ssh/commit/9d906f2c355cde8fa298b9434e664c4a0e5eae61))
+- *(service)* Let a standard user install the Windows service ([ab21b0c](https://github.com/bmiddha/devtunnel-ssh/commit/ab21b0ce0cdd4e0f2c10638143bef9a669cc4bcf))
+- *(host)* Retry moving a just-extracted portable OpenSSH into place ([d4aaed2](https://github.com/bmiddha/devtunnel-ssh/commit/d4aaed2013ef28fe55bd5442d5f27bc7a2590890))
+- *(service)* Refuse a Windows task command line too long to start ([9bbe22b](https://github.com/bmiddha/devtunnel-ssh/commit/9bbe22b38d2375e1aae33f517ea94aedab06a27a))
+- *(service)* Register a new Windows task before ending the old host ([33e5767](https://github.com/bmiddha/devtunnel-ssh/commit/33e57675c0094ecbcc0c4ac4609fc4206159a6af))
+- *(service)* Don't let a new Windows host overwrite the old one's log ([b0c9d64](https://github.com/bmiddha/devtunnel-ssh/commit/b0c9d648c9e2dc6e84a74826295d6917bd53158f))
+- *(service)* Don't start a Windows host after its task has ended ([221186b](https://github.com/bmiddha/devtunnel-ssh/commit/221186bb5dd6df2791923c4c261b1b75887c0e02))
+- *(service)* Keep a Windows host's lock where service stop looks ([6f71b80](https://github.com/bmiddha/devtunnel-ssh/commit/6f71b80f456c0262912bcfd1218b4ceb7d02474f))
+- *(service)* Restart a Windows host that exits ([df30acc](https://github.com/bmiddha/devtunnel-ssh/commit/df30accea3391aa3ea0f7ac31e5300a07c41c5f4))
+- *(host)* Dispose the relay's management client after each run ([a015f10](https://github.com/bmiddha/devtunnel-ssh/commit/a015f1035e80e464b644fab88133d077e78eeba9))
+- *(cli)* Check backing parent folders of Windows subst drives ([ef3745f](https://github.com/bmiddha/devtunnel-ssh/commit/ef3745f6f314de335ab5b3c6065cdcb027883d50))
+- *(cli)* Accept data drive roots and name what makes a CLI untrusted ([8c33219](https://github.com/bmiddha/devtunnel-ssh/commit/8c332194470ff42a02be82c17fdd49e29c279f62))
+
+### 🧪 Testing
+
+- *(service)* Keep the legacy fixtures' processes pinned ([b53ac23](https://github.com/bmiddha/devtunnel-ssh/commit/b53ac2319f9a212d5b28c5ca851236ec032402d9))
+- *(service)* End the replacement-failure test's fixtures with Stop ([2b4a0a0](https://github.com/bmiddha/devtunnel-ssh/commit/2b4a0a046afbf605a82e0c2864c2fe95110330ef))
+
+### 👷 CI & Build
+
+- Add a test step for the Task Scheduler smoke as a standard user ([1a045f9](https://github.com/bmiddha/devtunnel-ssh/commit/1a045f9bac21ff31810e88882d4017b2ad7aab41))
+- Keep LF line endings in shell scripts and /bin/sh test fixtures ([b07bbb8](https://github.com/bmiddha/devtunnel-ssh/commit/b07bbb898703901b3ccae8cdb3864d9888d6760c))
+
+### ⚙️ Miscellaneous
+
+- Define code and release owners ([d5f90df](https://github.com/bmiddha/devtunnel-ssh/commit/d5f90df6b63250eba6b0e021e51df7121f4fea4f))
+
+
+## [0.4.0] ([compare](https://github.com/bmiddha/devtunnel-ssh/compare/v0.3.0...v0.4.0)) - 2026-12-16
 
 ### 🚀 Features
 
