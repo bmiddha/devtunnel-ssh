@@ -192,21 +192,43 @@ internal static class DosDevices
         return null;
     }
 
+    // A volume's root can come in any spelling, D:\, \\?\D:\, \\.\D:\ or a volume GUID path
+    // (\\?\Volume{...}\), and without its final separator, which this adds as a backslash. Without
+    // it, \\?\D: and \\.\D: name the volume device itself, not its root folder, and
+    // GetFinalPathNameByHandle fails there with ERROR_INVALID_FUNCTION.
+    internal static string WithFinalSeparator(string path) => Path.EndsInDirectorySeparator(path) ? path : path + '\\';
+
+    // Opens path's root folder if it's a volume's root, whose final path within the volume is just
+    // '\'; otherwise null. FILE_FLAG_OPEN_REPARSE_POINT opens a junction itself: followed to a
+    // volume's root, it would pass as that root.
+    [SupportedOSPlatform("windows")]
+    internal static SafeFileHandle? OpenVolumeRoot(string path)
+    {
+        var handle = CreateFile(WithFinalSeparator(path), 0x80 /* FILE_READ_ATTRIBUTES */, 7 /* share all */, IntPtr.Zero,
+            3 /* OPEN_EXISTING */, 0x02200000 /* FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT */, IntPtr.Zero);
+        var isRoot = false;
+        try
+        {
+            if (handle.IsInvalid) return null;
+            var none = new char[4];
+            isRoot = GetFinalPathNameByHandle(handle, none, (uint)none.Length, 4 /* VOLUME_NAME_NONE */) == 1
+                && none[0] == '\\';
+            return isRoot ? handle : null;
+        }
+        finally
+        {
+            // A root's handle goes to the caller; close any other, even if the check throws.
+            if (!isRoot) handle.Dispose();
+        }
+    }
+
     [SupportedOSPlatform("windows")]
     internal static bool IsVolumeRoot(string path, string deviceTarget)
     {
-        // Trailing '\' opens the filesystem root directory; without it, '\\?\C:' opens the raw
-        // volume device and GetFinalPathNameByHandle fails with ERROR_INVALID_FUNCTION.
-        // FILE_FLAG_OPEN_REPARSE_POINT stops at a junction rather than following it to '\', and
         // VOLUME_NAME_NT must match deviceTarget + '\' so any raw filesystem subpath or
         // redirected target fails closed (while nested volume names whose NT path matches pass).
-        var root = path.EndsWith('\\') ? path : path + @"\";
-        using var handle = CreateFile(root, 0x80 /* FILE_READ_ATTRIBUTES */, 7 /* share all */, IntPtr.Zero,
-            3 /* OPEN_EXISTING */, 0x02200000 /* FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT */, IntPtr.Zero);
-        if (handle.IsInvalid) return false;
-        var none = new char[4];
-        if (GetFinalPathNameByHandle(handle, none, (uint)none.Length, 4 /* VOLUME_NAME_NONE */) != 1 || none[0] != '\\')
-            return false;
+        using var handle = OpenVolumeRoot(path);
+        if (handle is null) return false;
         var expectedNt = deviceTarget.TrimEnd('\\') + @"\";
         var nt = new char[expectedNt.Length + 2];
         var ntLen = GetFinalPathNameByHandle(handle, nt, (uint)nt.Length, 2 /* VOLUME_NAME_NT */);
