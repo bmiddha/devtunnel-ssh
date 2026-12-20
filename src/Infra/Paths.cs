@@ -684,30 +684,16 @@ internal static class Paths
     [SupportedOSPlatform("windows")]
     internal static bool IsLocalVolumeRoot(string path)
     {
-        // GetDriveType takes a root in any spelling, D:\, \\?\D:\, \\.\D:\ or a volume GUID path
-        // (\\?\Volume{...}\), where DriveInfo takes only a drive letter. Both calls need the final
-        // backslash: without it, \\.\D: names the volume itself, not its root folder.
-        var root = Path.EndsInDirectorySeparator(path) ? path : path + '\\';
+        // GetDriveType needs the final separator too, and takes a root in any spelling, where
+        // DriveInfo takes only a drive letter.
+        var root = DosDevices.WithFinalSeparator(path);
         if (GetDriveType(root) is not (2 /* DRIVE_REMOVABLE */ or 3 /* DRIVE_FIXED */)) return false;
-        // Open a junction itself: followed to a volume's root, it would pass as that root.
-        using var handle = CreateFile(root, 0x80 /* FILE_READ_ATTRIBUTES */, 7 /* share all */, IntPtr.Zero,
-            3 /* OPEN_EXISTING */, 0x02200000 /* FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT */, IntPtr.Zero);
-        if (handle.IsInvalid) return false;
-        var buffer = new char[4];
-        return GetFinalPathNameByHandle(handle, buffer, (uint)buffer.Length, 4 /* VOLUME_NAME_NONE */) == 1
-            && buffer[0] == '\\';
+        using var handle = DosDevices.OpenVolumeRoot(root);
+        return handle is not null;
     }
 
     [DllImport("kernel32.dll", EntryPoint = "GetDriveTypeW", CharSet = CharSet.Unicode)]
     private static extern uint GetDriveType(string root);
-
-    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string name, uint access, uint share,
-        IntPtr security, uint disposition, uint flags, IntPtr template);
-
-    [DllImport("kernel32.dll", EntryPoint = "GetFinalPathNameByHandleW", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern uint GetFinalPathNameByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file,
-        [Out] char[] path, uint size, uint flags);
 
     // A protected ACL granting only the current user access.
     [SupportedOSPlatform("windows")]
