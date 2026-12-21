@@ -230,9 +230,38 @@ internal sealed class SystemdManager : IServiceManager
 
     public void Uninstall()
     {
-        TrySystemctl("disable", "--now", Unit);
+        // As in Install, fail with systemctl's own error, changing nothing, when the user manager
+        // can't be reached.
+        Systemctl("daemon-reload");
+        // Stopping the host ends this process when it runs over the host's own SSH, so stopping
+        // first, as `disable --now` does, would leave the unit file behind. Remove the unit first,
+        // so nothing starts the host at the next login or boot even if the uninstall goes no
+        // further, then stop the host. disable fails without the unit file, as after an earlier
+        // uninstall, and once the file is gone it can't remove the unit's link, so disable only a
+        // unit that has its file, and give up before deleting the file if that fails.
+        if (File.Exists(UnitPath())) Systemctl("disable", Unit);
         try { if (File.Exists(UnitPath())) File.Delete(UnitPath()); } catch (Exception e) { throw new DtsshException(e.Message); }
         Systemctl("daemon-reload");
+        if (TrySystemctl("is-active", "--quiet", Unit))
+            Console.Error.WriteLine("dtssh: stopping the running host; this ends SSH sessions through it, including this one if you're connected through it.");
+        StopUnlessUnloaded();
+    }
+
+    // systemctl's exit code for a unit the user manager doesn't have loaded.
+    private const int NotLoaded = 5;
+
+    // A running unit stays loaded without its file, so systemd can still stop it. Once nothing
+    // runs, systemd unloads the unit and stop exits with NotLoaded, as when no host was running.
+    // Stop whatever is-active said: a probe that failed doesn't mean no host runs, and uninstall
+    // mustn't report success while one does. Any other failure is reported as Svc.Run does.
+    private void StopUnlessUnloaded()
+    {
+        FindUserManager();
+        var r = Svc.Exec("systemctl", ["--user", "stop", Unit]);
+        if (r.ExitCode == NotLoaded) return;
+        if (r.Stdout.Length > 0) Console.Error.Write(r.Stdout);
+        if (r.Stderr.Length > 0) Console.Error.Write(r.Stderr);
+        if (!r.Ok) throw new DtsshException($"`systemctl --user stop {Unit}` exited with code {r.ExitCode}");
     }
 
     public void Start() => Systemctl("start", Unit);

@@ -7,6 +7,7 @@ internal static class SystemdTests
 {
     private const string Exe = "/usr/local/bin/dtssh";
     private const string Restarting = "dtssh: restarting the running host";
+    private const string Stopping = "dtssh: stopping the running host";
     private const string RuntimeDir = "XDG_RUNTIME_DIR";
     private const string SessionBus = "DBUS_SESSION_BUS_ADDRESS";
 
@@ -57,6 +58,70 @@ internal static class SystemdTests
             f.BusMissing = true;
             Throws<DtsshException>(() => m.Install(Config("auto")), "daemon-reload");
             Ensure(!Directory.Exists(Path.GetDirectoryName(m.UnitPath())), "a failed first install left a unit folder or file behind");
+        })),
+        ("systemd-uninstall-removes-unit", Systemd(root, (f, m, err) =>
+        {
+            m.Install(Config("auto"));
+            m.Uninstall();
+            Ensure(!File.Exists(m.UnitPath()) && !f.Enabled && f.Loaded is null, $"uninstall left the unit installed: {f}");
+            Ensure(f.Running is null, $"uninstall left the host running: {f}");
+            Ensure(err.ToString().Contains(Stopping, StringComparison.Ordinal), "uninstall didn't say it was stopping the host");
+        })),
+        ("systemd-uninstall-over-own-ssh", Systemd(root, (f, m, _) =>
+        {
+            m.Install(Config("auto"));
+            f.CallerInService = true;
+            // Stopping the host ends the caller, so whatever uninstall hadn't done or printed by then is lost.
+            try { m.Uninstall(); }
+            catch (Exception e) when (e is IOException or InvalidOperationException) { }
+            Ensure(f.Running is null, $"uninstall left the host running: {f}");
+            Ensure(f.AtCallerEnd is { UnitFile: false, Enabled: false, Loaded: null },
+                "the caller ended before the unit was gone, so the host could start at the next login or boot: " +
+                $"unit file {f.AtCallerEnd?.UnitFile}, enabled {f.AtCallerEnd?.Enabled}, loaded {f.AtCallerEnd?.Loaded ?? "nothing"}");
+            Ensure(f.AtCallerEnd?.Calls == f.Calls.Count && f.Calls[^1] == "systemctl --user stop " + FakeSystemd.Unit,
+                $"stop wasn't the last step: {string.Join("; ", f.Calls)}");
+            Ensure(f.AtCallerEnd?.Printed.Contains(Stopping, StringComparison.Ordinal) == true,
+                "the caller wasn't told before its session ended");
+        })),
+        ("systemd-uninstall-when-gone", Systemd(root, (f, m, err) =>
+        {
+            m.Uninstall();
+            m.Install(Config("auto"));
+            m.Stop();
+            m.Uninstall();
+            m.Uninstall();
+            Ensure(!File.Exists(m.UnitPath()) && !f.Enabled && f.Running is null, $"uninstall left the unit installed: {f}");
+            Ensure(err.ToString().Length == 0, $"uninstall printed something with no host running: {err}");
+        })),
+        ("systemd-uninstall-unreachable-manager-keeps-unit", Systemd(root, (f, m, err) =>
+        {
+            m.Install(Config("auto"));
+            f.BusMissing = true;
+            Throws<DtsshException>(m.Uninstall, "daemon-reload");
+            Ensure(File.Exists(m.UnitPath()) && f.Enabled && f.Running == ExecStart("auto"), $"a failed uninstall changed the service: {f}");
+            Ensure(err.ToString().Contains("No medium found", StringComparison.Ordinal), "systemctl's own error was hidden");
+        })),
+        ("systemd-uninstall-reports-a-host-it-could-not-stop", Systemd(root, (f, m, err) =>
+        {
+            m.Install(Config("auto"));
+            // The manager stops answering once it has unloaded the unit, before the host is stopped.
+            f.LoseBusOnUnload = true;
+            Throws<DtsshException>(m.Uninstall, "stop");
+            Ensure(f.Running is not null && !File.Exists(m.UnitPath()) && !f.Enabled, $"a failed stop left an unexpected state: {f}");
+            Ensure(err.ToString().Contains("No medium found", StringComparison.Ordinal), "systemctl's own error was hidden");
+            // Once the manager answers again, another uninstall stops the host the first one left running.
+            f.LoseBusOnUnload = f.BusMissing = false;
+            m.Uninstall();
+            Ensure(f.Running is null, $"uninstalling again left the host running: {f}");
+        })),
+        ("systemd-uninstall-keeps-unit-when-disable-fails", Systemd(root, (f, m, err) =>
+        {
+            m.Install(Config("auto"));
+            f.DisableFails = true;
+            Throws<DtsshException>(m.Uninstall, "disable");
+            Ensure(File.Exists(m.UnitPath()) && f.Enabled && f.Running == ExecStart("auto"),
+                $"a failed disable deleted the unit file, whose link no later disable can remove: {f}");
+            Ensure(err.ToString().Contains("Permission denied", StringComparison.Ordinal), "systemctl's own error was hidden");
         })),
         ("systemd-needs-systemctl", () =>
         {
@@ -146,6 +211,7 @@ internal static class SystemdTests
         var savedRuntimeDir = Environment.GetEnvironmentVariable(RuntimeDir);
         var savedSessionBus = Environment.GetEnvironmentVariable(SessionBus);
         using var errors = new StringWriter();
+        f.Errors = errors;
         Environment.SetEnvironmentVariable(RuntimeDir, null);
         Environment.SetEnvironmentVariable(SessionBus, null);
         Svc.Exec = f.Exec;
@@ -185,18 +251,27 @@ internal sealed class FakeSystemd(string unitPath)
     public int Launches { get; private set; }
     // Neither XDG_RUNTIME_DIR nor DBUS_SESSION_BUS_ADDRESS, so systemctl can't reach the manager.
     public bool BusMissing { get; set; }
+    // The manager stops answering once a reload finds the unit file gone.
+    public bool LoseBusOnUnload { get; set; }
+    // disable fails even though the unit file is there.
+    public bool DisableFails { get; set; }
     public string? RuntimeDir { get; set; }
     // The caller's SSH session runs through the host, so stopping the host ends the caller.
     public bool CallerInService { get; set; }
     public Action? BeforeRestart { get; set; }
     public List<string> Calls { get; } = [];
     public List<string?> RuntimeDirs { get; } = [];
+    // The caller's stderr, so AtCallerEnd can say what it had printed.
+    public StringWriter? Errors { get; set; }
+    // What the caller had done, printed and run by the time stopping the host ended it.
+    public (bool UnitFile, bool Enabled, string? Loaded, string Printed, int Calls)? AtCallerEnd { get; private set; }
     private bool _dead;
 
     public ProcResult Exec(string name, string[] args)
     {
-        if (_dead) throw new InvalidOperationException($"{name} ran after its caller was ended");
+        // Recorded even once the caller has ended, so a test sees any call that came too late.
         Calls.Add(name + " " + string.Join(' ', args));
+        if (_dead) throw new InvalidOperationException($"{name} ran after its caller was ended");
         if (name == "loginctl" && args is ["enable-linger"]) return Ok;
         if (name != "systemctl" || args is not ["--user", .. var command]) return Fail(127, $"unexpected command {name}");
         var runtimeDir = Environment.GetEnvironmentVariable("XDG_RUNTIME_DIR");
@@ -209,6 +284,7 @@ internal sealed class FakeSystemd(string unitPath)
                 Loaded = File.Exists(unitPath)
                     ? File.ReadAllLines(unitPath).FirstOrDefault(l => l.StartsWith("ExecStart=", StringComparison.Ordinal))?["ExecStart=".Length..]
                     : null;
+                if (LoseBusOnUnload && Loaded is null) BusMissing = true;
                 return Ok;
             case ["enable", Unit]:
                 if (Loaded is null) return Fail(1, $"Unit file {Unit} does not exist.");
@@ -220,12 +296,19 @@ internal sealed class FakeSystemd(string unitPath)
                 // Starting an active unit does nothing, so the host keeps its old arguments.
                 if (Running is null) Launch();
                 return Ok;
+            case ["disable", Unit]:
+                // An existing link stays when the file is gone (systemd 255).
+                if (!File.Exists(unitPath)) return Fail(1, $"Failed to disable unit: Unit file {Unit} does not exist.");
+                if (DisableFails) return Fail(1, "Failed to disable unit: Permission denied");
+                Enabled = false;
+                return Ok;
             case ["disable", "--now", Unit]:
                 Enabled = false;
                 Stop();
                 return Ok;
             case ["is-active", "--quiet", Unit]:
-                return Running is not null ? Ok : Fail(3, "");
+                // 4 for a unit systemd doesn't have; 3 for one it has that isn't running.
+                return Running is not null ? Ok : Loaded is null ? Fail(4, "") : Fail(3, "");
             case ["start", Unit]:
                 if (Loaded is null) return Fail(5, $"Unit {Unit} not found.");
                 if (Running is null) Launch();
@@ -239,6 +322,8 @@ internal sealed class FakeSystemd(string unitPath)
                 if (CallerInService) EndCaller();
                 return Ok;
             case ["stop", Unit]:
+                // A running unit stays loaded after its file is gone; one that isn't loaded can't be stopped.
+                if (Loaded is null && Running is null) return Fail(5, $"Failed to stop {Unit}: Unit {Unit} not loaded.");
                 Stop();
                 return Ok;
             case ["--no-pager", "status", Unit]:
@@ -265,6 +350,7 @@ internal sealed class FakeSystemd(string unitPath)
 
     private void EndCaller()
     {
+        AtCallerEnd = (File.Exists(unitPath), Enabled, Loaded, Errors?.ToString() ?? "", Calls.Count);
         _dead = true;
         throw new IOException("SSH session ended with the host");
     }
