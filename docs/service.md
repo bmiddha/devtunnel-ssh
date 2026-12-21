@@ -25,6 +25,8 @@ restarts a running host, which ends SSH sessions through it.
 
 ## Platform notes
 
+- **Linux:** `uninstall` removes the service before it stops the host, so
+  the host stays off even if uninstalling ends your SSH session.
 - **macOS:** `stop` unloads the LaunchAgent until `start` or the next login.
 - **All platforms:** `restart` replaces the running host, even if that ends
   your SSH session.
