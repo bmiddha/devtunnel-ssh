@@ -42,8 +42,10 @@ internal static class KeyStore
             throw new DtsshException($"incomplete key pair at {pair.PrivatePath}; restore the missing file, or delete both to create a new key, which must then be approved or paired again");
         if (!File.Exists(pair.PrivatePath))
         {
+            // Always finishes once started: killed between writing its two files, ssh-keygen would
+            // leave half a key pair, which every later start refuses.
             var result = await Proc.RunAsync(keygen,
-                new[] { "-t", "ed25519", "-N", "", "-C", comment, "-f", pair.PrivatePath }, ct)
+                new[] { "-t", "ed25519", "-N", "", "-C", comment, "-f", pair.PrivatePath }, ct, Timeout.InfiniteTimeSpan)
                 .ConfigureAwait(false);
             if (!result.Ok)
                 throw new DtsshException($"ssh-keygen failed: {result.StderrTrim}");

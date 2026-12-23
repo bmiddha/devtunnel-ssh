@@ -14,9 +14,9 @@ internal readonly record struct ProcResult(int ExitCode, string Stdout, string S
 internal static class Proc
 {
     // Runs an executable with an empty stdin, capturing stdout/stderr. Never throws on
-    // non-zero exit.
+    // non-zero exit. Once cancelled, it doesn't start, or is killed after `grace`.
     public static async Task<ProcResult> RunAsync(
-        string file, IReadOnlyList<string> args, CancellationToken ct = default)
+        string file, IReadOnlyList<string> args, CancellationToken ct = default, TimeSpan grace = default)
     {
         var psi = new ProcessStartInfo(file)
         {
@@ -34,6 +34,7 @@ internal static class Proc
         var eb = new StringBuilder();
         p.OutputDataReceived += (_, e) => { if (e.Data is not null) sb.AppendLine(e.Data); };
         p.ErrorDataReceived += (_, e) => { if (e.Data is not null) eb.AppendLine(e.Data); };
+        ct.ThrowIfCancellationRequested();
         p.Start();
         // Give the child an empty stdin rather than ours: under `dtssh proxy`, ours is ssh's
         // connection, and a child that read it would take bytes meant for the SSH session.
@@ -43,7 +44,12 @@ internal static class Proc
         p.BeginErrorReadLine();
         try
         {
-            await p.WaitForExitAsync(ct).ConfigureAwait(false);
+            try { await p.WaitForExitAsync(ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (grace != TimeSpan.Zero)
+            {
+                using var late = new CancellationTokenSource(grace);
+                await p.WaitForExitAsync(late.Token).ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException)
         {

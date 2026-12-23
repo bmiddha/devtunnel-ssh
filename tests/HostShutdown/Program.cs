@@ -15,6 +15,7 @@ internal static class Program
         "async-faulted",
         "handlers-released",
         "handlers-released-after-fault",
+        "stop-requested-first",
     ];
 
     private const string RelayFailure = "relay cleanup failed";
@@ -58,8 +59,9 @@ internal static class Program
             }
             var output = await stdout;
             var errors = await stderr;
+            var expectedErrors = scenario == "stop-requested-first" ? "dtssh: tunnel host stopped." : "";
             if (!timedOut && child.ExitCode == 0 &&
-                output.Trim() == $"completed: {scenario}" && errors.Length == 0)
+                output.Trim() == $"completed: {scenario}" && errors.Trim() == expectedErrors)
             {
                 Console.WriteLine($"PASS {scenario} (including process exit)");
             }
@@ -88,6 +90,14 @@ internal static class Program
         }
 
         using var cts = new CancellationTokenSource();
+        if (scenario == "stop-requested-first")
+        {
+            // A stop can come just as startup ends, too late to cancel it and before the wait starts.
+            HostShutdown.RequestStop();
+            Ensure(HostShutdown.StopRequested.IsCancellationRequested, "The stop did not cancel startup's token");
+            Ensure(await HostShutdown.WaitForShutdownAsync(static (done, _) => done, cts), "The wait missed an earlier stop");
+            return;
+        }
         Func<Task, CancellationToken, Task> wait = scenario switch
         {
             "completed" => static (_, _) => Task.CompletedTask,

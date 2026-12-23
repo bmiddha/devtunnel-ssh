@@ -18,7 +18,10 @@ internal static class Program
         // rejects PerSourcePenaltyExemptList as sshd before OpenSSH 9.8 does, broken rejects all.
         var sshd = Environment.GetEnvironmentVariable("DTSSH_FAKE_SSHD");
         if (sshd == "listen" && args is ["-D", "-e", "-f", var settings])
+        {
+            Hold("sshd");
             return Listen(settings);
+        }
         if (!string.IsNullOrEmpty(sshd) && args is ["-t", "-f", var config])
         {
             var text = File.ReadAllText(config);
@@ -26,6 +29,21 @@ internal static class Program
             if (sshd == "old" && text.Contains("PerSourcePenaltyExemptList"))
                 return Fail($"{config}: line 23: Bad configuration option: PerSourcePenaltyExemptList\n" +
                     $"{config}: terminating, 1 bad configuration options");
+            Hold("config-test");
+            return 0;
+        }
+        // And for the host's ssh-keygen: -t writes a key pair, private key first, and -y prints the
+        // public key.
+        if (sshd == "listen" && args is ["-t", "ed25519", .., "-f", var key])
+        {
+            File.WriteAllText(key, "fake private key\n");
+            Hold("keygen");
+            File.WriteAllText(key + ".pub", PublicKey + "\n");
+            return 0;
+        }
+        if (sshd == "listen" && args is ["-y", ..])
+        {
+            Console.WriteLine(PublicKey);
             return 0;
         }
 
@@ -109,11 +127,30 @@ internal static class Program
                     new TunnelList { Tunnels = state.Tunnels.Where(t => t.Labels.Contains(label)).ToArray() },
                     FakeJson.Default.TunnelList));
                 return 0;
+            case "port":
+                return 0;
             default:
+                Hold(args[0]);
                 return Fail("fake service refuses this operation: " + args[0]);
         }
+        // The service has done its part; the caller hasn't heard yet.
+        Hold(args[0]);
         Console.WriteLine(JsonSerializer.Serialize(new TunnelEnvelope { Tunnel = tunnel }, FakeJson.Default.TunnelEnvelope));
         return 0;
+    }
+
+    private static readonly string PublicKey = "ssh-ed25519 " + Convert.ToBase64String(
+        [0, 0, 0, 11, .. "ssh-ed25519"u8, 0, 0, 0, 32, .. new byte[32]]);
+
+    // DTSSH_FAKE_HOLD names a call that writes its process ID to <log>.held, then waits for <log>.go,
+    // so a test can stop dtssh in the middle of it.
+    private static void Hold(string call)
+    {
+        if (Environment.GetEnvironmentVariable("DTSSH_FAKE_HOLD") != call) return;
+        var log = Environment.GetEnvironmentVariable("DTSSH_FAKE_LOG");
+        File.WriteAllText(log + ".pid", Environment.ProcessId.ToString());
+        File.Move(log + ".pid", log + ".held");
+        for (var i = 0; i < 1200 && !File.Exists(log + ".go"); i++) Thread.Sleep(50);
     }
 
     [DllImport("libc")]
@@ -182,7 +219,8 @@ internal static class Program
 
     private static int Listen(string settings)
     {
-        var port = int.Parse(File.ReadAllText(settings));
+        // A bare port, or the config dtssh writes.
+        var port = int.Parse(File.ReadLines(settings).First(l => !l.StartsWith('#')).Replace("Port ", ""));
         using var v4 = new TcpListener(IPAddress.Loopback, port);
         using var v6 = Socket.OSSupportsIPv6 ? new TcpListener(IPAddress.IPv6Loopback, port) : null;
         v4.Start();

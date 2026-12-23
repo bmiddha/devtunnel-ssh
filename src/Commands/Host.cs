@@ -24,7 +24,24 @@ internal static class HostCommand
 
     internal static Approval ApprovalFlag(Flags f) => ParseApproval(f.Has("approval") ? f.Str("approval") : null);
 
-    public static async Task<int> RunAsync(string[] args)
+    // A requested stop cancels the startup, while Ctrl+C or SIGTERM ends the process. Once the host
+    // is ready, WaitForShutdownAsync handles all three.
+    public static Task<int> RunAsync(string[] args) => RunAsync(args, HostShutdown.StopRequested);
+
+    internal static async Task<int> RunAsync(string[] args, CancellationToken stop)
+    {
+        try { return await HostAsync(args, stop).ConfigureAwait(false); }
+        catch (Exception e) when (stop.IsCancellationRequested)
+        {
+            // However the host ends once a stop is requested, it's that stop: the SDK can report a
+            // cancelled call as an error of its own, and sshd can fail just as the stop comes.
+            Console.Error.WriteLine("dtssh: tunnel host stopped" +
+                (e is OperationCanceledException ? "." : ": " + e.Message));
+            return 0;
+        }
+    }
+
+    private static async Task<int> HostAsync(string[] args, CancellationToken ct)
     {
         // Help comes first: the strict parser rejects -h, --help and help.
         if (args.Any(a => a is "-h" or "--help" or "help")) { PrintUsage(); return 0; }
@@ -34,7 +51,6 @@ internal static class HostCommand
             throw new DtsshException("--system-sshd is not supported with mandatory host approval; use the dedicated server");
         var approval = ParseApproval(approvalRaw);
         SshInput.Port(port);
-        var ct = CancellationToken.None;
 
         var uname = string.IsNullOrEmpty(loginUser) ? Cli.CurrentUser() : loginUser;
         var hostName = Cli.Hostname();
@@ -60,7 +76,7 @@ internal static class HostCommand
         var meta = new Discover.Meta(al, port, uname, hostPub, hostName);
         var description = meta.Encode();
         using var sshd = await cfg.StartAsync(ct).ConfigureAwait(false);
-        using var lifetime = new CancellationTokenSource();
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
         using var watch = HostShutdown.CancelOnExit(sshd.Process, lifetime);
         Console.Error.WriteLine($"dtssh: dedicated sshd listening on 127.0.0.1:{port}");
         try
@@ -68,7 +84,7 @@ internal static class HostCommand
             return await HostLoopAsync(
                 meta, description, expiration, persist, tunnelFlag, approval, lifetime.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested && !ct.IsCancellationRequested)
         {
             throw new DtsshException("dedicated sshd exited unexpectedly; stopping the tunnel host");
         }

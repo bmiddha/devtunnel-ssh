@@ -622,13 +622,15 @@ internal static class ServiceTask
         using var stop = parent?.Token.Register(() =>
         {
             log.WriteLine("dtssh: service task ended; stopping the host");
-            HostShutdown.RequestStop();
+            // Set before the request, which runs the host's own cancellation: whatever blocks there,
+            // such as the SDK closing a connection, mustn't hold up the kill.
             _ = Task.Delay(StopGrace).ContinueWith(_ =>
             {
-                // Startup and relay teardown can ignore RequestStop; this frees the lock for the next host.
+                // Some calls and relay teardown can outlast the request; this frees the lock for the next host.
                 log.WriteLine("dtssh: host did not stop in time; ending it and its processes");
                 HostJob.EndAll(job, log);
             }, TaskScheduler.Default);
+            HostShutdown.RequestStop();
         });
         var code = 0;
         try
