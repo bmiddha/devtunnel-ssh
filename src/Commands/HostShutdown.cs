@@ -7,6 +7,9 @@ internal static class HostShutdown
 {
     private static readonly CancellationTokenSource requested = new();
 
+    // Cancelled by RequestStop, so that a host that is still starting stops too.
+    internal static CancellationToken StopRequested => requested.Token;
+
     // Cancels `cts` once `dependency` exits; dispose to stop watching.
     internal static IDisposable CancelOnExit(Process dependency, CancellationTokenSource cts)
     {
@@ -70,6 +73,6 @@ internal static class HostShutdown
         return stopping;
     }
 
-    // Stops a host as Ctrl+C does, from outside the console (a Windows task's conhost exiting).
+    // Stops a host, ready or still starting, from outside the console (a Windows task's conhost exiting).
     internal static void RequestStop() => requested.Cancel();
 }

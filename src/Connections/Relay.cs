@@ -107,7 +107,8 @@ internal static class Relay
         var options = new TunnelConnectionOptions { EnableReconnect = true };
         try
         {
-            await host.ConnectAsync(tunnel, options, ct).ConfigureAwait(false);
+            // The SDK ignores ct while the relay accepts the port; disposing the host ends that wait.
+            await host.ConnectAsync(tunnel, options, ct).WaitAsync(ct).ConfigureAwait(false);
             return host;
         }
         catch

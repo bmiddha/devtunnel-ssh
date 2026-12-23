@@ -700,6 +700,26 @@ internal static class Program
                 Ensure(File.ReadAllText(Path.Combine(root, "task.log")).Contains("ending it and its processes", StringComparison.Ordinal),
                     "fallback was not logged");
             }),
+            ("task-parent-exit-kills-host-that-blocks-its-stop", () =>
+            {
+                if (!OperatingSystem.IsWindows()) return;
+                // Asking a host to stop runs its own cancellation. If that blocks, the launcher must still end it.
+                var marker = Path.Combine(root, "blocked-stop.txt");
+                var log = Path.Combine(root, "blocked-stop.log");
+                Process? parent = null, host = null, child = null;
+                try
+                {
+                    parent = StartTask(ServiceTask.Encode(["DTSSH_HOME=" + root], ["--task-block", marker], log), viaParent: true);
+                    var started = WaitLines(marker, 1)[0].Split(' ');
+                    host = Hold(int.Parse(started[1]));
+                    child = Hold(int.Parse(started[2]));
+                    parent.Kill();
+                    Ensure(host.WaitForExit(10000) && child.WaitForExit(10000), "a host that blocked its stop survived its task");
+                    Ensure(ServiceTask.Stopped(), "host lock still held");
+                    Ensure(ReadShared(log).Contains("ending it and its processes", StringComparison.Ordinal), "fallback was not logged");
+                }
+                finally { Stop(host); Stop(child); Stop(parent); }
+            }),
             ("task-uninstall-disables-before-stopping", () =>
             {
                 var saved = Svc.Exec;
@@ -1273,16 +1293,17 @@ internal static class Program
 
     private static async Task<int> FixtureHostAsync(string[] args)
     {
-        if (args is ["--task-wait" or "--task-hang", var marker, ..])
+        if (args is ["--task-wait" or "--task-hang" or "--task-block", var marker, ..])
         {
             // Stands in for a host and its sshd child; with a task name, the child uninstalls it.
             using var child = Process.Start(args is [_, _, var task]
                 ? new ProcessStartInfo(Exe()) { ArgumentList = { "--probe", task, "uninstall" }, UseShellExecute = false }
                 : new ProcessStartInfo(Exe(), "--task-sleep") { UseShellExecute = false })!;
+            if (args[0] == "--task-block") HostShutdown.StopRequested.Register(() => Thread.Sleep(Timeout.Infinite));
             // In the task's log too, so a test can check that the next host doesn't overwrite them.
             Console.WriteLine($"fixture started {Environment.ProcessId}");
             File.AppendAllText(marker, $"started {Environment.ProcessId} {child.Id}\n");
-            if (args[0] == "--task-hang") await Task.Delay(Timeout.Infinite);
+            if (args[0] != "--task-wait") await Task.Delay(Timeout.Infinite);
             using var cts = new CancellationTokenSource();
             var stopping = await HostShutdown.WaitForShutdownAsync((done, _) => done, cts);
             child.Kill();

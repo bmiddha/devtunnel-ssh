@@ -532,6 +532,10 @@ internal static class DevtunnelCli
         return listing.ConfirmsMissing(tunnelId);
     }
 
+    // How long a cancelled create may still take: the service makes the tunnel before the CLI prints
+    // its ID, so killing the CLI in between would leave a tunnel nobody can name. Tests shorten it.
+    internal static TimeSpan CreateGrace { get; set; } = TimeSpan.FromSeconds(15);
+
     public static async Task<string> CreateAsync(
         int port, string? expiration, IReadOnlyList<string> labels,
         string? description, CancellationToken ct = default)
@@ -540,11 +544,14 @@ internal static class DevtunnelCli
         var id = await CreateRecordAsync(labels, description, expiration, ct).ConfigureAwait(false);
         try
         {
+            ct.ThrowIfCancellationRequested();
             await PortCreateAsync(id, port, ct).ConfigureAwait(false);
             return id;
         }
         catch
         {
+            // Said first: a stopping Windows service may be killed before a slow delete finishes.
+            Console.Error.WriteLine($"dtssh: deleting unfinished tunnel {id}");
             using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             try { await DeleteAsync(id, cleanup.Token).ConfigureAwait(false); }
             catch (Exception e) when (e is DtsshException or OperationCanceledException or IOException or System.ComponentModel.Win32Exception)
@@ -564,7 +571,7 @@ internal static class DevtunnelCli
         foreach (var l in labels) if (!string.IsNullOrEmpty(l)) { args.Add("--labels"); args.Add(l); }
         if (!string.IsNullOrEmpty(description)) { args.Add("--description"); args.Add(description!); }
 
-        var r = await Proc.RunAsync(Binary(), args, ct).ConfigureAwait(false);
+        var r = await Proc.RunAsync(Binary(), args, ct, CreateGrace).ConfigureAwait(false);
         if (!r.Ok) throw new DtsshException($"could not create a tunnel{Detail(r)}");
         var t = ParseTunnel(r.Stdout) ?? ParseSkippingText(r.Stdout, ParseTunnel)
             ?? throw new DtsshException("could not parse created tunnel id");
