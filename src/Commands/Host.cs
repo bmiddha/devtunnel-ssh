@@ -240,19 +240,25 @@ find it with `dtssh discover`.
 Clients log in only with keys in this host's approved list. By default
 (--approval auto) the host adds each client that `dtssh discover` or
 `dtssh request` published on your devtunnel account, checking once a
-minute. That trusts the account: anyone who can sign in to it can log in
-here, as in dtssh 0.2.x. With --approval manual, no client can log in
-until you approve it here (`dtssh requests`, `dtssh approve`), and clients
-pair using the host fingerprint printed at startup, which `dtssh host-key`
-also shows. `dtssh revoke` works in both modes, and a revoked key is never
-approved automatically again.
+minute. That trusts the devtunnel account: anyone who can sign in to it
+can log in here, as in dtssh 0.2.x. With --approval manual, no new client
+can log in until you approve it here (`dtssh requests`, `dtssh approve`).
+`dtssh revoke` works in both modes, and a revoked key is never approved
+automatically again.
+
+Approval doesn't check this host's own key. In either mode, a client that
+first pairs through `dtssh discover` pins the key your devtunnel account
+publishes. To check the key yourself, use `dtssh pair --host-key` on the
+client instead, with the fingerprint printed at startup, which
+`dtssh host-key` also shows, and `dtssh request` to ask for access.
 
 OPTIONS:
     --approval MODE   auto (default) or manual; see above
     --port N          loopback port for the dedicated sshd (default 2222)
     --user U          SSH login name for this account (default: current user)
-    --alias A         client-side host alias to suggest (default: dt-<hostname>);
-                      other names need `dtssh pair --alias` on the client
+    --alias A         client-side host alias to suggest (default: dt-<hostname>,
+                      or dt-<hostname>-wsl-<distro> in WSL); names outside dt-
+                      or with dots need `dtssh pair --alias` on the client
     --tunnel ID       reuse a private tunnel with only this SSH port (default: create one)
     --expiration D    tunnel expiration, e.g. 8h or 2d
     --persist         reuse one tunnel across restarts (services)

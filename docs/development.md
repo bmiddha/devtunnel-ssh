@@ -57,4 +57,15 @@ smoke runs again under a temporary standard local account;
 instead of silently testing elevated behavior.
 
 For manual experiments, set `DTSSH_HOME`, `DTSSH_SSH_CONFIG` and
-`DTSSH_SSH_AUTHORIZED_KEYS` so dtssh doesn't touch your real state.
+`DTSSH_SSH_AUTHORIZED_KEYS` so dtssh doesn't touch your real keys, approvals
+or SSH config. They don't isolate:
+
+- **The service.** `dtssh service` still acts on your real one: `install`
+  replaces it, and `uninstall` removes it. In WSL, they also replace or remove
+  the one Windows Startup launcher that all your distros share.
+- **Your devtunnel sign-in.** Tunnels and requests still go on the account
+  you're signed in to, and its hosts in automatic mode approve the requests
+  you publish. Signing in to another account changes it for this machine's
+  real host and client too.
+
+To isolate both, use a VM signed in to another devtunnel account.
