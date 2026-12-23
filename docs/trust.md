@@ -5,14 +5,21 @@
 A client can log in to a host only with a key in that host's approved list.
 Keys get there in one of two ways:
 
-- **Automatic approval** (the default). The host approves every request
-  published on its devtunnel account. This trusts the account: anyone who can
-  manage its tunnels, including any machine signed in to it, can publish a
-  request that hosts approve. They can also supply the host key that a client
-  pins when it first pairs through `dtssh discover`. This is how dtssh 0.2.x
-    and earlier behaved.
-- **Host-approved mode**. The host approves nothing by itself, and each client
-  checks the host's key. See [below](#host-approved-mode).
+- **Automatic approval** (the default). The host approves every valid request
+  on its devtunnel account, unless the key was revoked on that host. This
+  trusts the devtunnel account, as dtssh 0.2.x and earlier did: anyone who
+  can manage its tunnels, including any machine signed in to it, can publish
+  a request that hosts approve.
+- **Manual approval** (`--approval manual`). The host approves no new keys by
+  itself, so you approve each one on the host with `dtssh approve`. Keys it
+  approved earlier stay approved until you revoke them.
+
+Approval covers only the client's key. In either mode, a client that first
+pairs through `dtssh discover` pins the host key the devtunnel account
+publishes, and anyone who can manage that account's tunnels can supply it. To
+check a host's key yourself, use `dtssh pair --host-key` instead, and
+`dtssh request` to ask for access. [Host-approved mode](#host-approved-mode)
+combines those with manual approval.
 
 Account trust covers only dtssh's own aliases. `dtssh discover` sets up only
 names that start with `dt-` and have no dots, so a published name can't take
@@ -74,7 +81,7 @@ Each host approves each client's key, and each client checks each host's key.
    ```bash
    dtssh discover --list           # lists hosts and their tunnel IDs
    dtssh pair <tunnel-id> --host-key SHA256:...
-   ssh dt-<host>
+   ssh <alias>
    ```
 
    Read the fingerprint on the host, from `dtssh host-key` or the startup

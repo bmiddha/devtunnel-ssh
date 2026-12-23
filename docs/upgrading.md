@@ -10,7 +10,10 @@ possible leftovers but never removes them. Follow every step.
    [Upgrading a Windows service](service.md#upgrading-a-windows-service-from-dtssh-030-or-earlier).
 2. On each machine, run the new `dtssh doctor` with the same devtunnel account
    and data directory as before. Check each old tunnel ID it lists, then delete
-   it with `devtunnel delete <tunnel-id>`.
+   it with `devtunnel delete <tunnel-id>`. If it prints `[--] not checked` or
+   `[--] Incomplete dtssh listing`, it may have missed old tunnels: fix what it
+   reports, such as with `dtssh login`, and run it again. If the listing stays
+   incomplete, check `devtunnel list --labels dtssh` yourself.
 3. Deleting a tunnel doesn't revoke system SSH access. If you used
    `--system-sshd`, review `~/.ssh/authorized_keys`. Compare fingerprints with
    records you trust; a `dtssh-client-` comment alone proves nothing. Remove

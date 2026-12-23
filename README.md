@@ -46,12 +46,16 @@ dtssh login                  # once; opens a browser
 dtssh service install        # keeps the host running; or run `dtssh host`
 ```
 
+Before setting up a client, rerun `dtssh service logs` until it shows a new
+`dtssh host ready`, or wait for one in the terminal running `dtssh host`.
+Until then, `dtssh discover` may not find the host.
+
 **On each client** (the machine you connect from), signed in to the same account:
 
 ```bash
 dtssh login
-dtssh discover
-ssh dt-<host>
+dtssh discover               # prints each host's alias
+ssh <alias>
 ```
 
 `dtssh discover` adds an SSH alias for each host on your account and asks
