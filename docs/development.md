@@ -24,7 +24,8 @@ lock files with `dotnet restore tests/Dtssh.Tests/Dtssh.Tests.csproj --force-eva
 
 Tests use a fake `devtunnel` CLI and isolated SSH state. None sign in to
 Dev Tunnels or create tunnels. By default they don't install services or
-open SSH listeners.
+open SSH listeners. On Windows, some run `scripts/install-release.ps1`, which
+installs a stand-in for dtssh from loopback into a temporary folder.
 
 Managed tests:
 
