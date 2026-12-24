@@ -86,6 +86,8 @@ $dest = if ($Prefix) {
 } else {
     Join-Path $HOME '.local/bin'
 }
+# A full path, since .NET's methods don't follow PowerShell's current folder.
+$dest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($dest)
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 
 $tmp = (New-Item -ItemType Directory -Path (Join-Path ([System.IO.Path]::GetTempPath()) ("dtssh-" + [guid]::NewGuid()))).FullName
@@ -118,27 +120,62 @@ try {
 
     $target = Join-Path $dest $binName
     if ($onWindows) {
-        # A running host can be renamed but not overwritten. Publish only a complete copy.
-        $id = [guid]::NewGuid().ToString('N')
-        $staged = Join-Path $dest "$binName.$id.new"
-        $old = $null
+        # There's always a whole dtssh.exe, even if this install is killed or another one runs at the
+        # same time, because it's only ever replaced, in one step. Windows lets a rename replace a
+        # running exe only while its file has another name, so the old file gets a .old one first,
+        # which running processes keep.
+        #
+        # PowerShell has no command for that rename: Move-Item -Force leaves a moment with no
+        # dtssh.exe, and so does .NET's File.Replace. In PowerShell 7, .NET's File.Move does it. In
+        # Windows PowerShell that can't overwrite a file, but Visual Basic's MoveFile can. Add-Type
+        # only loads the assembly it's in, which every Windows has.
+        if ($PSVersionTable.PSEdition -eq 'Core') {
+            $replace = { [IO.File]::Move($staged, $target, $true) }
+        } else {
+            Add-Type -AssemblyName Microsoft.VisualBasic
+            $replace = { [Microsoft.VisualBasic.FileIO.FileSystem]::MoveFile($staged, $target, $true) }
+        }
+        $staged = Join-Path $dest "$binName.$([guid]::NewGuid().ToString('N')).new"
         try {
             Copy-Item -LiteralPath $bin -Destination $staged
-            if (Test-Path -LiteralPath $target -PathType Leaf) {
-                $old = Rename-Item -LiteralPath $target -NewName "$binName.$id.old" -PassThru
+            # Windows doesn't replace a read-only file.
+            try { Set-ItemProperty -LiteralPath $target -Name IsReadOnly -Value $false } catch { }
+            for ($attempt = 1; ; $attempt++) {
+                # A new name each time: another install can replace dtssh.exe between attempts.
+                $old = Join-Path $dest "$binName.$([guid]::NewGuid().ToString('N')).old"
+                # -Target is a wildcard pattern before PowerShell 7.6 and a plain path since, which
+                # matters if the folder's name has brackets. Escaped ones only work in a pattern with
+                # a real wildcard too, hence [d]. A first install has nothing to link, so both fail.
+                foreach ($path in "$([WildcardPattern]::Escape($dest))\[d]tssh.exe", $target) {
+                    try { New-Item -ItemType HardLink -Path $old -Target $path | Out-Null; break } catch { }
+                }
+                try {
+                    & $replace
+                    break
+                } catch {
+                    try { Remove-Item -LiteralPath $old } catch { }
+                    # Windows refuses while anything has the file open, if only for a moment. A dtssh
+                    # that's running from a FAT drive or a network share can't be replaced at all.
+                    if ($attempt -eq 10) {
+                        throw "Could not replace $target`: $($_.Exception.GetBaseException().Message) " +
+                            'The previous version is still there. Close whatever is using it, such as a running dtssh, and try again.'
+                    }
+                    Start-Sleep -Milliseconds 500
+                }
             }
-            Rename-Item -LiteralPath $staged -NewName $binName
-        } catch {
-            if ($old) { Rename-Item -LiteralPath $old.FullName -NewName $binName }
-            throw
         } finally {
             Remove-Item -LiteralPath $staged -ErrorAction SilentlyContinue
         }
-        # Retry on the next install if an old host is still running.
-        Get-ChildItem -LiteralPath $dest -File -Filter 'dtssh.exe.*.old' |
-            Where-Object { $_.Name -match '^dtssh\.exe\.[0-9a-f]{32}\.old$' } |
-            Remove-Item -ErrorAction SilentlyContinue
-        if ($old -and (Test-Path -LiteralPath $old.FullName)) {
+        # A running dtssh keeps its .old until a later install. A recent .new may be another install's.
+        $leftovers = @(Get-ChildItem -LiteralPath $dest -File -Filter 'dtssh.exe.*' |
+            Where-Object { $_.Name -match '^dtssh\.exe\.[0-9a-f]{32}\.(old|new)$' } |
+            Where-Object { $_.Extension -eq '.old' -or $_.CreationTimeUtc -lt [DateTime]::UtcNow.AddHours(-1) })
+        foreach ($file in $leftovers) {
+            # Another install can delete it first, and then Remove-Item can throw in PowerShell 7,
+            # whatever its -ErrorAction.
+            try { Remove-Item -LiteralPath $file.FullName } catch { }
+        }
+        if ($leftovers | Where-Object { $_.Extension -eq '.old' -and (Test-Path -LiteralPath $_.FullName) }) {
             Write-Host 'note: running dtssh processes keep the previous version until they restart.'
         }
 

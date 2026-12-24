@@ -181,7 +181,7 @@ internal sealed class TestScope : IDisposable
         return new ProcessResult(process.ExitCode, await stdout, await stderr);
     }
 
-    private static string Repository()
+    internal static string Repository()
     {
         for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
             if (File.Exists(Path.Combine(directory.FullName, "Dtssh.csproj"))) return directory.FullName;
