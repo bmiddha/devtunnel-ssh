@@ -128,6 +128,21 @@ v0.4.0 accepted is refused if a folder above its local target lets others
 modify or replace it. Explicit `\GLOBAL??\` mappings, looped mappings, shadowed
 `UNC` devices and raw local `\Device\` subfolder mappings are refused.
 
+## The Windows installer can't replace `dtssh.exe`
+
+The installer can upgrade dtssh while it runs, but not on a FAT or exFAT drive,
+usually not on a network share, and not while another program keeps `dtssh.exe`
+open. It then stops with "Could not replace", and the previous version stays.
+To finish the upgrade, from a local session or over another connection:
+
+1. Stop the host, such as with `dtssh service stop`. This ends SSH sessions
+   through it.
+2. Close this machine's own `ssh` sessions through dtssh, and anything else
+   that has `dtssh.exe` open.
+3. Run the installer again.
+4. Start the host again, even if the installer failed, such as with
+   `dtssh service start`.
+
 ## `systemctl --user` fails in a dtssh SSH session
 
 On Linux, dtssh's sshd doesn't use PAM, so its SSH sessions get no

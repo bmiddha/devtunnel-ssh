@@ -263,7 +263,7 @@ public sealed class HostStartupTests
         public void Dispose() => action();
     }
 
-    private static async Task AppearsAsync(string path)
+    internal static async Task AppearsAsync(string path)
     {
         for (var clock = Stopwatch.StartNew(); !File.Exists(path); await Task.Delay(20))
             Assert.True(clock.Elapsed < TimeSpan.FromSeconds(20), "nothing made " + path);
