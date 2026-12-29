@@ -21,7 +21,9 @@ internal static class DiscoverCommand
         var listOnly = f.Bool("list", false);
         var ct = CancellationToken.None;
         if (prune || clean)
-            throw new DtsshException("--prune and --clean are no longer supported; remove an alias with `dtssh remove <alias>`");
+            throw new DtsshException("--prune and --clean are no longer supported; remove an alias with `dtssh remove <alias>`, " +
+                "or delete a tunnel you don't need with `devtunnel delete <tunnel-id>`.\n" +
+                "If `devtunnel` isn't on your PATH, `dtssh doctor` shows where it is.");
         var name = f.Str("name", Cli.Hostname());
         if (!listOnly) SshInput.Name(name);
         _ = await DevtunnelCli.EnsureBinaryAsync(ct).ConfigureAwait(false);
@@ -396,7 +398,7 @@ internal static class DiscoverCommand
         if (request is not null)
         {
             Console.WriteLine("Hosts in automatic mode (the default) let this client log in within about a minute.");
-            Console.WriteLine("On a host started with --approval manual, run:");
+            Console.WriteLine("On each host in manual mode that should let this client log in, run:");
             Console.WriteLine($"    dtssh approve {request.Id} --fingerprint {clientKey.Fingerprint}");
         }
         if (pinnedNow)
@@ -532,7 +534,8 @@ to your SSH config and pins the host key the host published. Also creates this
 client's key if needed and publishes its public key as a request (see
 `dtssh request`); the private key stays on this machine. Hosts in automatic
 mode (the default) approve the request within about a minute; a host started
-with --approval manual needs `dtssh approve`.
+with --approval manual needs `dtssh approve`. Downloads the devtunnel CLI if
+missing.
 
 Run it again at any time. It pairs new hosts and, when a host moves to a new
 tunnel with the same key, moves the alias once the old tunnel is gone or
@@ -540,7 +543,8 @@ offline. Aliases set up by older, seed-based dtssh versions move to this
 client's key the same way. It never changes a pinned key: if a host's key
 changes, it leaves the alias alone until you check the fingerprint on the host
 and run `dtssh pair --replace`. If several new hosts would get the same alias,
-it sets up none of them. If the host list is incomplete, it changes nothing.
+it sets up none of them. If the host list is incomplete, it changes no pairings
+and publishes no request.
 
 Discovery trusts your devtunnel account for each host's first key. It sets up
 only aliases that start with dt- and contain no dots, so a host can't take
@@ -551,7 +555,7 @@ OPTIONS:
     --name NAME   name hosts see on this client's request (default: this
                   computer's host name)
     --list        list the hosts, the alias each has or would get, and why
-                  any would be skipped; change nothing
+                  any would be skipped, without pairing or publishing a request
     -q            print only the aliases
 
 """);
@@ -759,7 +763,7 @@ internal static class DoctorCommand
         Console.WriteLine($"  request:   {request ?? "none"}");
         if (request is not null)
             saved.Add(new SavedTunnel(request, EnrollmentRequest.Label, $"request {request}",
-                "run `dtssh request` to publish a new one; hosts that approved this client still allow it"));
+                "run `dtssh request` to publish a new one; hosts where this client is approved don't need to approve it again"));
         try
         {
             var pairings = SshConfigFile.List();

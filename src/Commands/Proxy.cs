@@ -80,8 +80,11 @@ internal static class ProxyCommand
             await client.ConnectAsync(tunnel, options, ct).ConfigureAwait(false);
             await client.WaitForForwardedPortAsync(port, ct).ConfigureAwait(false);
 
+            // Null doesn't say why: the host may have stopped forwarding the port or failed to
+            // reach its sshd, or the session may have closed.
             var stream = await client.ConnectToForwardedPortAsync(port, ct).ConfigureAwait(false)
-                ?? throw new DtsshException($"port {port} is not forwarded on tunnel {tunnelId}");
+                ?? throw new DtsshException(
+                    $"could not connect to port {port} on tunnel {tunnelId}; check that the host is running, then retry");
 
             Log.Debugf("proxy: bridging stdio to forwarded port {0}", port);
             await using (stream)

@@ -34,7 +34,7 @@ Run these on the machine you connect from.
 
 | Command | What it does |
 | --- | --- |
-| `dtssh discover` | Add an alias for each host on the account, and ask the hosts to let this client in. `--list` only lists hosts; `--name` sets the name hosts see. |
+| `dtssh discover` | Add an alias for each host on the account, and ask the hosts to let this client in. `--list` lists the hosts without pairing or publishing a request; `--name` sets the name hosts see. |
 | `dtssh pair <tunnel-id> --host-key SHA256:...` | Pair one host after checking its fingerprint. `--alias NAME` chooses the SSH name; `--replace` replaces an existing pairing. |
 | `dtssh request` | Publish this client's public key so hosts can approve it. `--new` publishes a new request. |
 | `dtssh identity` | Show this client's public key and fingerprint. |

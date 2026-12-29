@@ -78,12 +78,12 @@ internal static partial class SshConfigFile
             if (matches.Count > 1) throw new DtsshException("duplicate managed aliases; resolve them before pairing");
             if (expectedTunnel is not null &&
                 (matches.Count != 1 || !matches[0].TunnelId.Equals(expectedTunnel, StringComparison.OrdinalIgnoreCase)))
-                throw new DtsshException("this alias's pairing changed while dtssh was updating it; nothing was changed, so run the command again");
+                throw new DtsshException("this alias's pairing changed while dtssh was updating it, so dtssh left it alone; run the command again");
             if (expectedPin is not null && !TunnelId.Contains('.') && matches.Any(e => e.TunnelId.Contains('.')))
                 throw new DtsshException("discovery cannot replace a saved tunnel with an ID missing its cluster");
             var (oldKey, pinned) = PinnedKey(Alias);
             if (expectedPin is not null && (!pinned || !SameHostKey(oldKey, expectedPin)))
-                throw new DtsshException("this alias's pinned host key changed while dtssh was updating it; nothing was changed, so run the command again");
+                throw new DtsshException("this alias's pinned host key changed while dtssh was updating it, so dtssh left it alone; run the command again");
             if (!replace && ((pinned && !SameHostKey(oldKey, HostPublicKey)) ||
                 matches.Any(e => e.PairingVersion != 2 || !e.Pinned ||
                     e.TunnelId != TunnelId || e.Port != Port || e.User != User ||
@@ -276,14 +276,14 @@ internal static partial class SshConfigFile
             if (t == start)
             {
                 if (inBlock)
-                    throw new DtsshException("duplicate or malformed managed SSH block; configuration was not changed");
+                    throw new DtsshException("duplicate or malformed managed SSH block for this alias, so dtssh left it alone");
                 inBlock = true;
             }
             else if (t == end) { inBlock = false; }
             else if (!inBlock) { kept.Add(line); }
         }
         if (inBlock)
-            throw new DtsshException("unterminated managed SSH block; configuration was not changed");
+            throw new DtsshException("unterminated managed SSH block for this alias, so dtssh left it alone");
         var result = string.Join('\n', kept).TrimEnd('\n');
         return result.Length > 0 ? result + "\n" : result;
     }

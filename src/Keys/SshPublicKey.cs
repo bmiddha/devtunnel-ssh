@@ -56,6 +56,6 @@ internal sealed record SshPublicKey(string Line, string Fingerprint, string Comm
     {
         ValidateFingerprint(expected);
         if (Fingerprint != expected)
-            throw new DtsshException("fingerprint does not match; nothing was changed");
+            throw new DtsshException("fingerprint does not match; no key was approved or pinned");
     }
 }
