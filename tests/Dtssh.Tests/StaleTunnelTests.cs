@@ -29,7 +29,8 @@ public sealed class StaleTunnelTests
             EnrollmentRequest.Decode(replacement.Description).PublicKey);
         Assert.Equal(replacement.TunnelId, File.ReadAllText(SavedRequest(scope)).Trim());
         Assert.Contains($"saved request {old.TunnelId} is no longer on your devtunnel account", result.Output);
-        Assert.Contains("already approved this client still allow it", result.Output);
+        Assert.Contains("Hosts where this client is still approved don't need to approve it again.", result.Output);
+        Assert.Contains("On any other host in manual mode that should let this client log in, run:", result.Output);
         Assert.Contains($"dtssh approve {replacement.TunnelId} --fingerprint", result.Output);
     }
 
@@ -589,7 +590,7 @@ public sealed class StaleTunnelTests
             Assert.Equal(("refused", "dt-build"), Shown(listed, "new.usw2"));
             Assert.Contains("unterminated managed SSH block", listed.Error);
             result.Failed();
-            Assert.Contains("unterminated managed SSH block", result.Error);
+            Assert.Contains("unterminated managed SSH block for this alias, so dtssh left it alone", result.Error);
             Assert.Equal(config, File.ReadAllBytes(path));
             Assert.Equal(pins, File.ReadAllBytes(SshConfigFile.KnownHostsPath()));
             Assert.Equal(new[] { ("dt-build", "old.usw2") }, Pairings());

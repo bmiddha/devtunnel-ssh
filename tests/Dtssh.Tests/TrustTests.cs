@@ -186,7 +186,9 @@ public sealed class TrustTests
         var pins = File.ReadAllText(SshConfigFile.KnownHostsPath());
 
         var moved = scope.Entry() with { TunnelId = "moved-tunnel.usw2" };
-        Assert.Throws<DtsshException>(() => moved.Install(replace: true, expectedPin: expected));
+        // discover may have changed other aliases in the same run, so the error speaks only for this one.
+        var error = Assert.Throws<DtsshException>(() => moved.Install(replace: true, expectedPin: expected));
+        Assert.Contains("this alias's pinned host key changed while dtssh was updating it, so dtssh left it alone", error.Message);
         Assert.Equal(config, File.ReadAllText(Paths.SshConfigPath()));
         Assert.Equal(pins, File.ReadAllText(SshConfigFile.KnownHostsPath()));
         Assert.Equal(TestScope.Key(2), SshConfigFile.PinnedKey("dt-test").key);
@@ -224,8 +226,9 @@ public sealed class TrustTests
         var config = File.ReadAllBytes(Paths.SshConfigPath());
         var pins = File.ReadAllBytes(SshConfigFile.KnownHostsPath());
 
-        Assert.Throws<DtsshException>(() =>
+        var error = Assert.Throws<DtsshException>(() =>
             (entry with { Port = 2200 }).Install(replace: true, expectedPin: pin, expectedTunnel: entry.TunnelId));
+        Assert.Contains("this alias's pairing changed while dtssh was updating it, so dtssh left it alone", error.Message);
         Assert.Equal(config, File.ReadAllBytes(Paths.SshConfigPath()));
         Assert.Equal(pins, File.ReadAllBytes(SshConfigFile.KnownHostsPath()));
         Assert.Equal("moved.usw2", Assert.Single(SshConfigFile.List()).TunnelId);
@@ -271,6 +274,13 @@ public sealed class TrustTests
         Assert.Throws<DtsshException>(() => scope.Entry().Install(replace: true));
         Assert.Equal(original, File.ReadAllText(Paths.SshConfigPath()));
         Assert.False(File.Exists(SshConfigFile.KnownHostsPath()));
+
+        // Removing an alias whose block starts again before it ends leaves everything alone too.
+        const string twice = "# >>> dtssh dt-test >>>\nHost dt-test\n" + original;
+        File.WriteAllText(Paths.SshConfigPath(), twice);
+        var error = Assert.Throws<DtsshException>(() => SshConfigFile.Remove("dt-test"));
+        Assert.Contains("duplicate or malformed managed SSH block for this alias, so dtssh left it alone", error.Message);
+        Assert.Equal(twice, File.ReadAllText(Paths.SshConfigPath()));
     }
 
     [Fact]

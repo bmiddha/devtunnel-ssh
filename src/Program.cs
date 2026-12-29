@@ -95,7 +95,7 @@ SETUP:
 
 CLIENT COMMANDS (run on the machine you connect from):
     discover    Set up `ssh <alias>` for every host on your devtunnel account and
-                publish this client's request (--list only lists the hosts).
+                publish this client's request (--list lists the hosts instead).
     identity    Print this client's public key and fingerprint.
     request     Publish this client's public key for hosts to approve.
     pair        Set up `ssh <alias>` for one host after checking its fingerprint.

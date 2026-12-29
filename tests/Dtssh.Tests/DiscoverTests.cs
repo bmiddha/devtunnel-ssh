@@ -34,6 +34,7 @@ public sealed class DiscoverTests
         Assert.Contains($"host key {SshPublicKey.Parse(TestScope.Key(1)).Fingerprint}", first.Output);
         Assert.Contains($"published request {request.TunnelId}", first.Output);
         Assert.Contains($"dtssh approve {request.TunnelId} --fingerprint {client.Fingerprint}", first.Output);
+        Assert.Contains("On each host in manual mode that should let this client log in, run:", first.Output);
         Assert.Contains("Connect with:  ssh dt-one", first.Output);
 
         // Running it again changes nothing, and skips the update when the request is current.
@@ -376,5 +377,23 @@ public sealed class DiscoverTests
         Assert.False(File.Exists(scope.Config("client")));
         Assert.Equal(new[] { "list" }, scope.Calls());
         Assert.Single(SimulationState.Load(scope.StatePath).Tunnels);
+    }
+
+    // --prune removed aliases and --clean deleted tunnels, so the hint has to cover both.
+    [Theory]
+    [InlineData("--prune")]
+    [InlineData("--clean")]
+    [InlineData("--prune --clean")]
+    public async Task RetiredFlagsSayHowToRemoveAnAliasOrATunnel(string flags)
+    {
+        using var scope = new TestScope();
+        scope.AddHost("host-one.usw2", TestScope.Key(1));
+        var result = await scope.Run("client", ["discover", .. flags.Split(' ')]);
+        result.Exited(1);
+        Assert.Contains("`dtssh remove <alias>`", result.Error);
+        Assert.Contains("`devtunnel delete <tunnel-id>`", result.Error);
+        Assert.Contains("`dtssh doctor` shows where it is", result.Error);
+        Assert.Empty(scope.Calls());
+        Assert.False(Directory.Exists(scope.Home("client")));
     }
 }

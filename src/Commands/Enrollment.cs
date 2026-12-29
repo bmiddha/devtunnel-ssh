@@ -25,8 +25,8 @@ internal static class EnrollmentCommands
             a minute; a host started with --approval manual needs `dtssh approve`.
 
             Running it again updates the same request. If that request has expired
-            or been deleted, it publishes a new one for the same key; hosts that
-            approved this client still allow it.
+            or been deleted, it publishes a new one for the same key; hosts where
+            this client is approved don't need to approve it again.
 
             OPTIONS:
                 --name NAME   name hosts see in `dtssh requests` (default: this
@@ -53,9 +53,11 @@ internal static class EnrollmentCommands
             : $"dtssh: updated request {id} for this client.");
         Console.WriteLine($"Client fingerprint: {key.Fingerprint}");
         Console.WriteLine("Hosts in automatic mode (the default) let this client log in within about a minute.");
+        // Not on every host in manual mode: `dtssh approve` also lifts a revoke.
         Console.WriteLine(published.Replaced is null
-            ? "On each host started with --approval manual, run:"
-            : "Hosts that already approved this client still allow it. On any other host started with --approval manual, run:");
+            ? "On each host in manual mode that should let this client log in, run:"
+            : "Hosts where this client is still approved don't need to approve it again.\n" +
+              "On any other host in manual mode that should let this client log in, run:");
         Console.WriteLine($"    dtssh approve {id} --fingerprint {key.Fingerprint}");
         return 0;
     }

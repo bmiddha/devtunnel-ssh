@@ -60,7 +60,7 @@ Each host approves each client's key, and each client checks each host's key.
    ```
 
 2. **On the client**, ask for access. It prints the client's fingerprint and
-   the `dtssh approve` command to run on each host.
+   the `dtssh approve` command to run on each host this client should reach.
 
    ```bash
    dtssh request --name my-laptop  # --name defaults to this computer's host name
@@ -98,7 +98,7 @@ verified pairings alone.
 
 | Value | Read it on | Printed by | Used by |
 | --- | --- | --- | --- |
-| Client fingerprint and request ID | The client | `dtssh request` (`dtssh identity` shows the fingerprint) | `dtssh approve`, on each host |
+| Client fingerprint and request ID | The client | `dtssh request` (`dtssh identity` shows the fingerprint) | `dtssh approve`, on each host this client should reach |
 | Host fingerprint | The host | `dtssh host` or `dtssh host-key` | `dtssh pair --host-key`, on each client |
 | Tunnel ID | Either | `dtssh discover --list` or `dtssh host` | `dtssh pair`, on each client |
 
@@ -127,9 +127,9 @@ discover` and `dtssh request` publish it and update it when run again.
 
 Each request counts toward the account's tunnel limit and can expire. If the
 saved request has expired or been deleted, the next run publishes a new one
-for the same key, and hosts that approved the client still allow it.
-`dtssh request --new` publishes a new request even if the saved one still
-exists, and leaves the old one in place.
+for the same key, and hosts where the client is approved don't need to approve
+it again. `dtssh request --new` publishes a new request even if the saved one
+still exists, and leaves the old one in place.
 
 ## Verifying downloads
 

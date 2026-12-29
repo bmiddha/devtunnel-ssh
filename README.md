@@ -67,7 +67,7 @@ a minute; until then, `ssh` is refused.
 | Task | Command |
 | --- | --- |
 | Add a new host | `dtssh discover` |
-| List hosts without changing anything | `dtssh discover --list` |
+| List hosts without pairing or publishing a request | `dtssh discover --list` |
 | List this client's aliases | `dtssh list` |
 | Remove an alias | `dtssh remove <alias>` |
 | Check the host service | `dtssh service status`, `dtssh service logs` |

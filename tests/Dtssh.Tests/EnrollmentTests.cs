@@ -33,6 +33,8 @@ public sealed class EnrollmentTests
         Assert.DoesNotContain("PRIVATE KEY", File.ReadAllText(scope.StatePath));
         Assert.DoesNotContain("PRIVATE KEY", first.Output + first.Error);
         Assert.DoesNotContain("client one", first.Error);
+        // `dtssh approve` also lifts a revoke, so the hint isn't for every host in manual mode.
+        Assert.Contains("On each host in manual mode that should let this client log in, run:", first.Output);
         Assert.DoesNotContain("\"port\"", File.ReadAllText(scope.LogPath));
         Assert.Equal(record.TunnelId,
             File.ReadAllText(Path.Combine(scope.Home("client"), "client", "enrollment-v2.tunnel")).Trim());
@@ -52,7 +54,9 @@ public sealed class EnrollmentTests
         (await scope.Run("host", "requests")).Succeeded();
         var approvalPath = Path.Combine(scope.Home("host"), "host", "approved_keys");
         Assert.False(File.Exists(approvalPath));
-        (await scope.Run("host", "approve", records[0].TunnelId, "--fingerprint", b.Fingerprint)).Failed();
+        var mismatch = await scope.Run("host", "approve", records[0].TunnelId, "--fingerprint", b.Fingerprint);
+        mismatch.Failed();
+        Assert.Contains("fingerprint does not match; no key was approved or pinned", mismatch.Error);
         Assert.False(File.Exists(approvalPath));
         (await scope.Run("host", "approve", records[0].TunnelId, "--fingerprint", a.Fingerprint)).Succeeded();
         (await scope.Run("host", "approve", records[1].TunnelId, "--fingerprint", b.Fingerprint)).Succeeded();
@@ -87,16 +91,18 @@ public sealed class EnrollmentTests
         HostKey.RequirePairing("host-one.usw2", 2222);
     }
 
+    // A refusal can come after the CLI was installed, so it can't say that nothing was changed.
     [Theory]
-    [InlineData("work.box")]
-    [InlineData("dt-test")]
-    public async Task PairBootstrapsTheLookupToolButNotPairingStateBeforeConsent(string alias)
+    [InlineData("work.box", true, "--alias")]
+    [InlineData("dt-test", false, "fingerprint does not match; no key was approved or pinned")]
+    [InlineData("dt-test", true, null)]
+    public async Task PairBootstrapsTheLookupToolButNotPairingStateBeforeConsent(string alias, bool rightKey, string? refusal)
     {
         using var scope = new TestScope();
         using var cli = scope.InProcess("client");
         const string id = "test-box.usw2";
         scope.AddHost(id, TestScope.Key(1), alias);
-        var fingerprint = SshPublicKey.Parse(TestScope.Key(1)).Fingerprint;
+        var fingerprint = SshPublicKey.Parse(TestScope.Key(rightKey ? (byte)1 : (byte)2)).Fingerprint;
         var executable = DevtunnelCli.ManagedPath();
         Task<string> InstallFake(CancellationToken _)
         {
@@ -115,10 +121,10 @@ public sealed class EnrollmentTests
         await Assert.ThrowsAsync<DtsshException>(() =>
             EnrollmentCommands.PairAsync([.. args, "--alias", "bad name"], InstallFake));
         Assert.False(Directory.Exists(scope.Home("client")));
-        if (alias == "work.box")
+        if (refusal is not null)
         {
             var rejected = await Assert.ThrowsAsync<DtsshException>(() => EnrollmentCommands.PairAsync(args, InstallFake));
-            Assert.Contains("--alias", rejected.Message);
+            Assert.Contains(refusal, rejected.Message);
             Assert.False(Directory.Exists(Paths.ClientDir()));
             Assert.False(File.Exists(Paths.SshConfigPath()));
         }
