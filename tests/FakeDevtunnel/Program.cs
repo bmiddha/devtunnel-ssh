@@ -2,9 +2,11 @@ using System.Net;
 using System.Net.Sockets;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using Dtssh.Commands;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.Win32.SafeHandles;
 
 namespace FakeDevtunnel;
 
@@ -78,11 +80,32 @@ internal static class Program
             return execv("/bin/sh", ["sh", "-c", script, marker, null]);
         }
 
+        // The two processes LeaveBehind starts. The first exits, so nothing leads from the call to the
+        // second, which has the call's output open until <log>.end appears, or for a minute.
+        if (args is ["--leave-behind", var callLog])
+        {
+            using var left = Process.Start(Environment.ProcessPath!, ["--left-behind", callLog]);
+            while (!left.HasExited && !File.Exists($"{callLog}.left-{left.Id}")) Thread.Sleep(10);
+            return 0;
+        }
+        if (args is ["--left-behind", var leftLog])
+        {
+            using var running = File.Create($"{leftLog}.left-{Environment.ProcessId}", 1, FileOptions.DeleteOnClose);
+            for (var i = 0; i < 1200 && !File.Exists(leftLog + ".end"); i++) Thread.Sleep(50);
+            // On Windows, stdout ends here, well before stderr, so dtssh has to wait for both. Elsewhere
+            // .NET's runtime keeps a copy of each open for as long as the process runs.
+            WriteAndClose(OperatingSystem.IsWindows() ? GetStdHandle(-11) : 1, "last words\n");
+            Thread.Sleep(300);
+            WriteAndClose(OperatingSystem.IsWindows() ? GetStdHandle(-12) : 2, "last error\n");
+            return 0;
+        }
+
         var path = Environment.GetEnvironmentVariable("DTSSH_FAKE_STATE");
         var log = Environment.GetEnvironmentVariable("DTSSH_FAKE_LOG");
         if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(log) || args.Length == 0)
             return Fail("fake service is not configured");
         AppendLog(log, JsonSerializer.Serialize(args, FakeJson.Default.StringArray) + "\n");
+        LeaveBehind(args[0], log);
         // Lets tests make chosen operations fail, as when signed out or offline.
         if ((Environment.GetEnvironmentVariable("DTSSH_FAKE_FAIL") ?? "").Split(',').Contains(args[0]))
             return Fail("simulated failure: " + args[0]);
@@ -135,7 +158,11 @@ internal static class Program
         }
         // The service has done its part; the caller hasn't heard yet.
         Hold(args[0]);
-        Console.WriteLine(JsonSerializer.Serialize(new TunnelEnvelope { Tunnel = tunnel }, FakeJson.Default.TunnelEnvelope));
+        // One write that fills a reader's buffer and has no final newline, neither of which dtssh may
+        // take as a sign of more to come.
+        using (var output = Console.OpenStandardOutput())
+            output.Write(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(
+                new TunnelEnvelope { Tunnel = tunnel }, FakeJson.Default.TunnelEnvelope).PadRight(4096)));
         return 0;
     }
 
@@ -152,6 +179,29 @@ internal static class Program
         File.Move(log + ".pid", log + ".held");
         for (var i = 0; i < 1200 && !File.Exists(log + ".go"); i++) Thread.Sleep(50);
     }
+
+    // DTSSH_FAKE_LEAVE names the calls that leave a process behind with their output open, as a
+    // script that starts a daemon does. Each such process has a file, <log>.left-*, while it runs.
+    private static void LeaveBehind(string call, string log)
+    {
+        if (!(Environment.GetEnvironmentVariable("DTSSH_FAKE_LEAVE") ?? "").Split(',').Contains(call)) return;
+        using var parent = Process.Start(Environment.ProcessPath!, ["--leave-behind", log]);
+        parent.WaitForExit();
+    }
+
+    // Not through Console, which can't close them.
+    private static void WriteAndClose(nint handle, string text)
+    {
+        try
+        {
+            using var stream = new FileStream(new SafeFileHandle(handle, ownsHandle: true), FileAccess.Write, bufferSize: 0);
+            stream.Write(Encoding.UTF8.GetBytes(text));
+        }
+        catch (IOException) { } // dtssh may have stopped reading
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern nint GetStdHandle(int handle);
 
     [DllImport("libc")]
     private static extern int setsid();
