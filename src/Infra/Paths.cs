@@ -502,8 +502,10 @@ internal static class Paths
 
     // Why dir isn't a private directory, or null if it is. The reason names the directory, and
     // the account and right, or the owner, that would let someone else replace it.
+    // includeInheritOnly also checks what new files or folders inside dir would inherit, for
+    // callers that create files there (the managed CLI and its lock).
     [SupportedOSPlatform("windows")]
-    internal static string? WindowsPrivateDirProblem(string dir)
+    internal static string? WindowsPrivateDirProblem(string dir, bool includeInheritOnly = false)
     {
         try
         {
@@ -512,7 +514,7 @@ internal static class Paths
             if (!attributes.HasFlag(FileAttributes.Directory)) return $"{info.FullName} isn't a directory";
             if (info.LinkTarget is not null || attributes.HasFlag(FileAttributes.ReparsePoint))
                 return $"{info.FullName} is a link or other reparse point";
-            return WindowsWriter(info, ancestor: false) ?? WindowsAncestorProblem(info);
+            return WindowsWriter(info, ancestor: false, includeInheritOnly) ?? WindowsAncestorProblem(info);
         }
         catch (Exception e) when (e is ArgumentException or IOException or UnauthorizedAccessException or InvalidOperationException)
         {
@@ -626,6 +628,10 @@ internal static class Paths
     // inherit, named for them. Neither is a volume's root, so DELETE counts in what they inherit
     // even when rights omit it: only an entry that applies to path alone keeps a root's exemption.
     // FILE_DELETE_CHILD means nothing on a file, which has no children, so it counts only on folders.
+    //
+    // Walks the raw DACL: GetAccessRules drops object ACEs, so an AccessAllowedObject entry with
+    // no GUID passes it, yet grants write on NTFS and ReFS. Any allow ACE that isn't a plain
+    // CommonAce is rejected for untrusted SIDs (fail closed).
     [SupportedOSPlatform("windows")]
     internal static string? UntrustedAccess(FileSystemSecurity acl, int rights, string path, bool includeInheritOnly = false)
     {
@@ -636,30 +642,64 @@ internal static class Paths
         var me = identity.User;
         var raw = new RawSecurityDescriptor(acl.GetSecurityDescriptorBinaryForm(), 0);
         if (raw.DiscretionaryAcl is null) return $"{path} has no access control list";
-        bool Trusted(IdentityReference? id) => id is SecurityIdentifier s
+        bool Trusted(SecurityIdentifier? s) => s is not null
             && (s == me || s.IsWellKnown(WellKnownSidType.LocalSystemSid)
                 || s.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)
                 || s.Value == "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" // TrustedInstaller
                 || s.Value is "S-1-3-0" or "S-1-3-4"); // CREATOR OWNER, OWNER RIGHTS
         var owner = acl.GetOwner(typeof(SecurityIdentifier));
-        if (!Trusted(owner)) return owner is null ? $"{path} has no owner" : $"{path} is owned by {AccountName(owner)}";
-        foreach (FileSystemAccessRule r in acl.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+        if (owner is not SecurityIdentifier ownerSid || !Trusted(ownerSid))
+            return owner is null ? $"{path} has no owner" : $"{path} is owned by {AccountName(owner)}";
+        foreach (GenericAce ace in raw.DiscretionaryAcl)
         {
-            if (r.AccessControlType != AccessControlType.Allow || Trusted(r.IdentityReference)) continue;
-            var entry = (int)r.FileSystemRights;
-            var inheritOnly = r.PropagationFlags.HasFlag(PropagationFlags.InheritOnly);
+            // Only allow entries matter.  Deny entries don't make a path trusted (the message
+            // says what the entry allows, not what the account can do), and audit/alarm/label
+            // entries don't grant access.  CommonAce covers both plain and callback (conditional)
+            // allow entries: a callback CommonAce has IsCallback and AceType AccessAllowedCallback,
+            // but keeps AceQualifier.AccessAllowed.  GetAccessRules projects both, so both were
+            // already evaluated by mask; the mask is a safe over-approximation, since the condition
+            // can only restrict, never expand, what the mask allows.
+            if (ace is not CommonAce { AceQualifier: AceQualifier.AccessAllowed } ca)
+            {
+                // GetAccessRules drops ObjectAce entries entirely.  An AccessAllowedObject entry
+                // with no GUID grants full access on NTFS and ReFS.  Fail closed for untrusted
+                // SIDs on any allow ACE type that isn't a CommonAce.
+                if (ace is ObjectAce { AceQualifier: AceQualifier.AccessAllowed } oa)
+                {
+                    if (!Trusted(oa.SecurityIdentifier))
+                        return $"a non-standard access entry for {AccountName(oa.SecurityIdentifier)} on {path}";
+                }
+                else if (IsAllowAceType(ace.AceType))
+                {
+                    // CustomAce or future types: no SID available, fail closed.
+                    if (ace is not KnownAce ka || !Trusted(ka.SecurityIdentifier))
+                        return $"a non-standard access entry on {path}";
+                }
+                continue;
+            }
+            if (Trusted(ca.SecurityIdentifier)) continue;
+            var entry = ca.AccessMask;
+            var inheritOnly = ca.AceFlags.HasFlag(AceFlags.InheritOnly);
             var own = inheritOnly ? 0 : entry & rights;
-            if (own != 0) return $"an entry allows {AccountName(r.IdentityReference)} {RightNames(own, folder)} on {path}";
-            if (!includeInheritOnly || (!inheritOnly && r.InheritanceFlags == InheritanceFlags.None)) continue;
-            var toFolders = r.InheritanceFlags.HasFlag(InheritanceFlags.ContainerInherit);
+            if (own != 0) return $"an entry allows {AccountName(ca.SecurityIdentifier)} {RightNames(own, folder)} on {path}";
+            if (!includeInheritOnly || (!inheritOnly && (ca.AceFlags & (AceFlags.ContainerInherit | AceFlags.ObjectInherit)) == 0))
+                continue;
+            var toFolders = ca.AceFlags.HasFlag(AceFlags.ContainerInherit);
             // An object-inheritable entry that doesn't propagate reaches only files made directly in path.
-            if (!toFolders && r.PropagationFlags.HasFlag(PropagationFlags.NoPropagateInherit)) continue;
+            if (!toFolders && ca.AceFlags.HasFlag(AceFlags.NoPropagateInherit)) continue;
             var inherited = entry & (rights | (int)FileSystemRights.Delete) & (toFolders ? ~0 : ~deleteChild);
             if (inherited != 0)
-                return $"an entry allows {AccountName(r.IdentityReference)} {RightNames(inherited, toFolders)} on new {(toFolders ? "folders" : "files")} in {path}";
+                return $"an entry allows {AccountName(ca.SecurityIdentifier)} {RightNames(inherited, toFolders)} on new {(toFolders ? "folders" : "files")} in {path}";
         }
         return null;
     }
+
+    // Allow-type ACE types that GetAccessRules might not project; CommonAce.AccessAllowed (0x00)
+    // is handled by its own branch.
+    [SupportedOSPlatform("windows")]
+    private static bool IsAllowAceType(AceType type) => type is AceType.AccessAllowed
+        or AceType.AccessAllowedObject or AceType.AccessAllowedCallback
+        or AceType.AccessAllowedCallbackObject or AceType.AccessAllowedCompound;
 
     [SupportedOSPlatform("windows")]
     private static string AccountName(IdentityReference id)
