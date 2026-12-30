@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 
@@ -13,8 +14,18 @@ internal readonly record struct ProcResult(int ExitCode, string Stdout, string S
 
 internal static class Proc
 {
+    // How long output may stay open once its process has exited. What the process wrote is read
+    // within moments, so output still open after this is most likely held by something the process
+    // started, such as a daemon. Tests change it.
+    internal static TimeSpan DrainLimit { get; set; } = TimeSpan.FromSeconds(5);
+
+    // The programs already warned about: a host lists requests every minute, into a log that
+    // nothing rotates.
+    private static readonly ConcurrentDictionary<string, bool> LeftOpen = new();
+
     // Runs an executable with an empty stdin, capturing stdout/stderr. Never throws on
-    // non-zero exit. Once cancelled, it doesn't start, or is killed after `grace`.
+    // non-zero exit. Once cancelled, it doesn't start, or is killed after `grace`. Anything it
+    // leaves running delays the result by DrainLimit at most.
     public static async Task<ProcResult> RunAsync(
         string file, IReadOnlyList<string> args, CancellationToken ct = default, TimeSpan grace = default)
     {
@@ -30,18 +41,16 @@ internal static class Proc
 
         Log.Debugf("exec: {0} ({1} arguments; values omitted)", file, args.Count);
         using var p = new Process { StartInfo = psi };
-        var sb = new StringBuilder();
-        var eb = new StringBuilder();
-        p.OutputDataReceived += (_, e) => { if (e.Data is not null) sb.AppendLine(e.Data); };
-        p.ErrorDataReceived += (_, e) => { if (e.Data is not null) eb.AppendLine(e.Data); };
         ct.ThrowIfCancellationRequested();
         p.Start();
         // Give the child an empty stdin rather than ours: under `dtssh proxy`, ours is ssh's
         // connection, and a child that read it would take bytes meant for the SSH session.
         // Nothing run through here needs input; RunInteractiveAsync is for commands that do.
         p.StandardInput.Close();
-        p.BeginOutputReadLine();
-        p.BeginErrorReadLine();
+        // Not BeginOutputReadLine: with it, WaitForExitAsync waits for the output to end too, and
+        // an unfinished last line isn't passed on until then.
+        using var stdout = new Capture(p.StandardOutput);
+        using var stderr = new Capture(p.StandardError);
         try
         {
             try { await p.WaitForExitAsync(ct).ConfigureAwait(false); }
@@ -57,7 +66,82 @@ internal static class Proc
             await p.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
             throw;
         }
-        return new ProcResult(p.ExitCode, sb.ToString(), eb.ToString());
+        // Then wait for the output to end, within the limit. A cancel ends this wait too, except for
+        // a call with a grace: its caller needs the result, such as a new tunnel's ID.
+        try
+        {
+            await Task.WhenAll(stdout.Ended, stderr.Ended)
+                .WaitAsync(DrainLimit, grace == TimeSpan.Zero ? ct : CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            // Go on with what was read. All the process wrote was in the pipe before it exited.
+            WarnLeftOpen(file);
+        }
+        return new ProcResult(p.ExitCode, stdout.Text, stderr.Text);
+    }
+
+    private static void WarnLeftOpen(string file)
+    {
+        if (!LeftOpen.TryAdd(file, true)) return;
+        try
+        {
+            Console.Error.WriteLine($"dtssh: warning: {Path.GetFileName(file)} exited, but its output is still open, " +
+                $"probably in something it started; dtssh went on after {DrainLimit.TotalSeconds:0} seconds");
+        }
+        catch (IOException) { } // a full log mustn't cost the caller its result
+    }
+
+    // Reads a stream until it ends or this is disposed, even in the middle of a read.
+    private sealed class Capture : IDisposable
+    {
+        private readonly StreamReader stream;
+        private readonly MemoryStream bytes = new();
+        private readonly CancellationTokenSource stop = new();
+
+        public Capture(StreamReader stream)
+        {
+            this.stream = stream;
+            // On the pool, or a stream that always has more would keep the caller until it ran dry.
+            Ended = Task.Run(ReadAsync);
+        }
+
+        public Task Ended { get; }
+
+        // What came so far, line by line. Any line ending counts, and each line gets the platform's.
+        public string Text
+        {
+            get
+            {
+                string text;
+                lock (bytes) text = stream.CurrentEncoding.GetString(bytes.GetBuffer(), 0, (int)bytes.Length);
+                var lines = new StringBuilder();
+                for (var reader = new StringReader(text); reader.ReadLine() is { } line;) lines.AppendLine(line);
+                return lines.ToString();
+            }
+        }
+
+        public void Dispose()
+        {
+            // Closing the stream alone doesn't end a read on Windows.
+            stop.Cancel();
+            stream.Dispose();
+        }
+
+        private async Task ReadAsync()
+        {
+            var buffer = new byte[4096];
+            try
+            {
+                // Not through the StreamReader: after a read that fills its buffer, it can wait for the
+                // next one before it returns any of it.
+                int count;
+                while ((count = await stream.BaseStream.ReadAsync(buffer, stop.Token).ConfigureAwait(false)) > 0)
+                    lock (bytes) bytes.Write(buffer, 0, count);
+            }
+            // A broken pipe has ended, and once this is disposed, any error is just the read stopping.
+            catch (Exception e) when (e is IOException || stop.IsCancellationRequested) { }
+        }
     }
 
     // Runs an executable with inherited stdio (for interactive flows like login).

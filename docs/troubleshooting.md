@@ -62,6 +62,19 @@ manages, but `pair` and `remove` won't write through one. Set
 config, before any `Host *` defaults. Set the variable in your persistent user
 environment, because `dtssh proxy` reads it too.
 
+## A warning that a program's output is still open
+
+dtssh reads what some programs print, such as `devtunnel`. Once one has exited,
+dtssh waits up to 5 seconds for its output to end, then warns once and goes on
+with what it has. The output stays open while something the program left running
+still has it, such as a daemon started by a script that `DTSSH_DEVTUNNEL` names.
+dtssh stops reading then, so the daemon may fail if it prints anything later. To
+avoid both, redirect the daemon's output in that script:
+
+```bash
+my-daemon >/dev/null 2>&1 &
+```
+
 ## dtssh won't use the devtunnel CLI
 
 dtssh looks for `devtunnel` on `PATH`, in its own cache, in `~/bin` and, on

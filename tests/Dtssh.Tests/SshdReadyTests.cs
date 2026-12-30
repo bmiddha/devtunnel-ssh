@@ -63,6 +63,14 @@ public sealed class SshdReadyTests
         (await Proc.RunAsync("/bin/ps", ["-o", "stat=", "-p", pid.ToString()])).Stdout.Trim() is { Length: > 0 } stat &&
         stat[0] != 'Z';
 
+    private static async Task<string[]> RunningInGroupAsync(int group)
+    {
+        var ps = await Proc.RunAsync("/bin/ps", ["-A", "-o", "pgid=", "-o", "stat=", "-o", "command="]);
+        Assert.True(ps.Ok, ps.Stderr);
+        return ps.Stdout.Split('\n', StringSplitOptions.TrimEntries).Where(l =>
+            l.Split(' ', StringSplitOptions.RemoveEmptyEntries) is [var pgid, var stat, ..] && pgid == group.ToString() && stat[0] != 'Z').ToArray();
+    }
+
     [Theory]
     [InlineData(2)]
     [InlineData(15)]
@@ -140,18 +148,18 @@ public sealed class SshdReadyTests
                 await Task.Delay(50, timeout.Token);
             }
             Assert.True(group > 1);
+            Assert.NotEmpty(await RunningInGroupAsync(group));
             await cancel.CancelAsync().WaitAsync(TimeSpan.FromSeconds(5));
-            // Workers inherit the pipes, so a survivor also blocks completion.
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run.WaitAsync(TimeSpan.FromSeconds(15)));
+            // A cancelled run doesn't wait for what it started, so look for survivors.
+            Assert.Empty(await RunningInGroupAsync(group));
+            group = 0; // nothing left to clean up
             Assert.False(File.Exists(marker + ".escaped"), "a parent ran during shutdown");
         }
         finally
         {
-            if (!run.IsCompleted)
-            {
-                if (group > 1) kill(-group, 9);
-                else await cancel.CancelAsync().WaitAsync(TimeSpan.FromSeconds(5));
-            }
+            if (group > 1) kill(-group, 9);
+            else if (!run.IsCompleted) await cancel.CancelAsync().WaitAsync(TimeSpan.FromSeconds(5));
         }
     }
 
