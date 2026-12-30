@@ -879,6 +879,157 @@ public sealed class WindowsDirectoryTrustTests
         }
     }
 
+    // --- Raw object ACE tests: SDDL normalizes OA with no GUID to plain A, so these must be
+    // built in binary form to prove the bypass and the fix (#3). ---
+
+    // A no-GUID AccessAllowedObject ACE grants full access on NTFS and ReFS but is invisible to
+    // GetAccessRules.  UntrustedAccess must reject it.
+    [Fact]
+    public void AnObjectAceWithNoGuidForAnUntrustedSidIsRejected()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var everyone = new SecurityIdentifier(WellKnownSidType.WorldSid, null);
+        var acl = AclWithObjectAce(everyone, ObjectAceFlags.None, Guid.Empty, (int)FileSystemRights.FullControl);
+        Assert.Equal($"a non-standard access entry for {Name(WellKnownSidType.WorldSid)} on D:\\x",
+            Paths.UntrustedAccess(acl, Paths.WindowsWriteRights(ancestor: true), @"D:\x"));
+    }
+
+    // An ObjectAce with a GUID (object-type present) is also invisible to GetAccessRules and must
+    // be rejected for untrusted SIDs.
+    [Fact]
+    public void AnObjectAceWithAGuidForAnUntrustedSidIsRejected()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var everyone = new SecurityIdentifier(WellKnownSidType.WorldSid, null);
+        var acl = AclWithObjectAce(everyone, ObjectAceFlags.ObjectAceTypePresent,
+            Guid.NewGuid(), (int)FileSystemRights.FullControl);
+        Assert.Equal($"a non-standard access entry for {Name(WellKnownSidType.WorldSid)} on D:\\x",
+            Paths.UntrustedAccess(acl, Paths.WindowsWriteRights(ancestor: true), @"D:\x"));
+    }
+
+    // A trusted SID's ObjectAce is harmless and should not trigger a rejection.
+    [Fact]
+    public void AnObjectAceForATrustedSidIsAccepted()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+        var acl = AclWithObjectAce(system, ObjectAceFlags.None, Guid.Empty, (int)FileSystemRights.FullControl);
+        Assert.Null(Paths.UntrustedAccess(acl, Paths.WindowsWriteRights(ancestor: true), @"D:\x"));
+    }
+
+    // A CommonAce (plain allow) next to an ObjectAce: the CommonAce is checked normally, the
+    // ObjectAce for an untrusted SID is rejected.
+    [Fact]
+    public void ACommonAcePlusAnUntrustedObjectAceIsRejected()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var identity = WindowsIdentity.GetCurrent();
+        var me = identity.User!;
+        var everyone = new SecurityIdentifier(WellKnownSidType.WorldSid, null);
+        var dacl = new RawAcl(4, 3);
+        dacl.InsertAce(0, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed,
+            (int)FileSystemRights.FullControl, me, false, null));
+        dacl.InsertAce(1, new CommonAce(AceFlags.ObjectInherit | AceFlags.ContainerInherit,
+            AceQualifier.AccessAllowed, (int)FileSystemRights.FullControl,
+            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), false, null));
+        dacl.InsertAce(2, new ObjectAce(AceFlags.None, AceQualifier.AccessAllowed,
+            (int)FileSystemRights.FullControl, everyone, ObjectAceFlags.None, Guid.Empty, Guid.Empty, false, null));
+        var acl = DirAclFromRaw(me, dacl);
+        Assert.Equal($"a non-standard access entry for {Name(WellKnownSidType.WorldSid)} on D:\\x",
+            Paths.UntrustedAccess(acl, Paths.WindowsWriteRights(ancestor: true), @"D:\x"));
+    }
+
+    // A deny ObjectAce doesn't grant access and should be ignored.
+    [Fact]
+    public void ADenyObjectAceIsIgnored()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var identity = WindowsIdentity.GetCurrent();
+        var me = identity.User!;
+        var everyone = new SecurityIdentifier(WellKnownSidType.WorldSid, null);
+        var dacl = new RawAcl(4, 2);
+        dacl.InsertAce(0, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed,
+            (int)FileSystemRights.FullControl, me, false, null));
+        dacl.InsertAce(1, new ObjectAce(AceFlags.None, AceQualifier.AccessDenied,
+            (int)FileSystemRights.FullControl, everyone, ObjectAceFlags.None, Guid.Empty, Guid.Empty, false, null));
+        var acl = DirAclFromRaw(me, dacl);
+        Assert.Null(Paths.UntrustedAccess(acl, Paths.WindowsWriteRights(ancestor: true), @"D:\x"));
+    }
+
+    // An existing private directory checked with includeInheritOnly catches inherit-only entries
+    // that would let others write to new files, as DownloadAsync does for the bin directory.
+    [Fact]
+    public void AnExistingPrivateDirRefusesInheritableWrites()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var scope = new TestScope();
+        var dir = Directory.CreateDirectory(Path.Combine(scope.Root, "bin")).FullName;
+        // A protected ACL with the user's own access plus an inherit-only entry granting
+        // Authenticated Users full control, which new files and folders inside would inherit.
+        SetDacl(dir, $"D:PAI(A;;FA;;;{CurrentSid()})(A;OICIIO;FA;;;AU)");
+        // Without includeInheritOnly the directory itself passes (IO entries don't apply to it).
+        Assert.Null(Paths.WindowsPrivateDirProblem(dir));
+        // With includeInheritOnly the inheritable entries are caught.
+        var problem = Paths.WindowsPrivateDirProblem(dir, includeInheritOnly: true);
+        Assert.Contains(Name(WellKnownSidType.AuthenticatedUserSid), problem);
+        Assert.Contains("new folders in", problem);
+    }
+
+    // DownloadAsync passes includeInheritOnly: true on its post-creation check, so a bin
+    // directory with inheritable writes is refused before the lock or the downloader runs.
+    [Fact]
+    public async Task DownloadRefusesAnExistingBinWithInheritableWrites()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var scope = new TestScope();
+        var dir = Paths.BinDir();
+        Directory.CreateDirectory(dir);
+        SetDacl(dir, $"D:PAI(A;;FA;;;{CurrentSid()})(A;OICIIO;FA;;;AU)");
+        var e = await Assert.ThrowsAsync<DtsshException>(() =>
+            DevtunnelCli.DownloadAsync(download: (_, _, _) => throw new InvalidOperationException("must not download")));
+        Assert.Contains(Name(WellKnownSidType.AuthenticatedUserSid), e.Message);
+    }
+
+    // Builds a DirectorySecurity from a RawAcl with an ObjectAce for the given SID, alongside the
+    // base entries that every test needs (owner as current user, plus SYSTEM and Administrators).
+    // The ACE is built in binary form: SDDL normalizes a no-GUID OA into a plain A.
+    [SupportedOSPlatform("windows")]
+    private static DirectorySecurity AclWithObjectAce(SecurityIdentifier sid, ObjectAceFlags flags,
+        Guid objectType, int accessMask)
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var me = identity.User!;
+        var dacl = new RawAcl(4, 3);
+        dacl.InsertAce(0, new CommonAce(AceFlags.None, AceQualifier.AccessAllowed,
+            (int)FileSystemRights.FullControl, me, false, null));
+        dacl.InsertAce(1, new CommonAce(AceFlags.ObjectInherit | AceFlags.ContainerInherit,
+            AceQualifier.AccessAllowed, (int)FileSystemRights.FullControl,
+            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), false, null));
+        dacl.InsertAce(2, new ObjectAce(AceFlags.None, AceQualifier.AccessAllowed,
+            accessMask, sid, flags, objectType, Guid.Empty, false, null));
+        return DirAclFromRaw(me, dacl);
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static DirectorySecurity DirAclFromRaw(SecurityIdentifier owner, RawAcl dacl)
+    {
+        var sd = new RawSecurityDescriptor(
+            ControlFlags.DiscretionaryAclPresent | ControlFlags.DiscretionaryAclProtected,
+            owner, null, null, dacl);
+        var bytes = new byte[sd.BinaryLength];
+        sd.GetBinaryForm(bytes, 0);
+        var acl = new DirectorySecurity();
+        acl.SetSecurityDescriptorBinaryForm(bytes, AccessControlSections.Access | AccessControlSections.Owner);
+        return acl;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static string CurrentSid()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        return identity.User!.Value;
+    }
+
     // A drive's root as its volume GUID path, such as \\?\Volume{...}\.
     [SupportedOSPlatform("windows")]
     private static string VolumeGuidPath(string root)

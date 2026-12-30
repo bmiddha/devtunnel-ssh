@@ -184,7 +184,7 @@ internal static class DevtunnelCli
         Paths.EnsureDir(dir);
         if (OperatingSystem.IsWindows())
         {
-            if (Paths.WindowsPrivateDirProblem(dir) is { } made) throw UnsafeBinDir(made);
+            if (Paths.WindowsPrivateDirProblem(dir, includeInheritOnly: true) is { } made) throw UnsafeBinDir(made);
         }
         else if (!Paths.IsPrivateDir(dir)) throw UnsafeBinDir();
         var dest = ManagedPath();
