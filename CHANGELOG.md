@@ -3,6 +3,26 @@
 All notable changes to this project are documented here. This file is generated
 from [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org).
+## [0.4.2] ([compare](https://github.com/bmiddha/devtunnel-ssh/compare/v0.4.1...v0.4.2)) - 2026-12-31
+
+### 🐛 Bug Fixes
+
+- *(service)* Finish a Linux uninstall before stopping the host ([953bbc6](https://github.com/bmiddha/devtunnel-ssh/commit/953bbc64043e39260f88e1b63508958e14202bf7))
+- *(host)* Let a stop cancel a host that is still starting ([db5aa9e](https://github.com/bmiddha/devtunnel-ssh/commit/db5aa9e48c0385f13bf41052a54c88cf69a8a3a0))
+- *(cli)* Clarify approval, discovery and connection messages ([f9d2691](https://github.com/bmiddha/devtunnel-ssh/commit/f9d269101c60f1dbddf40d2570fc01a16f2c947c))
+- *(cli)* Don't hang when devtunnel leaves a process running ([9e05f03](https://github.com/bmiddha/devtunnel-ssh/commit/9e05f03c9a32d404b3ecfc7d5296e8d163e940fd))
+- *(cli)* Walk the raw DACL and check inheritable entries in private directories ([0a4b8de](https://github.com/bmiddha/devtunnel-ssh/commit/0a4b8de87db358baa0e3137a6cc40bb52b7f5c95))
+- *(installer)* Replace dtssh.exe in one step on Windows ([cebfa13](https://github.com/bmiddha/devtunnel-ssh/commit/cebfa13b61526bd7a0ac118660a0c7dcc0c1eef6))
+
+### 🚜 Refactor
+
+- *(cli)* Share one volume-root probe between Windows trust checks ([5b70f48](https://github.com/bmiddha/devtunnel-ssh/commit/5b70f48daa202b7ada59cba1aa2ec6d8300cc3a8))
+
+### 📚 Documentation
+
+- Clarify approval, upgrading, testing and the quickstart ([2b0330c](https://github.com/bmiddha/devtunnel-ssh/commit/2b0330c5b8f22528c4ece1fa4d7246610e2ad525))
+
+
 ## [0.4.1] ([compare](https://github.com/bmiddha/devtunnel-ssh/compare/v0.4.0...v0.4.1)) - 2026-12-18
 
 ### 🐛 Bug Fixes
