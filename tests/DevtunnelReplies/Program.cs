@@ -168,23 +168,100 @@ internal static class Program
                 Ensure(id == TunnelId, $"created \"{id}\"");
                 Warned(errors, BannerWarning);
             }),
-            ("text-after-reply", async () =>
+            ("secret-before-token", async () =>
             {
+                const string secretLine = "Authorization: tunnel extra-secret-line";
+                var token = "";
+                var errors = await WithReply(replyPath, secretLine + "\r\n" + TokenReply,
+                    async () => token = await DevtunnelCli.IssueTokenAsync(TunnelId, "connect"));
+                Ensure(token == Token, $"got token \"{token}\"");
+                Ensure(!errors.Contains("extra-secret-line", StringComparison.Ordinal),
+                    "the warning quoted the extra line");
+                Ensure(!errors.Contains(Token, StringComparison.Ordinal), "the warning quoted the token");
+                Warned(errors,
+                    "dtssh: warning: skipped 1 line that devtunnel printed with its JSON reply");
+            }),
+            ("banner-and-secret-with-token", async () =>
+            {
+                const string secretLine = "Authorization: tunnel extra-secret-line";
+                var token = "";
+                var errors = await WithReply(replyPath, Banner + TokenReply + secretLine + "\r\n",
+                    async () => token = await DevtunnelCli.IssueTokenAsync(TunnelId, "connect"));
+                Ensure(token == Token, $"got token \"{token}\"");
+                Ensure(!errors.Contains("extra-secret-line", StringComparison.Ordinal),
+                    "the warning quoted the trailing line");
+                Ensure(!errors.Contains(Token, StringComparison.Ordinal), "the warning quoted the token");
+                Warned(errors,
+                    "dtssh: warning: skipped 8 lines that devtunnel printed with its JSON reply, " +
+                    "starting \"Welcome to dev tunnels!\"");
+            }),
+            ("banner-prefix-with-token", async () =>
+            {
+                const string lookalike = "Welcome to dev tunnels! extra-secret-line";
+                var token = "";
+                var errors = await WithReply(replyPath, lookalike + "\r\n" + TokenReply,
+                    async () => token = await DevtunnelCli.IssueTokenAsync(TunnelId, "connect"));
+                Ensure(token == Token, $"got token \"{token}\"");
+                Ensure(!errors.Contains("extra-secret-line", StringComparison.Ordinal),
+                    "the warning quoted the lookalike banner line");
+                Warned(errors,
+                    "dtssh: warning: skipped 1 line that devtunnel printed with its JSON reply");
+            }),
+            ("text-after-show", async () =>
+            {
+                const string extraLine = "Some text after the reply";
                 CliTunnel? tunnel = null;
-                var errors = await WithReply(replyPath, ShowReply + "Some text after the reply\r\n",
+                var errors = await WithReply(replyPath, ShowReply + extraLine + "\r\n",
                     async () => tunnel = await DevtunnelCli.ShowAsync(TunnelId));
                 Ensure(tunnel?.TunnelId == TunnelId, "show lost the tunnel");
+                Ensure(!errors.Contains(extraLine, StringComparison.Ordinal),
+                    "the warning quoted the extra line");
+                Warned(errors,
+                    "dtssh: warning: skipped 1 line that devtunnel printed with its JSON reply");
+            }),
+            ("text-after-show-required", async () =>
+            {
+                const string extraLine = "legacy-seed-fragment";
+                CliTunnel? tunnel = null;
+                var errors = await WithReply(replyPath, ShowReply + extraLine + "\r\n",
+                    async () => tunnel = await DevtunnelCli.ShowRequiredAsync(TunnelId));
+                Ensure(tunnel?.TunnelId == TunnelId, "show lost the tunnel");
+                Ensure(!errors.Contains(extraLine, StringComparison.Ordinal),
+                    "the warning quoted the extra line");
+                Warned(errors,
+                    "dtssh: warning: skipped 1 line that devtunnel printed with its JSON reply");
+            }),
+            ("text-after-list", async () =>
+            {
+                const string extraLine = "legacy-seed-fragment";
+                DevtunnelCli.Listing? listing = null;
+                var errors = await WithReply(replyPath, ListReply + extraLine + "\r\n",
+                    async () => listing = await DevtunnelCli.ListWithStatusAsync("dtssh", default));
+                Ensure(listing is { Complete: false } &&
+                    listing.Tunnels.Select(t => t.TunnelId).SequenceEqual([TunnelId, OtherTunnelId]),
+                    "list recovery lost tunnels or marked list complete");
+                Ensure(!errors.Contains(extraLine, StringComparison.Ordinal),
+                    "the warning quoted the extra line");
+                Warned(errors,
+                    "dtssh: warning: skipped 1 line that devtunnel printed with its JSON reply");
+            }),
+            ("text-after-create", async () =>
+            {
+                var id = "";
+                var errors = await WithReply(replyPath, ShowReply + "Some text after the reply\r\n",
+                    async () => id = await DevtunnelCli.CreateAsync(2222, null, ["dtssh"], "test host"));
+                Ensure(id == TunnelId, $"created \"{id}\"");
                 Warned(errors,
                     "dtssh: warning: skipped 1 line that devtunnel printed with its JSON reply, " +
                     "starting \"Some text after the reply\"");
             }),
             // Text after the reply can end in a bracket, too.
-            ("bracket-after-reply", async () =>
+            ("bracket-after-create", async () =>
             {
-                CliTunnel? tunnel = null;
+                var id = "";
                 var errors = await WithReply(replyPath, ShowReply + "Some text after the reply ]\r\n",
-                    async () => tunnel = await DevtunnelCli.ShowAsync(TunnelId));
-                Ensure(tunnel?.TunnelId == TunnelId, "show lost the tunnel");
+                    async () => id = await DevtunnelCli.CreateAsync(2222, null, ["dtssh"], "test host"));
+                Ensure(id == TunnelId, $"created \"{id}\"");
                 Warned(errors,
                     "dtssh: warning: skipped 1 line that devtunnel printed with its JSON reply, " +
                     "starting \"Some text after the reply ]\"");

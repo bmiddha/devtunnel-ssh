@@ -421,7 +421,7 @@ internal static class DevtunnelCli
         SshInput.TunnelId(tunnelId);
         var r = await Proc.RunAsync(binary ?? Binary(), new[] { "show", tunnelId, "-j" }, ct).ConfigureAwait(false);
         if (!r.Ok) throw new DtsshException($"could not look up tunnel {tunnelId}{Detail(r)}; check your account and connection");
-        var tunnel = ParseTunnel(r.Stdout) ?? ParseSkippingText(r.Stdout, ParseTunnel, redact: true)
+        var tunnel = ParseTunnel(r.Stdout) ?? ParseSkippingText(r.Stdout, ParseTunnel)
             ?? throw new DtsshException($"could not parse tunnel details for {tunnelId}");
         SshInput.TunnelId(FullId(tunnel));
         return tunnel;
@@ -475,13 +475,13 @@ internal static class DevtunnelCli
         if (start > 0 && trimmed.StartsWith("Welcome to dev tunnels!", StringComparison.Ordinal) &&
             trimmed[..start].TrimEnd().EndsWith("https://aka.ms/devtunnels/docs", StringComparison.Ordinal))
         {
-            WarnSkipped(trimmed[..start].Split('\n'), redact: true);
+            WarnSkipped(trimmed[..start].Split('\n'));
             trimmed = trimmed[start..];
         }
         try { return ParseList(trimmed); }
         catch (JsonException)
         {
-            var reply = ParseSkippingText(trimmed, ParseList, redact: true)
+            var reply = ParseSkippingText(trimmed, ParseList)
                 ?? throw new DtsshException("parse devtunnel list output: invalid JSON");
             // A recovered fragment can confirm a match, never an absence.
             return reply with { Complete = false };
@@ -573,7 +573,7 @@ internal static class DevtunnelCli
 
         var r = await Proc.RunAsync(Binary(), args, ct, CreateGrace).ConfigureAwait(false);
         if (!r.Ok) throw new DtsshException($"could not create a tunnel{Detail(r)}");
-        var t = ParseTunnel(r.Stdout) ?? ParseSkippingText(r.Stdout, ParseTunnel)
+        var t = ParseTunnel(r.Stdout) ?? ParseSkippingText(r.Stdout, ParseTunnel, redact: false)
             ?? throw new DtsshException("could not parse created tunnel id");
         var id = FullId(t);
         SshInput.TunnelId(id);
@@ -623,9 +623,10 @@ internal static class DevtunnelCli
     // devtunnel prints a first-run banner on stdout before a -j reply when its settings file is
     // missing or from another version (deleting the tunnel it last used deletes that file). If
     // the reply doesn't parse whole, parse one JSON value from each line that opens an object or
-    // array until one succeeds, and warn about the skipped lines without quoting the JSON, which
-    // can hold an access token.
-    private static T? ParseSkippingText<T>(string stdout, Func<string, T?> parse, bool redact = false) where T : class
+    // array until one succeeds, and warn about the skipped lines without quoting the parsed JSON
+    // or any non-banner line unless the caller opts out, since token, show and list stdout can
+    // hold tokens or legacy pairing data.
+    private static T? ParseSkippingText<T>(string stdout, Func<string, T?> parse, bool redact = true) where T : class
     {
         var lines = stdout.Split('\n');
         for (var start = 0; start < lines.Length; start++)
@@ -654,7 +655,7 @@ internal static class DevtunnelCli
         return null;
     }
 
-    private static void WarnSkipped(IEnumerable<string> lines, bool redact)
+    private static void WarnSkipped(IEnumerable<string> lines, bool redact = true)
     {
         var skipped = lines.Select(l => l.Trim()).Where(l => l.Length > 0).ToList();
         if (skipped.Count > 0)
