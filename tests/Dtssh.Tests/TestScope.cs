@@ -115,9 +115,10 @@ internal sealed class TestScope : IDisposable
         state.Save(StatePath);
     }
 
-    // The fake CLI's calls so far, by operation name.
+    // The fake CLI's calls so far, by operation name. It may be logging another.
     public List<string> Calls() => File.Exists(LogPath)
-        ? File.ReadAllLines(LogPath).Select(l => System.Text.Json.JsonDocument.Parse(l).RootElement[0].GetString()!).ToList()
+        ? HostStartupTests.ReadShared(LogPath).Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(l => System.Text.Json.JsonDocument.Parse(l).RootElement[0].GetString()!).ToList()
         : new List<string>();
 
     // Points in-process dtssh code at the fake CLI, as a child dtssh gets from Run, for code
@@ -125,7 +126,7 @@ internal sealed class TestScope : IDisposable
     // Restores the environment when disposed.
     public IDisposable InProcess(string role)
     {
-        var names = new[] { "DTSSH_DEVTUNNEL", "DTSSH_FAKE_STATE", "DTSSH_FAKE_LOG", "DTSSH_FAKE_FAIL" };
+        var names = new[] { "DTSSH_DEVTUNNEL", "DTSSH_FAKE_STATE", "DTSSH_FAKE_LOG", "DTSSH_FAKE_FAIL", "DTSSH_FAKE_HOLD", "DTSSH_FAKE_TOKEN" };
         var old = names.ToDictionary(n => n, Environment.GetEnvironmentVariable);
         UseRole(role);
         Environment.SetEnvironmentVariable("DTSSH_DEVTUNNEL", CliPath);

@@ -131,14 +131,15 @@ internal static class HostCommand
         var relayHost = await Relay.HostAsync(mgmt, tunnel, effTunnelId, meta.Port, trace, cts.Token).ConfigureAwait(false);
         Log.Debugf("host: tunnel ready, id={0}", effTunnelId);
 
-        PrintBanner(effTunnelId, meta, approval);
+        // If another host has displaced it already, it only says that, since no client can reach it.
+        if (!relayHost.Displaced) PrintBanner(effTunnelId, meta, approval);
 
         // Automatic approval runs beside the relay and stops with it.
         var approvals = StartApprovals(approval, AutoApproval.Interval, cts.Token);
 
         // A stop signal exits 0. Any other end is a failure, so a service manager restarts the host.
         var stopping = await HostShutdown.WaitForShutdownAsync(
-            relayHost.WaitForConnectionAndDisposeAsync, cts).ConfigureAwait(false);
+            (_, stop) => relayHost.StayConnectedAndDisposeAsync(stop), cts).ConfigureAwait(false);
         try
         {
             cts.Cancel();
@@ -157,16 +158,11 @@ internal static class HostCommand
             ? Task.Run(() => new AutoApproval(log).RunAsync(interval, ct))
             : Task.CompletedTask;
 
-    // Waits for a stop signal or for ct (also cancelled when sshd exits), then disposes the relay
-    // host. Until then the relay host reconnects on its own.
-    private static async Task WaitForConnectionAndDisposeAsync(
-        this Microsoft.DevTunnels.Connections.TunnelRelayTunnelHost host, Task stop, CancellationToken ct)
+    // Until ct, which a stop signal or sshd's exit cancels.
+    internal static async Task StayConnectedAndDisposeAsync(this RelayHost host, CancellationToken ct)
     {
         await using (host)
-        {
-            var cancel = Task.Delay(Timeout.Infinite, ct);
-            await Task.WhenAny(stop, cancel).ConfigureAwait(false);
-        }
+            await host.StayConnectedAsync(ct).ConfigureAwait(false);
     }
 
     // A tunnel being reused must still exist and carry this host's metadata. A service's

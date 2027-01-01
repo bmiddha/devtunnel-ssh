@@ -87,14 +87,13 @@ internal static class Relay
     }
 
     // Authorized by the host-scoped token alone. Only sshPort is forwarded, to the same
-    // loopback port; expiring tokens are re-minted through OnRefreshToken.
-    public static async Task<TunnelRelayTunnelHost> HostAsync(
+    // loopback port.
+    public static async Task<RelayHost> HostAsync(
         TunnelManagementClient mgmt, Tunnel tunnel, string tunnelId, int sshPort,
         TraceSource trace, CancellationToken ct)
     {
         ValidateHostedPorts(tunnel, sshPort);
-        var host = new TunnelRelayTunnelHost(mgmt, trace);
-        host.RefreshingTunnelAccessToken += (_, e) => OnRefreshToken(e, tunnelId);
+        var host = new RelayHost(mgmt, tunnel, tunnelId, trace);
         host.ForwardedPortConnecting += (_, e) =>
         {
             // Service-side port changes must not expand this host's local ingress.
@@ -104,11 +103,9 @@ internal static class Relay
                 e.TransformTask = Task.FromResult<Stream?>(null);
             }
         };
-        var options = new TunnelConnectionOptions { EnableReconnect = true };
         try
         {
-            // The SDK ignores ct while the relay accepts the port; disposing the host ends that wait.
-            await host.ConnectAsync(tunnel, options, ct).WaitAsync(ct).ConfigureAwait(false);
+            await host.ConnectAsync(ct).ConfigureAwait(false);
             return host;
         }
         catch
@@ -128,7 +125,8 @@ internal static class Relay
             throw new DtsshException("the configured SSH port must use auto, tcp or ssh");
     }
 
-    // Returning null keeps the SDK's current token; it retries later.
+    // Renews a client's token; RelayHost renews a host's. After a null, the DevTunnels SDK tries once
+    // with no token at all, which the relay refuses, and then gives up.
     public static void OnRefreshToken(RefreshingTunnelAccessTokenEventArgs e, string tunnelId)
     {
         var scope = e.TunnelAccessScope;

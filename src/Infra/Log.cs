@@ -21,11 +21,18 @@ internal static class Log
         lock (gate)
         {
             var ts = DateTime.Now.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture);
-            Console.Error.WriteLine($"[dtssh debug {ts}] {message}");
+            Write($"[dtssh debug {ts}] {message}");
         }
     }
 
     public static void Debugf(string format, params object?[] args) => Debug(string.Format(format, args));
 
-    public static void Info(string message) => Console.Error.WriteLine($"dtssh: {message}");
+    public static void Info(string message) => Write($"dtssh: {message}");
+
+    // A log that can't be written, as on a full disk, mustn't end a host.
+    private static void Write(string line)
+    {
+        try { Console.Error.WriteLine(line); }
+        catch (IOException) { }
+    }
 }

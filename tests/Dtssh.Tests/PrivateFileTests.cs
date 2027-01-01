@@ -571,6 +571,33 @@ public sealed class PrivateFileTests
         Assert.Equal(1, cli.Calls);
     }
 
+    [Fact]
+    public async Task ACliThatHangsOnItsFirstRunIsInstalledAllTheSame()
+    {
+        using var scope = new TestScope();
+        using var inProcess = scope.InProcess("host");
+        var cli = new FakeDownload(scope);
+        // A real CLI is one file, but the fake one needs those beside it.
+        PrivateFiles.EnsureDirectory(Paths.BinDir());
+        foreach (var file in Directory.GetFiles(Path.GetDirectoryName(scope.CliPath)!))
+            if (file != scope.CliPath) File.Copy(file, Path.Combine(Paths.BinDir(), Path.GetFileName(file)));
+        Environment.SetEnvironmentVariable("DTSSH_FAKE_HOLD", "--version");
+        var limit = DevtunnelCli.FirstRunLimit;
+        DevtunnelCli.FirstRunLimit = TimeSpan.FromSeconds(5);
+        var install = DevtunnelCli.DownloadAsync(download: cli.Copy, expectedSha256: cli.Sha256);
+        try
+        {
+            await HostStartupTests.AppearsAsync(scope.LogPath + ".held");
+            Assert.Equal(DevtunnelCli.ManagedPath(), await install.WaitAsync(TimeSpan.FromSeconds(20)));
+        }
+        finally
+        {
+            DevtunnelCli.FirstRunLimit = limit;
+            File.WriteAllText(scope.LogPath + ".go", ""); // ends the CLI if the limit didn't
+            await Task.WhenAny(install);
+        }
+    }
+
     private sealed class FakeDownload
     {
         private readonly byte[] _bytes;
