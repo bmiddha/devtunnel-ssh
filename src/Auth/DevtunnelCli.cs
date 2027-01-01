@@ -161,6 +161,9 @@ internal static class DevtunnelCli
         return await DownloadAsync(ct, download, replace: false, expectedSha256).ConfigureAwait(false);
     }
 
+    // Tests shorten this.
+    internal static TimeSpan FirstRunLimit { get; set; } = TimeSpan.FromMinutes(1);
+
     // Without replace, keeps a trusted copy that another process installed meanwhile.
     internal static async Task<string> DownloadAsync(CancellationToken ct = default,
         Func<string, Stream, CancellationToken, Task>? download = null, bool replace = true, string? expectedSha256 = null)
@@ -230,7 +233,10 @@ internal static class DevtunnelCli
             if (TrustedBinary(dest, out var installed) is null) throw UnsafeBinDir(installed);
 
             // A new CLI prints a first-run banner on stdout; run it once so the first -j reply is clean.
-            try { await Proc.RunAsync(dest, new[] { "--version" }, ct).ConfigureAwait(false); } catch { }
+            // If it hung, a host that waits for a token would stay unreachable for good.
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            limit.CancelAfter(FirstRunLimit);
+            try { await Proc.RunAsync(dest, new[] { "--version" }, limit.Token).ConfigureAwait(false); } catch { }
         }
         catch (Exception e) when (e is HttpRequestException or IOException or InvalidDataException ||
                                   e is OperationCanceledException && !ct.IsCancellationRequested)
@@ -665,15 +671,17 @@ internal static class DevtunnelCli
                 (redact && skipped[0] != "Welcome to dev tunnels!" ? "" : $", starting \"{skipped[0]}\""));
     }
 
-    // The CLI's stderr from a failed call as ": <text>", or "". It comes from the CLI and the
-    // service, so it's flattened to one line without control or format characters and capped at
-    // 500 characters: room for the CLI's usual short errors, but not for a stack trace that would
-    // flood a host's log.
-    internal static string Detail(ProcResult r)
+    // The CLI's stderr from a failed call as ": <text>", or "".
+    internal static string Detail(ProcResult r) => OneLine(r.Stderr) is { Length: > 0 } line ? ": " + line : "";
+
+    // Text from the CLI or the service, flattened to one line without control or format characters
+    // and capped at 500 characters: room for the usual short errors, but not for a stack trace that
+    // would flood a host's log.
+    internal static string OneLine(string from)
     {
         const int max = 500;
         var text = new StringBuilder();
-        foreach (var c in r.Stderr)
+        foreach (var c in from)
         {
             if (char.IsWhiteSpace(c) || char.GetUnicodeCategory(c) is UnicodeCategory.Control or UnicodeCategory.Format)
             {
@@ -682,8 +690,7 @@ internal static class DevtunnelCli
             else text.Append(c);
         }
         var line = text.ToString().TrimEnd();
-        if (line.Length > max) line = line[..(char.IsHighSurrogate(line[max - 1]) ? max - 1 : max)] + "...";
-        return line.Length == 0 ? "" : ": " + line;
+        return line.Length <= max ? line : line[..(char.IsHighSurrogate(line[max - 1]) ? max - 1 : max)] + "...";
     }
 }
 

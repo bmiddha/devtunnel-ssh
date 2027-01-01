@@ -1,11 +1,7 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
-using System.Net.Http.Headers;
 using System.Net.Sockets;
-using System.Net.WebSockets;
 using System.Runtime.InteropServices;
-using System.Text;
 using Dtssh.Auth;
 using Dtssh.Commands;
 using Dtssh.Connections;
@@ -13,10 +9,6 @@ using Dtssh.Infra;
 using Dtssh.Service;
 using Dtssh.Ssh;
 using FakeDevtunnel;
-using Microsoft.DevTunnels.Contracts;
-using Microsoft.DevTunnels.Management;
-using Microsoft.DevTunnels.Ssh;
-using Microsoft.DevTunnels.Ssh.Algorithms;
 using Microsoft.DevTunnels.Ssh.Messages;
 
 namespace Dtssh.Tests;
@@ -157,67 +149,26 @@ public sealed class HostStartupTests
         }
     }
 
-    // The relay's answer to the host's port is the connect's last step, and the SDK waits for it
-    // without the token. This service and relay, on loopback, never give one.
+    // The relay's answer to the host's port is the connect's last step, and the DevTunnels SDK waits
+    // for it without the token. This relay never gives one.
     [Fact]
     public async Task AStopEndsAConnectTheRelayNeverFinishes()
     {
-        var url = $"127.0.0.1:{FreePort()}/";
-        using var http = new HttpListener { Prefixes = { "http://" + url } };
-        http.Start();
-        var calls = new ConcurrentQueue<string>();
+        using var relay = new StandInRelay();
         var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var serving = ServeAsync();
-        await using var mgmt = new TunnelManagementClient(new ProductInfoHeaderValue("test", "1"),
-            () => Task.FromResult<AuthenticationHeaderValue?>(null), new Uri("http://" + url), null, ManagementApiVersions.Version20230927Preview);
-        var tunnel = new Tunnel
+        relay.Forward = () =>
         {
-            TunnelId = "host-one", ClusterId = "local", Ports = [new TunnelPort { PortNumber = 2222 }],
-            AccessTokens = new Dictionary<string, string> { [TunnelAccessScopes.Host] = "a.b.c" },
+            waiting.TrySetResult();
+            return new TaskCompletionSource<SshMessage>().Task;
         };
+        await using var mgmt = relay.Service();
         using var stop = new CancellationTokenSource();
-        var connect = Relay.HostAsync(mgmt, tunnel, "host-one.local", 2222, Relay.Trace(), stop.Token);
+        var connect = Relay.HostAsync(mgmt, StandInRelay.Tunnel("a.b.c"), "host-one.local", 2222, Relay.Trace(), stop.Token);
         await waiting.Task.WaitAsync(TimeSpan.FromSeconds(20));
         stop.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connect.WaitAsync(TimeSpan.FromSeconds(10)));
         // The stopped host also takes back the endpoint it registered.
-        Assert.Equal(["PUT", "tcpip-forward", "DELETE"], calls);
-        http.Stop();
-        await serving.WaitAsync(TimeSpan.FromSeconds(10));
-
-        async Task ServeAsync()
-        {
-            SshServerSession? relay = null;
-            try
-            {
-                while (true)
-                {
-                    var context = await http.GetContextAsync();
-                    if (context.Request.IsWebSocketRequest)
-                    {
-                        var socket = (await context.AcceptWebSocketAsync("tunnel-relay-host-v2-dev")).WebSocket;
-                        var config = new SshSessionConfiguration();
-                        config.KeyExchangeAlgorithms.Add(SshAlgorithms.KeyExchange.None);
-                        relay = new SshServerSession(config, new TraceSource("relay"));
-                        relay.Request += (_, e) =>
-                        {
-                            calls.Enqueue(e.RequestType);
-                            e.ResponseTask = new TaskCompletionSource<SshMessage>().Task;
-                            waiting.TrySetResult();
-                        };
-                        _ = relay.ConnectAsync(WebSocketStream.Create(socket, WebSocketMessageType.Binary, ownsWebSocket: true));
-                        continue;
-                    }
-                    calls.Enqueue(context.Request.HttpMethod);
-                    context.Response.ContentType = "application/json";
-                    await context.Response.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(context.Request.HttpMethod == "PUT"
-                        ? $$"""{"id":"relay","hostId":"test","connectionMode":"TunnelRelay","hostRelayUri":"ws://{{url}}relay"}""" : "true"));
-                    context.Response.Close();
-                }
-            }
-            catch (Exception e) when (e is HttpListenerException or ObjectDisposedException) { } // http has stopped
-            finally { relay?.Dispose(); }
-        }
+        Assert.Equal(["PUT a.b.c", "a.b.c 101", "tcpip-forward", "DELETE a.b.c"], relay.Calls);
     }
 
     private static string[] HostArgs(int port) => ["--port", port.ToString(), "--alias", "dt-test", "--approval", "manual"];
@@ -270,14 +221,14 @@ public sealed class HostStartupTests
     }
 
     // For a file that appears whole.
-    private static async Task<string> TextOfAsync(string path)
+    internal static async Task<string> TextOfAsync(string path)
     {
         await AppearsAsync(path);
         return ReadShared(path);
     }
 
     // The whole file, shared with whoever is still writing or renaming it.
-    private static string ReadShared(string path)
+    internal static string ReadShared(string path)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         return new StreamReader(stream).ReadToEnd();

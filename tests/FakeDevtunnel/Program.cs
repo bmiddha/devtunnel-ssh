@@ -106,9 +106,10 @@ internal static class Program
             return Fail("fake service is not configured");
         AppendLog(log, JsonSerializer.Serialize(args, FakeJson.Default.StringArray) + "\n");
         LeaveBehind(args[0], log);
-        // Lets tests make chosen operations fail, as when signed out or offline.
+        // Lets tests make chosen operations fail, as when signed out or offline. The service gives each of
+        // its errors an ID of its own.
         if ((Environment.GetEnvironmentVariable("DTSSH_FAKE_FAIL") ?? "").Split(',').Contains(args[0]))
-            return Fail("simulated failure: " + args[0]);
+            return Fail("simulated failure: " + args[0] + (args[0] == "token" ? $"\nRequest ID: {Guid.NewGuid()}" : ""));
         var state = SimulationState.Load(path);
         var id = args.Length > 1 ? args[1] : "";
         var tunnel = state.Tunnels.FirstOrDefault(t => t.TunnelId == id);
@@ -152,6 +153,11 @@ internal static class Program
                 return 0;
             case "port":
                 return 0;
+            // Refused unless a test asks for it, since a host with a token goes on to the real service.
+            case "token" when Environment.GetEnvironmentVariable("DTSSH_FAKE_TOKEN") is { Length: > 0 } token:
+                Hold("token");
+                Console.WriteLine($$"""{"tunnelId":"{{id}}","token":"{{token}}"}""");
+                return 0;
             default:
                 Hold(args[0]);
                 return Fail("fake service refuses this operation: " + args[0]);
@@ -176,7 +182,7 @@ internal static class Program
         if (Environment.GetEnvironmentVariable("DTSSH_FAKE_HOLD") != call) return;
         var log = Environment.GetEnvironmentVariable("DTSSH_FAKE_LOG");
         File.WriteAllText(log + ".pid", Environment.ProcessId.ToString());
-        File.Move(log + ".pid", log + ".held");
+        File.Move(log + ".pid", log + ".held", overwrite: true);
         for (var i = 0; i < 1200 && !File.Exists(log + ".go"); i++) Thread.Sleep(50);
     }
 

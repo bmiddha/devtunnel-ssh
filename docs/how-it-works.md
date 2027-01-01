@@ -14,6 +14,13 @@ SSH banner. If `sshd` exits, dtssh stops the relay. On Linux, stopping an
 interactive host also ends processes started in its SSH sessions, including
 `tmux` and `nohup` jobs.
 
+If the relay connection ends, dtssh connects again by itself, with a new token
+if the relay refuses the old one, and keeps trying until it succeeds. An open
+SSH session usually picks up where it left off if that takes no more than a
+minute or so. Only one host at a time can serve a tunnel: the last one to
+connect. A host that loses its tunnel to another one keeps running but leaves
+the tunnel alone, so that the two don't keep taking it from each other.
+
 Every client reaches `sshd` from loopback, so dtssh exempts loopback from
 OpenSSH's per-source penalties (OpenSSH 9.8 and later). Otherwise a few failed
 logins from one client, or from anyone who can connect to the tunnel, would

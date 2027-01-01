@@ -14,6 +14,19 @@ requests within about a minute of `dtssh discover`. A host started with
 `--approval manual` needs `dtssh approve`; see
 [host-approved mode](trust.md#host-approved-mode).
 
+## A host is running, but nothing can reach it
+
+Check what the host printed. For a service, run `dtssh service logs`.
+
+- **`another host took over tunnel`:** something else, such as
+  `devtunnel host`, connected to the relay for the same tunnel. Stop it, then
+  restart this host.
+- **`couldn't reconnect to the relay, still trying`**, or right after a start,
+  **`clients may not be able to connect, still trying`:** the rest of the line
+  says why. The host keeps trying, about once a minute after a while, so a
+  problem with the service or the network passes without a restart. If it can't
+  get a token, sign in again with `dtssh login`.
+
 ## A host got a new tunnel
 
 Run `dtssh discover`. It moves the alias to the new tunnel if the host key is
