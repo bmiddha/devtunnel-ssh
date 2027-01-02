@@ -24,6 +24,7 @@ internal sealed class StandInRelay : IDisposable
     private readonly ConcurrentBag<TcpClient> clients = [];
     private readonly string url;
     private volatile TcpClient? live;
+    private volatile Line? line;
     private volatile SshServerSession? session;
 
     public StandInRelay()
@@ -40,6 +41,9 @@ internal sealed class StandInRelay : IDisposable
     // The body of each PUT, and the status it gets, or 0 for no answer.
     public ConcurrentQueue<string> Registrations { get; } = new();
     public Func<int> Register { get; set; } = () => 200;
+
+    // What each host sent to open its WebSocket, without the key, which is random.
+    public ConcurrentQueue<string> Requests { get; } = new();
 
     // The HTTP status for a host with this token: 101 connects it, and 0 breaks off partway through an
     // answer, as a failing network does. (.NET itself tries again if there was no answer at all.)
@@ -72,6 +76,10 @@ internal sealed class StandInRelay : IDisposable
         live.Close();
     }
 
+    // From now on, nothing that the latest host sends arrives, though its connection stays open. If it's stuck,
+    // nothing takes it from the host either, so once the system's buffers are full, the host's writes wait.
+    public void GoSilent(bool stuck = false) => (line!.Stuck, line.Silent) = (stuck, true);
+
     public void Dispose()
     {
         listener.Stop();
@@ -96,7 +104,7 @@ internal sealed class StandInRelay : IDisposable
 
     private async Task ServeAsync(TcpClient client)
     {
-        var stream = client.GetStream();
+        var stream = new Line(client.Client);
         var lines = (await ReadToAsync("\r\n\r\n")).Split("\r\n");
         string? Header(string name) => lines.FirstOrDefault(
             l => l.StartsWith(name + ":", StringComparison.OrdinalIgnoreCase))?[(name.Length + 1)..].Trim();
@@ -115,6 +123,7 @@ internal sealed class StandInRelay : IDisposable
         }
         var status = Answer(token);
         Calls.Enqueue($"{token} {status}");
+        Requests.Enqueue(string.Join('\n', lines.Where(l => !l.StartsWith("Sec-WebSocket-Key", StringComparison.OrdinalIgnoreCase))));
         if (status == 0)
         {
             await stream.WriteAsync("HTTP/1.1 "u8.ToArray());
@@ -178,8 +187,23 @@ internal sealed class StandInRelay : IDisposable
                 Calls.Enqueue(e.RequestType);
                 e.ResponseTask = Forward();
             };
-            (live, session) = (client, server);
+            (live, line, session) = (client, stream, server);
             await server.ConnectAsync(new WebSocketStream(socket, null));
+        }
+    }
+
+    private sealed class Line(Socket socket) : NetworkStream(socket, ownsSocket: true)
+    {
+        public volatile bool Silent, Stuck;
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            while (true)
+            {
+                var read = await base.ReadAsync(buffer, ct);
+                if (!Silent || read == 0) return read;
+                while (Stuck && Socket.Connected) await Task.Delay(20, ct);
+            }
         }
     }
 }

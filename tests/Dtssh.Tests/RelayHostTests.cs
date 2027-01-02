@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Security.Claims;
 using System.Text;
 using Dtssh.Auth;
@@ -416,9 +417,11 @@ public sealed class RelayHostTests
     }
 
     // A client whose connection to the host breaks asks that host to carry on with its session, which
-    // only the object that had it can do.
-    [Fact]
-    public async Task AnOpenSshSessionCarriesOnAfterTheSdkGaveUp()
+    // only the object that had it can do. Here, the DevTunnels SDK gives up, or the connection goes silent.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AnOpenSshSessionCarriesOn(bool silent)
     {
         using var sshd = new TcpListener(IPAddress.Loopback, 0);
         sshd.Start();
@@ -430,7 +433,7 @@ public sealed class RelayHostTests
             sshd.Stop();
             await client.GetStream().CopyToAsync(client.GetStream());
         });
-        await using var run = await Run.StartAsync(port);
+        await using var run = await Run.StartAsync(port, silent ? PingSoon : null);
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(40));
         async Task<SshStream> OpenAsync() => new(await run.Relay.Session!.OpenChannelAsync(new PortRelayConnectRequestMessage
         {
@@ -438,13 +441,17 @@ public sealed class RelayHostTests
         }, initialRequest: null).WaitAsync(limit.Token));
         await using var ssh = new SecureStream(await OpenAsync(), new SshClientCredentials("tunnel"), enableReconnect: true);
         ssh.Authenticating += (_, e) => e.AuthenticationTask = Task.FromResult<ClaimsPrincipal?>(new ClaimsPrincipal());
+        var lost = new TaskCompletionSource();
+        ssh.Disconnected += (_, _) => lost.TrySetResult();
         await ssh.ConnectAsync(limit.Token).WaitAsync(limit.Token);
         await EchoesAsync("before");
 
-        var refusals = 1;
+        var refusals = silent ? 0 : 1;
         run.Relay.Answer = _ => refusals-- > 0 ? 403 : 101;
-        run.Relay.Drop();
+        if (silent) run.Relay.GoSilent();
+        else run.Relay.Drop();
         await run.ConnectedAsync(2);
+        await lost.Task.WaitAsync(limit.Token);
         await ssh.ReconnectAsync(await OpenAsync(), limit.Token).WaitAsync(limit.Token);
         await EchoesAsync("after");
 
@@ -457,9 +464,84 @@ public sealed class RelayHostTests
         }
     }
 
+    // Until not even a small request leaves the host. A transfer also stops when the relay doesn't let it send
+    // more, but a request needs no leave, so then one of the host's writes is stuck.
+    private static async Task IsStuckAsync(SshSession session)
+    {
+        for (var clock = Stopwatch.StartNew(); clock.Elapsed < TimeSpan.FromSeconds(3); await Task.Delay(50))
+        {
+            var sending = session.RequestAsync(new SessionRequestMessage { RequestType = "keepalive@openssh.com" });
+            await Task.WhenAny(sending, Task.Delay(500));
+            if (!sending.IsCompleted && !session.IsClosed) return;
+        }
+        Assert.Fail("the host can still send");
+    }
+
+    private static void PingSoon(StandInRelay relay) =>
+        (RelayHost.PingAfter, RelayHost.PongLimit) = (TimeSpan.FromMilliseconds(200), TimeSpan.FromSeconds(4));
+
+    // A connection can go silent without ending, and nothing else tells the host. During large transfers, one of
+    // the host's own writes is stuck then, too, which the DevTunnels SDK's keep-alive never gets past.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(32)] // each can have 1 MB on its way, which is more than the system's buffers hold
+    public async Task ASilentConnectionIsReplaced(int transfers)
+    {
+        using var sshd = new TcpListener(IPAddress.Loopback, 0);
+        sshd.Start();
+        var port = ((IPEndPoint)sshd.LocalEndpoint).Port;
+        _ = Task.Run(async () =>
+        {
+            while (true)
+            {
+                var client = await sshd.AcceptTcpClientAsync();
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                        for (var some = new byte[65536]; ;) await client.GetStream().WriteAsync(some); // until it's closed
+                });
+            }
+        });
+        await using var run = await Run.StartAsync(port, PingSoon);
+        for (var i = 0; i < transfers; i++)
+        {
+            var transfer = await run.Relay.Session!.OpenChannelAsync(new PortRelayConnectRequestMessage
+            {
+                ChannelType = "forwarded-tcpip", Host = "127.0.0.1", Port = (uint)port, IsE2EEncryptionRequested = false,
+            }, initialRequest: null).WaitAsync(TimeSpan.FromSeconds(20));
+            _ = new SshStream(transfer).CopyToAsync(Stream.Null);
+        }
+        await Task.Delay(transfers == 0 ? 5000 : 500); // it stays for as long as the relay answers
+        Assert.Equal(Started, run.Relay.Calls);
+        var session = (SshSession)typeof(TunnelRelayConnection)
+            .GetProperty("SshSession", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(run.Host)!;
+        run.Relay.GoSilent(stuck: transfers > 0);
+        if (transfers > 0) await IsStuckAsync(session);
+        await run.ConnectedAsync(2);
+        Assert.Equal([.. Started, "old 101", "tcpip-forward", "PUT old"], run.Relay.Calls);
+        Assert.Empty(run.Errors);
+    }
+
+    // RelayHost opens the connection itself, so an update of the DevTunnels SDK could change its request
+    // without changing this one.
+    [Fact]
+    public async Task AHostConnectsAsTheDevTunnelsSdkDoes()
+    {
+        using var relay = new StandInRelay();
+        await using var mgmt = relay.Service();
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await using (var sdk = new TunnelRelayTunnelHost(mgmt, Relay.Trace()))
+            await sdk.ConnectAsync(StandInRelay.Tunnel("old"), new TunnelConnectionOptions { EnableReconnect = false }, limit.Token);
+        await using (await Relay.HostAsync(mgmt, StandInRelay.Tunnel("old"), "host-one.local", 2222, Relay.Trace(), limit.Token)) { }
+        Assert.Equal(2, relay.Requests.Count);
+        Assert.Contains("tunnel old", relay.Requests.First());
+        Assert.Equal(relay.Requests.First(), relay.Requests.Last());
+    }
+
     // A stop ends the host at once, whatever it's doing, and it takes back its endpoint.
     [Theory]
     [InlineData("connected")]
+    [InlineData("silent")]
     [InlineData("waiting")]
     [InlineData("connecting")]
     [InlineData("token")]
@@ -475,7 +557,8 @@ public sealed class RelayHostTests
             if (doing.EndsWith("token")) Environment.SetEnvironmentVariable("DTSSH_FAKE_HOLD", "token");
             var failures = doing == "connecting" ? 2 : int.MaxValue;
             run.Relay.Answer = _ => failures-- <= 0 ? 101 : doing == "SDK's token" ? 401 : 500;
-            if (doing != "connected") run.Relay.Drop();
+            if (doing == "silent") run.Relay.GoSilent();
+            else if (doing != "connected") run.Relay.Drop();
             if (doing == "waiting") await Until(() => run.Relay.Calls.Contains("old 500") &&
                 run.Host.ConnectionStatus == ConnectionStatus.Disconnected, "the host didn't connect again");
             if (doing == "connecting") await Until(() => run.Relay.Calls.Count(c => c == "tcpip-forward") == 2, "the host didn't connect again");
@@ -571,7 +654,8 @@ public sealed class RelayHostTests
         private readonly TextWriter console = Console.Error;
         private readonly StringWriter errors = new();
         private readonly TextWriter log;
-        private readonly TimeSpan firstWait = RelayHost.FirstWait, aFewSeconds = RelayHost.AFewSeconds, tokenWait = RelayHost.TokenWait;
+        private readonly TimeSpan firstWait = RelayHost.FirstWait, aFewSeconds = RelayHost.AFewSeconds, tokenWait = RelayHost.TokenWait,
+            pingAfter = RelayHost.PingAfter, pongLimit = RelayHost.PongLimit;
         private readonly IDisposable cli;
         private readonly TunnelManagementClient service;
 
@@ -640,6 +724,7 @@ public sealed class RelayHostTests
                 Console.SetError(console);
                 (RelayHost.FirstWait, RelayHost.AFewSeconds, RelayHost.AnswerLimit, RelayHost.TokenWait) =
                     (firstWait, aFewSeconds, AnswerLimit, tokenWait);
+                (RelayHost.PingAfter, RelayHost.PongLimit) = (pingAfter, pongLimit);
                 await service.DisposeAsync();
                 Relay.Dispose();
                 cli.Dispose();
