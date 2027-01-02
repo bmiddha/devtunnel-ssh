@@ -38,6 +38,7 @@ internal sealed class RelayHost : TunnelRelayTunnelHost
     public RelayHost(ITunnelManagementClient mgmt, Tunnel tunnel, string tunnelId, TraceSource trace) : base(mgmt, trace)
     {
         (this.tunnel, this.tunnelId) = (tunnel, tunnelId);
+        StreamFactory = new PingingStreamFactory(ConnectionId);
         RetryingTunnelConnection += (_, e) =>
         {
             e.Retry = !displaced && quiet is not { IsCancellationRequested: true };
@@ -48,7 +49,7 @@ internal sealed class RelayHost : TunnelRelayTunnelHost
         };
     }
 
-    // The wait after a first failure. Tests change this and the three below.
+    // The wait after a first failure. Tests change this and the five below.
     internal static TimeSpan FirstWait { get; set; } = TimeSpan.FromSeconds(1);
 
     // How long a connection has to last to count, and an outage to be worth a word.
@@ -62,6 +63,11 @@ internal sealed class RelayHost : TunnelRelayTunnelHost
     // How long to wait for a new token before trying the current one again. It has to be longer than
     // AnswerLimit, so that a CLI that never answers is stopped first.
     internal static TimeSpan TokenWait { get; set; } = TimeSpan.FromSeconds(60);
+
+    // How long the relay may be silent before .NET pings it, and how long it may then take to answer. Together,
+    // they have to stay well below the 2 minutes that ssh waits before it ends an open session.
+    internal static TimeSpan PingAfter { get; set; } = TimeSpan.FromSeconds(30);
+    internal static TimeSpan PongLimit { get; set; } = TimeSpan.FromSeconds(45);
 
     internal static TimeSpan NextWait(TimeSpan wait) => TimeSpan.FromSeconds(Math.Min(wait.TotalSeconds * 2, 60));
 
@@ -279,6 +285,26 @@ internal sealed class RelayHost : TunnelRelayTunnelHost
             ct.ThrowIfCancellationRequested();
             noToken = limit.IsCancellationRequested
                 ? $"the devtunnel CLI didn't issue a token in {AnswerLimit.TotalSeconds:0} seconds" : Reason(e);
+        }
+    }
+
+    // Connects to the relay as the DevTunnels SDK does, but ends a connection that goes silent, as when a laptop
+    // wakes up or a router restarts. The host would only find out once the system gives up on the connection,
+    // and on Linux, that can take 16 minutes. (The SDK has a keep-alive too, but it only goes on once its
+    // request has been sent, so it misses a network that's lost during large transfers.)
+    private sealed class PingingStreamFactory(string hostId) : ITunnelRelayStreamFactory
+    {
+        public async Task<(Stream Stream, string SubProtocol)> CreateRelayStreamAsync(
+            Uri relayUri, string? accessToken, string[] subprotocols, TraceSource trace, CancellationToken cancellation)
+        {
+            var stream = await WebSocketStream.ConnectToWebSocketAsync(relayUri, options =>
+            {
+                foreach (var subprotocol in subprotocols) options.AddSubProtocol(subprotocol);
+                options.SetRequestHeader("Authorization", "tunnel " + accessToken);
+                options.SetRequestHeader(HostIdHeaderName, hostId);
+                (options.KeepAliveInterval, options.KeepAliveTimeout) = (PingAfter, PongLimit);
+            }, trace, cancellation).ConfigureAwait(false);
+            return (stream, stream.SubProtocol);
         }
     }
 }
