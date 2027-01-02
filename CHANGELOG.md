@@ -3,6 +3,14 @@
 All notable changes to this project are documented here. This file is generated
 from [Conventional Commits](https://www.conventionalcommits.org) by
 [git-cliff](https://git-cliff.org).
+## [0.4.3] ([compare](https://github.com/bmiddha/devtunnel-ssh/compare/v0.4.2...v0.4.3)) - 2027-01-02
+
+### 🐛 Bug Fixes
+
+- *(cli)* Don't quote what devtunnel prints around a token reply ([788985b](https://github.com/bmiddha/devtunnel-ssh/commit/788985b5ae518371c9cb4bc4eed3ff0b7ed7b0d6))
+- *(host)* Keep reconnecting after the Dev Tunnels SDK gives up ([c6775ae](https://github.com/bmiddha/devtunnel-ssh/commit/c6775aeb3bc5c1ab6fcd27f6b7728dae412e135d))
+
+
 ## [0.4.2] ([compare](https://github.com/bmiddha/devtunnel-ssh/compare/v0.4.1...v0.4.2)) - 2026-12-31
 
 ### 🐛 Bug Fixes
